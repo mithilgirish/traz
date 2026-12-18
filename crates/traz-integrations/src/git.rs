@@ -124,19 +124,178 @@ pub fn get_uncommitted_diff() -> Result<Option<String>> {
     }
 }
 
-/// Helper to get the current branch name safely, treating empty results as None.
-pub fn get_current_branch_normalized() -> Option<String> {
-    get_current_branch().ok().filter(|b| !b.trim().is_empty())
+/// Where the current directory is, for scoping memory to a branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchScope {
+    /// Confirmed to be outside any git repository: no `.git` in this
+    /// directory or its ancestors, and `GIT_DIR` unset.
+    NotARepository,
+    /// On this branch, including a branch with no commits yet.
+    Branch(String),
+    /// On a detached HEAD at this full commit ID.
+    Detached(String),
 }
 
-/// Get the name of the current git branch.
-pub fn get_current_branch() -> Result<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .context("Failed to get current branch")?;
+impl BranchScope {
+    /// The value stored in an event's `branch_name`: the branch name,
+    /// `(detached at <full commit ID>)`, or `None` outside a repository.
+    ///
+    /// The detached form contains spaces, which git forbids in branch names,
+    /// so it can never equal a real branch's name.
+    pub fn branch_name(&self) -> Option<String> {
+        match self {
+            BranchScope::NotARepository => None,
+            BranchScope::Branch(name) => Some(name.clone()),
+            BranchScope::Detached(commit) => Some(format!("(detached at {commit})")),
+        }
+    }
+}
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+/// The current branch could not be determined: git is missing, failed, or
+/// gave an answer that could not be understood, inside what looks like a
+/// repository. Not the same as being outside a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchDetectionError(String);
+
+impl std::fmt::Display for BranchDetectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Could not determine the current git branch: {}", self.0)
+    }
+}
+
+impl std::error::Error for BranchDetectionError {}
+
+/// Determine the [`BranchScope`] of the current directory.
+pub fn current_branch_scope() -> std::result::Result<BranchScope, BranchDetectionError> {
+    branch_scope_in(None, "git")
+}
+
+/// The branch scope events are stored under in the current directory, as
+/// [`BranchScope::branch_name`] describes it.
+///
+/// For writes, which never delete anything: if the branch cannot be
+/// determined (see [`BranchDetectionError`]) this is also `None`. Operations
+/// that delete memory must use [`branch_for_deletion`] instead.
+pub fn get_current_branch_normalized() -> Option<String> {
+    current_branch_scope()
+        .ok()
+        .and_then(|scope| scope.branch_name())
+}
+
+/// The branch scope for an operation that deletes memory scoped to the
+/// current branch. Unlike [`get_current_branch_normalized`], a failure to
+/// determine the branch is an error rather than `None`, which would aim the
+/// deletion at events that have no branch.
+pub fn branch_for_deletion() -> Result<Option<String>> {
+    current_branch_scope()
+        .map(|scope| scope.branch_name())
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{e}. This operation deletes memory on the current branch, so nothing was \
+                 deleted. Run `git status` here to see what is wrong, then retry."
+            )
+        })
+}
+
+/// Get the name of the current git branch, as [`get_current_branch_normalized`]
+/// describes it. Fails outside a git repository.
+pub fn get_current_branch() -> Result<String> {
+    get_current_branch_normalized().context("Not on a git branch (not a git repository?)")
+}
+
+fn branch_scope_in(
+    dir: Option<&Path>,
+    git_program: &str,
+) -> std::result::Result<BranchScope, BranchDetectionError> {
+    let fail = |msg: String| Err(BranchDetectionError(msg));
+    let start = match dir {
+        Some(dir) => dir.to_path_buf(),
+        None => match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(e) => return fail(format!("cannot read the current directory: {e}")),
+        },
+    };
+    // Decided without git, so a missing or broken git can't make a
+    // repository look like "no repository".
+    if !inside_repository(&start)? {
+        return Ok(BranchScope::NotARepository);
+    }
+
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new(git_program);
+        cmd.args(args).current_dir(&start);
+        cmd.output()
+            .map_err(|e| BranchDetectionError(format!("cannot run `{git_program}`: {e}")))
+    };
+    let describe = |what: &str, output: &std::process::Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| "a signal".to_string(), |c| c.to_string());
+        format!("`git {what}` exited with {code}: {}", stderr.trim())
+    };
+
+    // `symbolic-ref` names the branch even before its first commit. With
+    // `--quiet` it exits 0 on a branch, 1 on a detached HEAD, and 128 on
+    // any error (which inside a repository means git is broken here).
+    let symbolic = git(&["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    match symbolic.status.code() {
+        Some(0) => {
+            let name = String::from_utf8_lossy(&symbolic.stdout).trim().to_string();
+            if name.is_empty() {
+                return fail("`git symbolic-ref` printed no branch name".into());
+            }
+            Ok(BranchScope::Branch(name))
+        }
+        Some(1) => {
+            let commit = git(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+            if !commit.status.success() {
+                return fail(describe("rev-parse HEAD", &commit));
+            }
+            let id = String::from_utf8_lossy(&commit.stdout).trim().to_string();
+            let is_object_id =
+                matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit());
+            if !is_object_id {
+                return fail(format!(
+                    "`git rev-parse HEAD` printed {id:?}, not a commit ID"
+                ));
+            }
+            Ok(BranchScope::Detached(id.to_ascii_lowercase()))
+        }
+        _ => fail(describe("symbolic-ref HEAD", &symbolic)),
+    }
+}
+
+/// Whether `start` is inside something git would treat as a repository:
+/// `GIT_DIR` is set, or `start` or an ancestor contains `.git` (a directory,
+/// or a file for worktrees and submodules), or looks like a git directory
+/// itself (bare repositories). Errors other than "not found" are not
+/// guessed at.
+fn inside_repository(start: &Path) -> std::result::Result<bool, BranchDetectionError> {
+    if std::env::var_os("GIT_DIR").is_some_and(|v| !v.is_empty()) {
+        return Ok(true);
+    }
+    let present = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(BranchDetectionError(format!(
+            "cannot check {}: {e}",
+            path.display()
+        ))),
+    };
+    for dir in start.ancestors() {
+        if present(&dir.join(".git"))? {
+            return Ok(true);
+        }
+        if present(&dir.join("HEAD"))?
+            && present(&dir.join("objects"))?
+            && present(&dir.join("refs"))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Generate a post-commit hook script that auto-captures commits.
@@ -342,6 +501,160 @@ mod tests {
         assert!(pre_push.contains("traz add --tool git --event-type pre_push"));
         // Credentials embedded in remote URLs must be stripped before logging.
         assert!(pre_push.contains("sed -E"));
+    }
+
+    /// A fresh directory under the system temp dir, removed on drop.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("traz_{label}_{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Run git in `dir` with a fixed identity and no signing, so the test
+    /// doesn't depend on the machine's git configuration.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=traz-test",
+                "-c",
+                "user.email=traz-test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn scope(dir: &TempDir) -> std::result::Result<BranchScope, BranchDetectionError> {
+        branch_scope_in(Some(&dir.0), "git")
+    }
+
+    /// The system temp dir must not itself be inside a repository for the
+    /// outside-a-repository tests.
+    fn temp_dir_is_outside_any_repository(dir: &TempDir) -> bool {
+        let outside = !inside_repository(&dir.0).unwrap();
+        if !outside {
+            eprintln!("skipping: the temp dir is inside a git repository");
+        }
+        outside
+    }
+
+    #[test]
+    fn outside_a_repository_is_confirmed_without_git() {
+        let dir = TempDir::new("branch_norepo");
+        if !temp_dir_is_outside_any_repository(&dir) {
+            return;
+        }
+        assert_eq!(scope(&dir), Ok(BranchScope::NotARepository));
+        // No git needed to know there is no repository.
+        assert_eq!(
+            branch_scope_in(Some(&dir.0), "traz-test-no-such-git"),
+            Ok(BranchScope::NotARepository)
+        );
+        assert_eq!(BranchScope::NotARepository.branch_name(), None);
+    }
+
+    #[test]
+    fn branch_without_commits_is_the_branch_name() {
+        let dir = TempDir::new("branch_unborn");
+        git(&dir.0, &["init", "-q"]);
+        git(&dir.0, &["checkout", "-q", "-b", "feat/unborn"]);
+        assert_eq!(scope(&dir), Ok(BranchScope::Branch("feat/unborn".into())));
+    }
+
+    #[test]
+    fn branch_on_a_branch_and_detached() {
+        let dir = TempDir::new("branch_detached");
+        git(&dir.0, &["init", "-q"]);
+        git(&dir.0, &["checkout", "-q", "-b", "feat/x"]);
+        git(&dir.0, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        assert_eq!(scope(&dir), Ok(BranchScope::Branch("feat/x".into())));
+
+        let sha = git(&dir.0, &["rev-parse", "HEAD"]);
+        git(&dir.0, &["checkout", "-q", "--detach"]);
+        let detached = scope(&dir).unwrap();
+        assert_eq!(detached, BranchScope::Detached(sha.clone()));
+        assert_eq!(detached.branch_name(), Some(format!("(detached at {sha})")));
+
+        // Another commit while detached is a different scope.
+        git(&dir.0, &["commit", "-q", "--allow-empty", "-m", "second"]);
+        let moved = scope(&dir).unwrap();
+        assert!(matches!(moved, BranchScope::Detached(_)));
+        assert_ne!(moved, detached);
+    }
+
+    #[test]
+    fn detached_scope_cannot_collide_with_a_branch_name() {
+        let dir = TempDir::new("branch_collide");
+        git(&dir.0, &["init", "-q"]);
+        git(&dir.0, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let sha = git(&dir.0, &["rev-parse", "HEAD"]);
+        git(&dir.0, &["checkout", "-q", "--detach"]);
+        let detached = scope(&dir).unwrap().branch_name().unwrap();
+
+        // A branch named like the old `detached@<sha12>` form is just a branch.
+        let lookalike = format!("detached@{}", &sha[..12]);
+        git(&dir.0, &["checkout", "-q", "-b", lookalike.as_str()]);
+        let branch = scope(&dir).unwrap().branch_name().unwrap();
+        assert_eq!(branch, lookalike);
+        assert_ne!(branch, detached);
+
+        // Git refuses a branch with the detached form's name.
+        let status = Command::new("git")
+            .args(["check-ref-format", "--branch", detached.as_str()])
+            .current_dir(&dir.0)
+            .output()
+            .unwrap()
+            .status;
+        assert!(
+            !status.success(),
+            "{detached:?} must not be a valid branch name"
+        );
+    }
+
+    #[test]
+    fn broken_git_inside_a_repository_is_an_error_not_no_repository() {
+        let dir = TempDir::new("branch_broken");
+        git(&dir.0, &["init", "-q"]);
+        git(&dir.0, &["commit", "-q", "--allow-empty", "-m", "first"]);
+
+        // git missing or not runnable.
+        let err = branch_scope_in(Some(&dir.0), "traz-test-no-such-git").unwrap_err();
+        assert!(err.to_string().contains("cannot run"), "{err}");
+
+        // git present but failing (here: an unparsable config file).
+        let config = dir.0.join(".git").join("config");
+        let mut text = fs::read_to_string(&config).unwrap();
+        text.push_str("[core\n");
+        fs::write(&config, text).unwrap();
+        let err = scope(&dir).unwrap_err();
+        assert!(err.to_string().contains("exited with 128"), "{err}");
+
+        // Also from a subdirectory.
+        let sub = dir.0.join("src");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(branch_scope_in(Some(&sub), "git").is_err());
     }
 
     #[test]

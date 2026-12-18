@@ -6,13 +6,13 @@
 //! (finding the target, deleting, re-linking the DAG and writing the summary)
 //! runs in one `IMMEDIATE` transaction under the connection's write lock.
 
-use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::Result;
 use traz_core::EventOwner;
 
 use crate::database::Db;
+use crate::queries::dag::{count, finish, relink_and_delete, select_doomed};
 use crate::queries::helpers::{MAX_FIELD_LEN, MAX_SUMMARY_LEN, validate_field};
 
 /// Matches the events a rollup removes, given `?1 = agent_id`,
@@ -170,18 +170,8 @@ impl Db {
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
 
-        match rollup_in_tx(&tx, scope, branch, summary, author, embedding).await {
-            Ok(outcome) => {
-                tx.commit().await?;
-                Ok(outcome)
-            }
-            Err(err) => {
-                if let Err(rollback_err) = tx.rollback().await {
-                    tracing::error!("Failed to roll back rollup transaction: {rollback_err}");
-                }
-                Err(err)
-            }
-        }
+        let result = rollup_in_tx(&tx, scope, branch, summary, author, embedding).await;
+        finish(tx, result, "rollup").await
     }
 
     async fn rollup_embedding(&self, text: &str) -> Result<Option<Vec<u8>>> {
@@ -226,19 +216,13 @@ async fn rollup_in_tx(
         .into());
     }
 
+    let params = [
+        libsql::Value::from(agent_id),
+        crate::queries::dag::text(branch),
+        libsql::Value::from(target_tool.as_str()),
+    ];
     // id -> parent_event_id of every event that will be deleted.
-    let mut doomed: HashMap<i64, Option<i64>> = HashMap::new();
-    {
-        let mut rows = tx
-            .query(
-                &format!("SELECT id, parent_event_id FROM events WHERE {ELIGIBLE}"),
-                libsql::params![agent_id, branch, target_tool.as_str()],
-            )
-            .await?;
-        while let Some(row) = rows.next().await? {
-            doomed.insert(row.get::<i64>(0)?, row.get::<Option<i64>>(1)?);
-        }
-    }
+    let doomed = select_doomed(tx, ELIGIBLE, &params).await?;
 
     if doomed.is_empty() {
         let checkpoints_kept = count(
@@ -256,20 +240,7 @@ async fn rollup_in_tx(
         .into());
     }
 
-    let relinked_events = relink_children(tx, &doomed, agent_id, branch, &target_tool).await?;
-
-    let deleted = tx
-        .execute(
-            &format!("DELETE FROM events WHERE {ELIGIBLE}"),
-            libsql::params![agent_id, branch, target_tool.as_str()],
-        )
-        .await?;
-    anyhow::ensure!(
-        deleted == doomed.len() as u64,
-        "Rollup aborted: selected {} events but would delete {}",
-        doomed.len(),
-        deleted
-    );
+    let (deleted, relinked_events) = relink_and_delete(tx, &doomed, ELIGIBLE, &params).await?;
 
     let parent_id: Option<i64> = {
         let mut rows = tx
@@ -389,91 +360,5 @@ async fn resolve_unique_tool(
             }
             .into())
         }
-    }
-}
-
-/// Point every surviving child of a doomed event at its nearest surviving
-/// ancestor (or no parent). Returns how many events were re-linked.
-///
-/// Survivors are selected with `id NOT IN (...)` rather than `NOT (eligible)`:
-/// for rows whose `agent_id` is NULL, `agent_id = ?` is NULL and `NOT (NULL)`
-/// would wrongly exclude them.
-async fn relink_children(
-    tx: &libsql::Transaction,
-    doomed: &HashMap<i64, Option<i64>>,
-    agent_id: &str,
-    branch: Option<&str>,
-    tool: &str,
-) -> Result<u64> {
-    let mut children = Vec::new();
-    {
-        let mut rows = tx
-            .query(
-                &format!(
-                    "SELECT id, parent_event_id FROM events \
-                     WHERE parent_event_id IN (SELECT id FROM events WHERE {ELIGIBLE}) \
-                     AND id NOT IN (SELECT id FROM events WHERE {ELIGIBLE})"
-                ),
-                libsql::params![agent_id, branch, tool],
-            )
-            .await?;
-        while let Some(row) = rows.next().await? {
-            children.push((row.get::<i64>(0)?, row.get::<i64>(1)?));
-        }
-    }
-
-    for &(child, parent) in &children {
-        let new_parent = nearest_surviving_ancestor(doomed, parent);
-        tx.execute(
-            "UPDATE events SET parent_event_id = ?1 WHERE id = ?2",
-            libsql::params![new_parent, child],
-        )
-        .await?;
-    }
-    Ok(children.len() as u64)
-}
-
-/// Walk up from `start` (a doomed event) past every doomed event. The step
-/// bound guards against a malformed cyclic graph.
-fn nearest_surviving_ancestor(doomed: &HashMap<i64, Option<i64>>, start: i64) -> Option<i64> {
-    let mut current = start;
-    for _ in 0..=doomed.len() {
-        match doomed.get(&current) {
-            // `current` is doomed: continue with its parent, or stop at the root.
-            Some(parent) => current = (*parent)?,
-            None => return Some(current),
-        }
-    }
-    None
-}
-
-async fn count(
-    tx: &libsql::Transaction,
-    sql: &str,
-    params: impl libsql::params::IntoParams,
-) -> Result<u64> {
-    let mut rows = tx.query(sql, params).await?;
-    match rows.next().await? {
-        Some(row) => Ok(row.get::<i64>(0)?.max(0) as u64),
-        None => Ok(0),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nearest_surviving_ancestor_walks_past_doomed_chain() {
-        // 1 <- 2 <- 3 (2 and 3 doomed): a child of 3 re-links to 1.
-        let doomed = HashMap::from([(2, Some(1)), (3, Some(2))]);
-        assert_eq!(nearest_surviving_ancestor(&doomed, 3), Some(1));
-        assert_eq!(nearest_surviving_ancestor(&doomed, 2), Some(1));
-        // Doomed root: no surviving ancestor.
-        let doomed = HashMap::from([(5, None), (6, Some(5))]);
-        assert_eq!(nearest_surviving_ancestor(&doomed, 6), None);
-        // Malformed cycle terminates.
-        let doomed = HashMap::from([(7, Some(8)), (8, Some(7))]);
-        assert_eq!(nearest_surviving_ancestor(&doomed, 7), None);
     }
 }

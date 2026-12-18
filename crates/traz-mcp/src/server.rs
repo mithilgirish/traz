@@ -288,10 +288,15 @@ fn build_tool_definitions(experimental: bool) -> Value {
         }),
         json!({
             "name": "traz_rollback",
-            "description": "Roll back the agent's memory to the last checkpoint on the current branch. Use this if you realize you've gone down a wrong path and want to 'forget' recent memory clutter.",
+            "description": "Roll back your own memory to your last checkpoint on the current branch. Use this if you realize you've gone down a wrong path and want to 'forget' recent memory clutter. Only events this client (or the given subagent) wrote after its own latest traz_checkpoint are deleted: other clients' and other agents' events, other branches and all checkpoints are kept.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "agent_id": {
+                        "type": "string",
+                        "description": "Optional subagent to roll back, matching the agent_id its traz_checkpoint used. Omit to roll back the main agent."
+                    }
+                },
                 "required": []
             }
         }),
@@ -380,6 +385,98 @@ fn build_tool_definitions(experimental: bool) -> Value {
     }
 
     Value::Array(tools)
+}
+
+/// The error to return if `args` tries to point a destructive operation at
+/// another client's memory through a `tool` or `target_tool` argument, which
+/// the model could otherwise set to anything. A blank value, or one that
+/// normalizes to this client's own name `tool`, is accepted.
+fn reject_foreign_tool_args(
+    args: &Value,
+    tool: &str,
+    operation: &str,
+    cli_command: &str,
+) -> Option<Value> {
+    for key in ["tool", "target_tool"] {
+        let allowed = match args.get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(claimed)) => {
+                let claimed = claimed.trim();
+                claimed.is_empty()
+                    || (claimed.len() <= crate::session::MAX_TOOL_ARG_BYTES
+                        && crate::session::normalize_client_name(claimed).as_deref() == Some(tool))
+            }
+            // A number, object, ... cannot name this client.
+            Some(_) => false,
+        };
+        if !allowed {
+            return Some(tool_err(&format!(
+                "{operation} only affects this client's own memory (client '{tool}'); \
+                 the '{key}' argument cannot select another client. Use the traz CLI \
+                 (`traz {cli_command} --help`) to act on another client's memory."
+            )));
+        }
+    }
+    None
+}
+
+/// Argument names `traz_rollback` accepts.
+const ROLLBACK_ARGUMENTS: &[&str] = &["agent_id", "tool", "target_tool"];
+/// Argument names `traz_rollup` accepts.
+const ROLLUP_ARGUMENTS: &[&str] = &["agent_id", "summary", "tool", "target_tool"];
+
+/// The error to return if a tool that deletes memory got arguments it would
+/// otherwise silently ignore. A non-object `arguments` (an array or string)
+/// would read as "no arguments", and an unknown name (a misspelled `agentId`)
+/// as "argument omitted", which for `agent_id` targets the main agent.
+/// Missing or `null` arguments mean none were given.
+fn reject_unexpected_arguments(params: &Value, allowed: &[&str], operation: &str) -> Option<Value> {
+    const MAX_LISTED: usize = 5;
+    let quoted = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| format!("'{}'", truncate_on_char_boundary(n, 64)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match params.get("arguments") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            let mut unknown: Vec<&str> = map
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !allowed.contains(k))
+                .collect();
+            if unknown.is_empty() {
+                return None;
+            }
+            unknown.sort_unstable();
+            let more = unknown.len().saturating_sub(MAX_LISTED);
+            unknown.truncate(MAX_LISTED);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            Some(tool_err(&format!(
+                "{operation} does not accept the argument(s) {}{more}; it accepts only {}. \
+                 Nothing was deleted.",
+                quoted(&unknown),
+                quoted(allowed)
+            )))
+        }
+        Some(other) => {
+            let kind = match other {
+                Value::Array(_) => "an array",
+                Value::String(_) => "a string",
+                Value::Number(_) => "a number",
+                _ => "a boolean",
+            };
+            Some(tool_err(&format!(
+                "{operation} arguments must be a JSON object, not {kind}. Nothing was deleted."
+            )))
+        }
+    }
 }
 
 async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
@@ -689,10 +786,9 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
 
             let owner = session.owner(args.get("agent_id").and_then(|a| a.as_str()));
 
-            let branch = traz_integrations::git::get_current_branch_normalized()
-                .unwrap_or_else(|| "main".to_string());
+            let branch = traz_integrations::git::get_current_branch_normalized();
             match db
-                .mark_checkpoint(&branch, Some(summary.to_string()), &owner)
+                .mark_checkpoint(branch.as_deref(), Some(summary.to_string()), &owner)
                 .await
             {
                 Ok(id) => tool_ok(&format!("Checkpoint created at event #{}", id)),
@@ -700,20 +796,56 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
         }
         "traz_rollback" => {
-            let branch = traz_integrations::git::get_current_branch_normalized()
-                .unwrap_or_else(|| "main".to_string());
-            match db.rollback_to_checkpoint(&branch).await {
-                Ok(deleted) => {
-                    if deleted > 0 {
-                        tool_ok(&format!("Rolled back memory. Forgot {} events.", deleted))
-                    } else {
-                        tool_ok("Already at the latest checkpoint.")
-                    }
+            if let Some(err) = reject_unexpected_arguments(params, ROLLBACK_ARGUMENTS, name) {
+                return err;
+            }
+            // A rollback deletes memory, so it is scoped to this client's own
+            // events and needs a trustworthy client identity.
+            let tool = match session.destructive_scope_tool() {
+                Ok(tool) => tool,
+                Err(e) => return tool_err(&e.to_string()),
+            };
+            if let Some(err) = reject_foreign_tool_args(args, tool, "traz_rollback", "rollback") {
+                return err;
+            }
+            // A mistyped agent_id must not silently fall back to rolling
+            // back the main agent.
+            let agent_id = match args.get("agent_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(a)) if a.trim().is_empty() => {
+                    return tool_err(
+                        "Argument 'agent_id' must not be empty; omit it to roll back the main \
+                         agent. Nothing was deleted.",
+                    );
                 }
+                Some(Value::String(a)) => Some(a.as_str()),
+                Some(_) => {
+                    return tool_err("Argument 'agent_id' must be a string. Nothing was deleted.");
+                }
+            };
+
+            let owner = traz_core::EventOwner::new(tool).with_agent(agent_id.map(str::to_owned));
+            let branch = match traz_integrations::git::branch_for_deletion() {
+                Ok(branch) => branch,
+                Err(e) => return tool_err(&e.to_string()),
+            };
+            match db.rollback_to_checkpoint(&owner, branch.as_deref()).await {
+                Ok(outcome) if outcome.deleted_events > 0 => tool_ok(&format!(
+                    "Rolled back to checkpoint #{}: forgot {} event(s) written by '{}' after it. \
+                     Other clients' and agents' events, other branches and all checkpoints were kept.",
+                    outcome.checkpoint_id, outcome.deleted_events, owner
+                )),
+                Ok(outcome) => tool_ok(&format!(
+                    "Already at checkpoint #{}: '{}' has written nothing since. Nothing was deleted.",
+                    outcome.checkpoint_id, owner
+                )),
                 Err(e) => tool_err(&e.to_string()),
             }
         }
         "traz_rollup" => {
+            if let Some(err) = reject_unexpected_arguments(params, ROLLUP_ARGUMENTS, name) {
+                return err;
+            }
             let (Some(agent_id), Some(summary)) = (
                 args.get("agent_id").and_then(|s| s.as_str()),
                 args.get("summary").and_then(|s| s.as_str()),
@@ -727,29 +859,14 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                 Ok(tool) => tool,
                 Err(e) => return tool_err(&e.to_string()),
             };
-            // The model must not be able to point the deletion at another
-            // client's memory through a stray argument.
-            for key in ["tool", "target_tool"] {
-                let Some(claimed) = args
-                    .get(key)
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty())
-                else {
-                    continue;
-                };
-                let names_this_client = claimed.len() <= crate::session::MAX_TOOL_ARG_BYTES
-                    && crate::session::normalize_client_name(claimed).as_deref() == Some(tool);
-                if !names_this_client {
-                    return tool_err(&format!(
-                        "traz_rollup only rolls up this client's own subagents (client '{tool}'); \
-                         the '{key}' argument cannot select another client. Use the traz CLI \
-                         (`traz rollup --target-tool ...`) to roll up another client's subagent."
-                    ));
-                }
+            if let Some(err) = reject_foreign_tool_args(args, tool, "traz_rollup", "rollup") {
+                return err;
             }
 
-            let branch = traz_integrations::git::get_current_branch_normalized();
+            let branch = match traz_integrations::git::branch_for_deletion() {
+                Ok(branch) => branch,
+                Err(e) => return tool_err(&e.to_string()),
+            };
             let scope = traz_db::RollupScope::Exact { tool, agent_id };
             let author = session.owner(None);
             match db
@@ -1385,6 +1502,288 @@ mod tests {
         assert!(!titles.contains(&"cursor sub".to_string()));
 
         cleanup_test_env(test_dir);
+    }
+
+    async fn add_note(db: &Db, session: &McpSession, title: &str, agent: Option<&str>) {
+        let mut args = json!({ "type": "note", "title": title });
+        if let Some(agent) = agent {
+            args["agent_id"] = json!(agent);
+        }
+        let res = handle_tool_call(db, &call("traz_add", args), session).await;
+        assert!(!is_error(&res), "{res}");
+    }
+
+    async fn add_checkpoint(db: &Db, session: &McpSession, summary: &str, agent: Option<&str>) {
+        let mut args = json!({ "summary": summary });
+        if let Some(agent) = agent {
+            args["agent_id"] = json!(agent);
+        }
+        let res = handle_tool_call(db, &call("traz_checkpoint", args), session).await;
+        assert!(!is_error(&res), "{res}");
+    }
+
+    async fn all_titles(db: &Db) -> Vec<String> {
+        db.get_all_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.title)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_rollback_only_forgets_this_clients_events() {
+        let (db, test_dir) = setup_test_env("rollback_client_scope").await;
+        let claude = initialized_session("claude-code");
+        let cursor = initialized_session("cursor");
+        add_checkpoint(&db, &claude, "claude cp", None).await;
+        add_checkpoint(&db, &cursor, "cursor cp", None).await;
+        add_note(&db, &claude, "claude wrong path", None).await;
+        add_note(&db, &cursor, "cursor work", None).await;
+
+        let res = handle_tool_call(&db, &call("traz_rollback", json!({})), &claude).await;
+        assert!(!is_error(&res), "{res}");
+        assert!(
+            text(&res).contains("forgot 1 event(s) written by 'claude-code'"),
+            "{}",
+            text(&res)
+        );
+        let titles = all_titles(&db).await;
+        assert!(!titles.contains(&"claude wrong path".to_string()));
+        for kept in ["claude cp", "cursor cp", "cursor work"] {
+            assert!(titles.contains(&kept.to_string()), "{kept}: {titles:?}");
+        }
+
+        // Nothing left to forget: a successful no-op.
+        let res = handle_tool_call(&db, &call("traz_rollback", json!({})), &claude).await;
+        assert!(!is_error(&res), "{res}");
+        assert!(
+            text(&res).contains("Already at checkpoint"),
+            "{}",
+            text(&res)
+        );
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_rollback_agent_id_selects_the_subagent() {
+        let (db, test_dir) = setup_test_env("rollback_subagent").await;
+        let claude = initialized_session("claude-code");
+        add_checkpoint(&db, &claude, "main cp", None).await;
+        add_checkpoint(&db, &claude, "planner cp", Some("planner")).await;
+        add_note(&db, &claude, "main after", None).await;
+        add_note(&db, &claude, "planner after", Some("planner")).await;
+
+        let res = handle_tool_call(
+            &db,
+            &call("traz_rollback", json!({ "agent_id": "planner" })),
+            &claude,
+        )
+        .await;
+        assert!(!is_error(&res), "{res}");
+        assert!(
+            text(&res).contains("'claude-code/planner'"),
+            "{}",
+            text(&res)
+        );
+        let titles = all_titles(&db).await;
+        assert!(!titles.contains(&"planner after".to_string()));
+        assert!(titles.contains(&"main after".to_string()));
+
+        // A subagent with no checkpoint of its own is refused, not rolled
+        // back to the main agent's checkpoint.
+        add_note(&db, &claude, "coder after", Some("coder")).await;
+        let res = handle_tool_call(
+            &db,
+            &call("traz_rollback", json!({ "agent_id": "coder" })),
+            &claude,
+        )
+        .await;
+        assert!(is_error(&res));
+        assert!(
+            text(&res).contains("No checkpoint by 'claude-code/coder'"),
+            "{}",
+            text(&res)
+        );
+        assert!(all_titles(&db).await.contains(&"coder after".to_string()));
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_rollback_requires_client_identity() {
+        let (db, test_dir) = setup_test_env("rollback_no_identity").await;
+        let anonymous = McpSession::new(false, None);
+        add_checkpoint(&db, &anonymous, "cp", None).await;
+        add_note(&db, &anonymous, "after", None).await;
+
+        for session in [&anonymous, &initialized_session("unknown")] {
+            let res = handle_tool_call(&db, &call("traz_rollback", json!({})), session).await;
+            assert!(is_error(&res), "{res}");
+            assert!(text(&res).contains("TRAZ_CLIENT_NAME"), "{}", text(&res));
+        }
+        assert_eq!(all_titles(&db).await.len(), 2, "nothing deleted");
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_rollback_rejects_redirects_and_malformed_arguments() {
+        let (db, test_dir) = setup_test_env("rollback_bad_args").await;
+        let claude = initialized_session("claude-code");
+        let cursor = initialized_session("cursor");
+        add_checkpoint(&db, &cursor, "cursor cp", None).await;
+        add_note(&db, &cursor, "cursor after", None).await;
+        add_checkpoint(&db, &claude, "claude cp", None).await;
+        add_note(&db, &claude, "claude after", None).await;
+
+        for args in [
+            json!({ "tool": "cursor" }),
+            json!({ "target_tool": "cursor" }),
+            json!({ "tool": 7 }),
+            json!({ "agent_id": 7 }),
+            json!({ "agent_id": ["planner"] }),
+        ] {
+            let res = handle_tool_call(&db, &call("traz_rollback", args.clone()), &claude).await;
+            assert!(is_error(&res), "{args}: {res}");
+        }
+        // Non-string tool arguments cannot redirect a rollup either.
+        let res = handle_tool_call(
+            &db,
+            &call(
+                "traz_rollup",
+                json!({ "agent_id": "planner", "summary": "s", "tool": { "name": "cursor" } }),
+            ),
+            &claude,
+        )
+        .await;
+        assert!(is_error(&res), "{res}");
+        assert_eq!(all_titles(&db).await.len(), 4, "nothing deleted");
+
+        // Naming itself, a blank value or a null agent_id is fine.
+        let res = handle_tool_call(
+            &db,
+            &call(
+                "traz_rollback",
+                json!({ "tool": " Claude Code ", "target_tool": "", "agent_id": null }),
+            ),
+            &claude,
+        )
+        .await;
+        assert!(!is_error(&res), "{res}");
+        let titles = all_titles(&db).await;
+        assert!(!titles.contains(&"claude after".to_string()));
+        assert!(titles.contains(&"cursor after".to_string()));
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_destructive_tools_reject_malformed_or_unknown_arguments() {
+        let (db, test_dir) = setup_test_env("destructive_bad_args").await;
+        let claude = initialized_session("claude-code");
+        add_checkpoint(&db, &claude, "main cp", None).await;
+        add_checkpoint(&db, &claude, "planner cp", Some("planner")).await;
+        add_note(&db, &claude, "main after", None).await;
+        add_note(&db, &claude, "planner after", Some("planner")).await;
+        let raw = |name: &str, arguments: Value| json!({ "params": { "name": name, "arguments": arguments } });
+
+        for (name, arguments, expect) in [
+            // A misspelled agent_id would otherwise roll back the main agent.
+            (
+                "traz_rollback",
+                json!({ "agentId": "planner" }),
+                "'agentId'",
+            ),
+            ("traz_rollback", json!({ "agent": "planner" }), "'agent'"),
+            (
+                "traz_rollback",
+                json!({ "agent_id": "" }),
+                "must not be empty",
+            ),
+            (
+                "traz_rollback",
+                json!({ "agent_id": "   " }),
+                "must not be empty",
+            ),
+            // A non-object container would otherwise read as "no arguments".
+            ("traz_rollback", json!(["planner"]), "not an array"),
+            ("traz_rollback", json!("planner"), "not a string"),
+            ("traz_rollback", json!(1), "not a number"),
+            ("traz_rollback", json!(true), "not a boolean"),
+            (
+                "traz_rollup",
+                json!({ "agent_id": "planner", "summary": "s", "agentID": "x" }),
+                "'agentID'",
+            ),
+            ("traz_rollup", json!(["planner", "s"]), "not an array"),
+        ] {
+            let res = handle_tool_call(&db, &raw(name, arguments.clone()), &claude).await;
+            assert!(is_error(&res), "{name} {arguments}: {res}");
+            assert!(
+                text(&res).contains(expect),
+                "{name} {arguments}: {}",
+                text(&res)
+            );
+            assert!(text(&res).contains("Nothing was deleted"), "{}", text(&res));
+        }
+        assert_eq!(all_titles(&db).await.len(), 4, "nothing deleted");
+
+        // Many unknown names are listed briefly, with a count of the rest.
+        let many: serde_json::Map<String, Value> =
+            (0..8).map(|i| (format!("k{i}"), json!(1))).collect();
+        let res = handle_tool_call(&db, &raw("traz_rollback", Value::Object(many)), &claude).await;
+        assert!(text(&res).contains("and 3 more"), "{}", text(&res));
+
+        // Missing or null arguments mean none were given: the main agent.
+        for req in [
+            json!({ "params": { "name": "traz_rollback" } }),
+            raw("traz_rollback", Value::Null),
+        ] {
+            let res = handle_tool_call(&db, &req, &claude).await;
+            assert!(!is_error(&res), "{req}: {res}");
+        }
+        let titles = all_titles(&db).await;
+        assert!(!titles.contains(&"main after".to_string()));
+        assert!(titles.contains(&"planner after".to_string()));
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_rollback_without_checkpoint_deletes_nothing() {
+        let (db, test_dir) = setup_test_env("rollback_no_cp").await;
+        let claude = initialized_session("claude-code");
+        let cursor = initialized_session("cursor");
+        add_checkpoint(&db, &cursor, "cursor cp", None).await;
+        add_note(&db, &claude, "claude note", None).await;
+
+        let res = handle_tool_call(&db, &call("traz_rollback", json!({})), &claude).await;
+        assert!(is_error(&res));
+        let msg = text(&res);
+        assert!(msg.contains("No checkpoint by 'claude-code'"), "{msg}");
+        assert!(msg.contains("nothing was deleted"), "{msg}");
+        assert!(msg.contains("1 checkpoint(s)"), "{msg}");
+        assert_eq!(all_titles(&db).await.len(), 2);
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[test]
+    fn test_traz_rollback_schema_accepts_optional_agent_id() {
+        let tools = build_tool_definitions(false);
+        let rollback = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "traz_rollback")
+            .unwrap();
+        assert_eq!(
+            rollback["inputSchema"]["properties"]["agent_id"]["type"],
+            "string"
+        );
+        assert_eq!(rollback["inputSchema"]["required"], json!([]));
     }
 
     #[test]

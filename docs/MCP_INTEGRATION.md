@@ -20,6 +20,7 @@ Once connected, your AI agent has access to the following capabilities:
 - **`traz_context`**: Generate a structured, token-optimized markdown summary of the current project state. Includes dense RAG formatting to minimize context consumption.
 - **`traz_stats`**: View analytics on which tools are contributing the most events.
 - **`traz_checkpoint`**: Snapshot the current conversational state. Used by AI agents to securely save their progress when the context window becomes too bloated, enabling a safe "fresh chat" reset.
+- **`traz_rollback`**: Forget what this client (or one of its subagents) wrote since its own last checkpoint, keeping everyone else's memory. See [Rollbacks](#rollbacks).
 - **`traz_show`**: Retrieve the full detail of a specific event by its ID, including the complete diff and metadata.
 - **`traz_diff`**: Compare two events or time ranges to understand what changed between two points in your engineering timeline.
 
@@ -56,7 +57,37 @@ Pin the name with `TRAZ_CLIENT_NAME`, for example behind an MCP proxy or to matc
   - If it names a different tool than the client, it is kept as `metadata.reported_tool`. A spelling of the same name (`Claude-Code` from `claude-code`) is not stored.
   - If the client sent no name, the argument is used as the tool, as before.
 - **`traz_checkpoint`:** recorded under the client's name. It accepts an optional `agent_id` to mark the checkpoint as a subagent's.
-- **`traz_rollup`:** see below.
+- **`traz_rollback`** and **`traz_rollup`:** see below.
+
+### Rollbacks
+
+`traz_rollback` returns one owner's memory to its own latest checkpoint. The owner is the **calling client**, plus `agent_id` if given. Without `agent_id` it is the client's main agent, not every agent of the client.
+
+**What is deleted.** Only events matching all of these:
+- written by that owner (same `tool`, same `agent_id`, or no `agent_id` for the main agent);
+- on the **current branch**, exactly. Outside a git repository, that means events with no branch;
+- newer than the owner's latest checkpoint on that branch.
+
+**What is never deleted:**
+- any checkpoint, including the owner's earlier ones and other owners' later ones;
+- other clients' events, including git commits captured by `traz capture`;
+- the client's other agents' events: rolling back the main agent leaves its subagents alone, and the reverse;
+- events on other branches.
+
+**Other behaviour:**
+- The checkpoint must be the owner's own. A subagent with no checkpoint of its own is refused rather than rolled back to the main agent's checkpoint. So are checkpoints written before client names were recorded (traz 0.1.0), which belong to `traz`. The error says how many other checkpoints the branch has. Nothing is deleted.
+- If the owner wrote nothing since its checkpoint, the call succeeds and deletes nothing.
+- Events whose parent was deleted are re-linked to their nearest surviving ancestor.
+- `tool` or `target_tool` arguments that name another client are refused, as are a non-string `agent_id` or `tool`.
+- Arguments that would otherwise be silently ignored are refused: `arguments` that is not a JSON object, and any name other than `agent_id`, `tool` and `target_tool`. A misspelled `agentId` would otherwise roll back the main agent. An empty `agent_id` is refused too; omit it to roll back the main agent. (`traz_rollup` likewise accepts only `agent_id`, `summary`, `tool` and `target_tool`.)
+- If the current git branch cannot be determined (see [Branches](#branches)), the call is refused.
+- The client must have a name, as for rollups.
+- Everything happens in one transaction. That covers finding the checkpoint, re-linking, and deleting the events, their embeddings and their search-index entries. On any failure, nothing changes.
+
+```json
+{ "name": "traz_rollback", "arguments": {} }
+{ "name": "traz_rollback", "arguments": { "agent_id": "planner" } }
+```
 
 ### Rollups
 
@@ -93,6 +124,7 @@ Events written before client names were recorded (traz 0.1.0) carry whatever `to
 ### From the CLI
 
 - `traz checkpoint` is recorded as `cli`, unless you pass `--tool <name>` and, optionally, `--agent-id <id>`.
+- `traz rollback` takes the same `--tool` (default `cli`) and `--agent-id`, and rolls back that owner as described in [Rollbacks](#rollbacks). To return to a checkpoint made with `traz checkpoint --tool cursor`, run `traz rollback --tool cursor`.
 - `traz rollup` can roll up any client's subagent. The summary is recorded as `cli`, and `rolled_up_tool` records whose memory it was.
 - If only one tool has events for that agent ID on the branch, that tool is used. If several do, nothing is deleted and traz asks you to choose:
 
@@ -109,15 +141,22 @@ $ traz rollup --agent-id planner --target-tool cursor --summary "Planned the aut
 
 Lifecycle hooks (`traz hook <platform> ...`) record the platform name.
 
-### Branches outside git
+### Branches
+
+Every tool (`traz_add`, `traz_checkpoint`, `traz_rollback`, `traz_rollup` and their CLI commands) records and matches the branch the same way:
 
 | Situation | Branch recorded |
 |---|---|
-| Inside a repository, on a branch | the branch name |
-| Detached HEAD, or a repository with no commits yet | `HEAD` |
-| Outside a git repository | `traz_add` and `traz_rollup` use no branch. `traz_checkpoint` and `traz_rollback` currently use `main`. |
+| Inside a repository, on a branch | the branch name, including on a new branch with no commits yet |
+| Detached HEAD | `(detached at <full commit ID>)`. It contains spaces, which git forbids in branch names, so it can never be mistaken for a real branch. Separate detached checkouts don't share memory. A commit made while detached starts a new scope. |
+| Outside a git repository | no branch |
+| Inside a repository, but git is missing or fails (for example an unreadable config file) | Writes (`traz_add`, `traz_checkpoint`, hooks) record no branch, as before. `traz_rollback`, `traz_rollup`, `traz rollback` and `traz rollup` **refuse** and delete nothing. Otherwise they would act on events that have no branch. |
 
-That last row is a known inconsistency and is being fixed together with agent-scoped rollback (#8, #9). Until then, `traz_rollback` is not scoped to an agent or client.
+"Outside a git repository" is decided without running git. There must be no `.git` in the current directory or any parent, and `GIT_DIR` must be unset. A missing or broken git therefore can't make a repository look like no repository.
+
+Before this release, a detached HEAD and a repository with no commits were both recorded as `HEAD`. Outside git, checkpoints and rollbacks used `main`. A checkpoint recorded that way is not found by a rollback in the same place now. Make a new checkpoint.
+
+The global database (used when there is no `.traz/` directory) is shared by every repository, so branch names like `main` from different repositories share one scope. Use `traz init` in each repository to keep their memory apart.
 
 ## Dealing With Context Bloat
 

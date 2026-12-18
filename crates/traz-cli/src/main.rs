@@ -566,38 +566,39 @@ async fn run_command(
             tool,
             agent_id,
         } => {
-            let tool = tool.trim();
-            if tool.is_empty() {
-                anyhow::bail!("--tool must not be empty");
-            }
-            let owner = traz_core::EventOwner::new(tool).with_agent(agent_id);
-            let branch = traz_integrations::git::get_current_branch_normalized()
-                .unwrap_or_else(|| "main".to_string());
-            let id = db.mark_checkpoint(&branch, message, &owner).await?;
+            let owner = cli_owner(&tool, agent_id)?;
+            let branch = traz_integrations::git::get_current_branch_normalized();
+            let id = db
+                .mark_checkpoint(branch.as_deref(), message, &owner)
+                .await?;
             print_success(&format!(
-                "Memory checkpoint created on branch '{}' by {} (Event #{})",
-                branch, owner, id
+                "Memory checkpoint created {} by {} (Event #{})",
+                branch_label(branch.as_deref()),
+                owner,
+                id
             ));
         }
 
-        Commands::Rollback => {
-            let branch = traz_integrations::git::get_current_branch_normalized()
-                .unwrap_or_else(|| "main".to_string());
-            match db.rollback_to_checkpoint(&branch).await {
-                Ok(deleted) => {
-                    if deleted > 0 {
-                        print_success(&format!(
-                            "Rolled back memory on branch '{}'. Deleted {} subsequent events.",
-                            branch, deleted
-                        ));
-                    } else {
-                        print_info(&format!(
-                            "Already at the latest checkpoint on branch '{}'.",
-                            branch
-                        ));
-                    }
-                }
-                Err(e) => return Err(e),
+        Commands::Rollback { tool, agent_id } => {
+            let owner = cli_owner(&tool, agent_id)?;
+            let branch = traz_integrations::git::branch_for_deletion()?;
+            let outcome = db.rollback_to_checkpoint(&owner, branch.as_deref()).await?;
+            if outcome.deleted_events > 0 {
+                print_success(&format!(
+                    "Rolled back {} to checkpoint #{} {}. Deleted {} of its events; \
+                     other tools' and agents' events were kept.",
+                    owner,
+                    outcome.checkpoint_id,
+                    branch_label(branch.as_deref()),
+                    outcome.deleted_events
+                ));
+            } else {
+                print_info(&format!(
+                    "{} is already at checkpoint #{} {}. Nothing was deleted.",
+                    owner,
+                    outcome.checkpoint_id,
+                    branch_label(branch.as_deref())
+                ));
             }
         }
 
@@ -606,7 +607,7 @@ async fn run_command(
             summary,
             target_tool,
         } => {
-            let branch = traz_integrations::git::get_current_branch_normalized();
+            let branch = traz_integrations::git::branch_for_deletion()?;
             let outcome = run_rollup(
                 &db,
                 &agent_id,
@@ -1689,6 +1690,23 @@ pub async fn do_import(db: &traz_db::Db, input: &str) -> anyhow::Result<(usize, 
 
 /// Run `traz rollup`: roll up `agent_id` of `target_tool` (or of the only
 /// tool that has events for it) on `branch`, with the summary owned by `cli`.
+/// The owner given by `--tool` and `--agent-id`.
+fn cli_owner(tool: &str, agent_id: Option<String>) -> Result<traz_core::EventOwner> {
+    let tool = tool.trim();
+    if tool.is_empty() {
+        anyhow::bail!("--tool must not be empty");
+    }
+    Ok(traz_core::EventOwner::new(tool).with_agent(agent_id))
+}
+
+/// "on branch 'x'", or a note that there is no git branch.
+fn branch_label(branch: Option<&str>) -> String {
+    match branch {
+        Some(branch) => format!("on branch '{branch}'"),
+        None => "outside a git branch".to_string(),
+    }
+}
+
 async fn run_rollup(
     db: &Db,
     agent_id: &str,
@@ -1775,6 +1793,79 @@ mod tests {
             }
             other => panic!("expected checkpoint command, got {:?}", other.is_some()),
         }
+    }
+
+    #[test]
+    fn test_rollback_owner_defaults_to_cli() {
+        let cli = Cli::try_parse_from(["traz", "rollback"]).unwrap();
+        match cli.command {
+            Some(Commands::Rollback { tool, agent_id }) => {
+                assert_eq!(tool, CLI_TOOL);
+                assert_eq!(agent_id, None);
+            }
+            other => panic!("expected rollback command, got {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn test_rollback_owner_can_be_overridden() {
+        let cli = Cli::try_parse_from([
+            "traz",
+            "rollback",
+            "--tool",
+            "claude-code",
+            "--agent-id",
+            "planner",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Rollback { tool, agent_id }) => {
+                assert_eq!(tool, "claude-code");
+                assert_eq!(agent_id.as_deref(), Some("planner"));
+            }
+            other => panic!("expected rollback command, got {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn test_cli_owner_trims_and_rejects_blank_tool() {
+        assert!(cli_owner("  ", None).is_err());
+        let owner = cli_owner(" cursor ", Some("planner".into())).unwrap();
+        assert_eq!(owner.to_string(), "cursor/planner");
+        assert_eq!(cli_owner("cli", Some("  ".into())).unwrap().agent_id, None);
+    }
+
+    #[tokio::test]
+    async fn test_cli_checkpoint_and_rollback_share_an_owner() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&temp_dir.path().join("traz.db")).await.unwrap();
+        let cli = cli_owner(CLI_TOOL, None).unwrap();
+        db.mark_checkpoint(None, Some("cp".into()), &cli)
+            .await
+            .unwrap();
+        for tool in [CLI_TOOL, "cursor"] {
+            let e = Event::new(
+                tool.into(),
+                "note".into(),
+                format!("{tool} after"),
+                None,
+                None,
+                None,
+            );
+            db.insert_event(&e).await.unwrap();
+        }
+
+        let outcome = db.rollback_to_checkpoint(&cli, None).await.unwrap();
+        assert_eq!(outcome.deleted_events, 1);
+        let titles: Vec<String> = db
+            .get_all_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.title)
+            .collect();
+        assert!(titles.contains(&"cursor after".to_string()), "{titles:?}");
+        assert!(!titles.contains(&"cli after".to_string()), "{titles:?}");
     }
 
     async fn rollup_db() -> (tempfile::TempDir, Db) {

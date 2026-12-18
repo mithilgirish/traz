@@ -190,10 +190,11 @@ impl Db {
     /// Mark the current state as a checkpoint by inserting a new checkpoint event.
     ///
     /// The checkpoint is recorded as written by `owner`, so later operations
-    /// (such as rolling back to it) can tell whose checkpoint it is.
+    /// (such as rolling back to it) can tell whose checkpoint it is. `branch`
+    /// is `None` outside a git branch, matching how other events are stored.
     pub async fn mark_checkpoint(
         &self,
-        branch: &str,
+        branch: Option<&str>,
         message: Option<String>,
         owner: &traz_core::EventOwner,
     ) -> Result<i64> {
@@ -226,40 +227,11 @@ impl Db {
             None,
             None,
         )
-        .with_branch(Some(branch.to_string()));
+        .with_branch(branch.map(str::to_owned));
         event.agent_id = owner.agent_id.clone();
         event.is_checkpoint = Some(true);
 
         self.insert_event(&event).await
-    }
-
-    /// Roll back the branch to its most recent checkpoint.
-    pub async fn rollback_to_checkpoint(&self, branch: &str) -> Result<usize> {
-        // Find the most recent checkpoint on this branch, ordered by id (consistent with delete boundary)
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id FROM events WHERE branch_name = ?1 AND is_checkpoint = 1 ORDER BY id DESC LIMIT 1",
-            )
-            .await?;
-        let mut rows = stmt.query(libsql::params![branch]).await?;
-
-        if let Some(row) = rows.next().await? {
-            let checkpoint_id: i64 = row.get(0)?;
-
-            // Delete all events on this branch that have an id > checkpoint_id
-            let affected = self
-                .conn
-                .execute(
-                    "DELETE FROM events WHERE branch_name = ?1 AND id > ?2",
-                    libsql::params![branch, checkpoint_id],
-                )
-                .await?;
-
-            Ok(affected as usize)
-        } else {
-            anyhow::bail!("No checkpoint found on branch '{}'", branch);
-        }
     }
 
     /// Compress older events into a single "epoch" event to save context.
