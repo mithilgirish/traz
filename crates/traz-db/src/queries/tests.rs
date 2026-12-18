@@ -1778,8 +1778,8 @@ mod tests {
         #[tokio::test]
         async fn detached_checkouts_do_not_share_a_scope() {
             let db = test_db().await;
-            let a = Some("detached@aaaaaaaaaaaa");
-            let b = Some("detached@bbbbbbbbbbbb");
+            let a = Some("(detached at aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)");
+            let b = Some("(detached at bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)");
             checkpoint(&db, "claude-code", None, a, "cp a").await;
             checkpoint(&db, "claude-code", None, b, "cp b").await;
             note(&db, "claude-code", None, a, "after a").await;

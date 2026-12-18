@@ -79,6 +79,8 @@ Pin the name with `TRAZ_CLIENT_NAME`, for example behind an MCP proxy or to matc
 - If the owner wrote nothing since its checkpoint, the call succeeds and deletes nothing.
 - Events whose parent was deleted are re-linked to their nearest surviving ancestor.
 - `tool` or `target_tool` arguments that name another client are refused, as are a non-string `agent_id` or `tool`.
+- Arguments that would otherwise be silently ignored are refused: `arguments` that is not a JSON object, and any name other than `agent_id`, `tool` and `target_tool`. A misspelled `agentId` would otherwise roll back the main agent. An empty `agent_id` is refused too; omit it to roll back the main agent. (`traz_rollup` likewise accepts only `agent_id`, `summary`, `tool` and `target_tool`.)
+- If the current git branch cannot be determined (see [Branches](#branches)), the call is refused.
 - The client must have a name, as for rollups.
 - Everything happens in one transaction. That covers finding the checkpoint, re-linking, and deleting the events, their embeddings and their search-index entries. On any failure, nothing changes.
 
@@ -146,8 +148,11 @@ Every tool (`traz_add`, `traz_checkpoint`, `traz_rollback`, `traz_rollup` and th
 | Situation | Branch recorded |
 |---|---|
 | Inside a repository, on a branch | the branch name, including on a new branch with no commits yet |
-| Detached HEAD | `detached@` and the first 12 hex digits of the commit, such as `detached@1a2b3c4d5e6f`. Separate detached checkouts don't share memory. A commit made while detached starts a new scope. |
+| Detached HEAD | `(detached at <full commit ID>)`. It contains spaces, which git forbids in branch names, so it can never be mistaken for a real branch. Separate detached checkouts don't share memory. A commit made while detached starts a new scope. |
 | Outside a git repository | no branch |
+| Inside a repository, but git is missing or fails (for example an unreadable config file) | Writes (`traz_add`, `traz_checkpoint`, hooks) record no branch, as before. `traz_rollback`, `traz_rollup`, `traz rollback` and `traz rollup` **refuse** and delete nothing. Otherwise they would act on events that have no branch. |
+
+"Outside a git repository" is decided without running git. There must be no `.git` in the current directory or any parent, and `GIT_DIR` must be unset. A missing or broken git therefore can't make a repository look like no repository.
 
 Before this release, a detached HEAD and a repository with no commits were both recorded as `HEAD`. Outside git, checkpoints and rollbacks used `main`. A checkpoint recorded that way is not found by a rollback in the same place now. Make a new checkpoint.
 

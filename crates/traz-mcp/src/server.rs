@@ -420,6 +420,65 @@ fn reject_foreign_tool_args(
     None
 }
 
+/// Argument names `traz_rollback` accepts.
+const ROLLBACK_ARGUMENTS: &[&str] = &["agent_id", "tool", "target_tool"];
+/// Argument names `traz_rollup` accepts.
+const ROLLUP_ARGUMENTS: &[&str] = &["agent_id", "summary", "tool", "target_tool"];
+
+/// The error to return if a tool that deletes memory got arguments it would
+/// otherwise silently ignore. A non-object `arguments` (an array or string)
+/// would read as "no arguments", and an unknown name (a misspelled `agentId`)
+/// as "argument omitted", which for `agent_id` targets the main agent.
+/// Missing or `null` arguments mean none were given.
+fn reject_unexpected_arguments(params: &Value, allowed: &[&str], operation: &str) -> Option<Value> {
+    const MAX_LISTED: usize = 5;
+    let quoted = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| format!("'{}'", truncate_on_char_boundary(n, 64)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match params.get("arguments") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            let mut unknown: Vec<&str> = map
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !allowed.contains(k))
+                .collect();
+            if unknown.is_empty() {
+                return None;
+            }
+            unknown.sort_unstable();
+            let more = unknown.len().saturating_sub(MAX_LISTED);
+            unknown.truncate(MAX_LISTED);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            Some(tool_err(&format!(
+                "{operation} does not accept the argument(s) {}{more}; it accepts only {}. \
+                 Nothing was deleted.",
+                quoted(&unknown),
+                quoted(allowed)
+            )))
+        }
+        Some(other) => {
+            let kind = match other {
+                Value::Array(_) => "an array",
+                Value::String(_) => "a string",
+                Value::Number(_) => "a number",
+                _ => "a boolean",
+            };
+            Some(tool_err(&format!(
+                "{operation} arguments must be a JSON object, not {kind}. Nothing was deleted."
+            )))
+        }
+    }
+}
+
 async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
     let default_params = json!({});
     let params = req.get("params").unwrap_or(&default_params);
@@ -737,6 +796,9 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
         }
         "traz_rollback" => {
+            if let Some(err) = reject_unexpected_arguments(params, ROLLBACK_ARGUMENTS, name) {
+                return err;
+            }
             // A rollback deletes memory, so it is scoped to this client's own
             // events and needs a trustworthy client identity.
             let tool = match session.destructive_scope_tool() {
@@ -750,12 +812,23 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             // back the main agent.
             let agent_id = match args.get("agent_id") {
                 None | Some(Value::Null) => None,
+                Some(Value::String(a)) if a.trim().is_empty() => {
+                    return tool_err(
+                        "Argument 'agent_id' must not be empty; omit it to roll back the main \
+                         agent. Nothing was deleted.",
+                    );
+                }
                 Some(Value::String(a)) => Some(a.as_str()),
-                Some(_) => return tool_err("Argument 'agent_id' must be a string."),
+                Some(_) => {
+                    return tool_err("Argument 'agent_id' must be a string. Nothing was deleted.");
+                }
             };
 
             let owner = traz_core::EventOwner::new(tool).with_agent(agent_id.map(str::to_owned));
-            let branch = traz_integrations::git::get_current_branch_normalized();
+            let branch = match traz_integrations::git::branch_for_deletion() {
+                Ok(branch) => branch,
+                Err(e) => return tool_err(&e.to_string()),
+            };
             match db.rollback_to_checkpoint(&owner, branch.as_deref()).await {
                 Ok(outcome) if outcome.deleted_events > 0 => tool_ok(&format!(
                     "Rolled back to checkpoint #{}: forgot {} event(s) written by '{}' after it. \
@@ -770,6 +843,9 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
         }
         "traz_rollup" => {
+            if let Some(err) = reject_unexpected_arguments(params, ROLLUP_ARGUMENTS, name) {
+                return err;
+            }
             let (Some(agent_id), Some(summary)) = (
                 args.get("agent_id").and_then(|s| s.as_str()),
                 args.get("summary").and_then(|s| s.as_str()),
@@ -787,7 +863,10 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                 return err;
             }
 
-            let branch = traz_integrations::git::get_current_branch_normalized();
+            let branch = match traz_integrations::git::branch_for_deletion() {
+                Ok(branch) => branch,
+                Err(e) => return tool_err(&e.to_string()),
+            };
             let scope = traz_db::RollupScope::Exact { tool, agent_id };
             let author = session.owner(None);
             match db
@@ -1596,6 +1675,78 @@ mod tests {
         let titles = all_titles(&db).await;
         assert!(!titles.contains(&"claude after".to_string()));
         assert!(titles.contains(&"cursor after".to_string()));
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_destructive_tools_reject_malformed_or_unknown_arguments() {
+        let (db, test_dir) = setup_test_env("destructive_bad_args").await;
+        let claude = initialized_session("claude-code");
+        add_checkpoint(&db, &claude, "main cp", None).await;
+        add_checkpoint(&db, &claude, "planner cp", Some("planner")).await;
+        add_note(&db, &claude, "main after", None).await;
+        add_note(&db, &claude, "planner after", Some("planner")).await;
+        let raw = |name: &str, arguments: Value| json!({ "params": { "name": name, "arguments": arguments } });
+
+        for (name, arguments, expect) in [
+            // A misspelled agent_id would otherwise roll back the main agent.
+            (
+                "traz_rollback",
+                json!({ "agentId": "planner" }),
+                "'agentId'",
+            ),
+            ("traz_rollback", json!({ "agent": "planner" }), "'agent'"),
+            (
+                "traz_rollback",
+                json!({ "agent_id": "" }),
+                "must not be empty",
+            ),
+            (
+                "traz_rollback",
+                json!({ "agent_id": "   " }),
+                "must not be empty",
+            ),
+            // A non-object container would otherwise read as "no arguments".
+            ("traz_rollback", json!(["planner"]), "not an array"),
+            ("traz_rollback", json!("planner"), "not a string"),
+            ("traz_rollback", json!(1), "not a number"),
+            ("traz_rollback", json!(true), "not a boolean"),
+            (
+                "traz_rollup",
+                json!({ "agent_id": "planner", "summary": "s", "agentID": "x" }),
+                "'agentID'",
+            ),
+            ("traz_rollup", json!(["planner", "s"]), "not an array"),
+        ] {
+            let res = handle_tool_call(&db, &raw(name, arguments.clone()), &claude).await;
+            assert!(is_error(&res), "{name} {arguments}: {res}");
+            assert!(
+                text(&res).contains(expect),
+                "{name} {arguments}: {}",
+                text(&res)
+            );
+            assert!(text(&res).contains("Nothing was deleted"), "{}", text(&res));
+        }
+        assert_eq!(all_titles(&db).await.len(), 4, "nothing deleted");
+
+        // Many unknown names are listed briefly, with a count of the rest.
+        let many: serde_json::Map<String, Value> =
+            (0..8).map(|i| (format!("k{i}"), json!(1))).collect();
+        let res = handle_tool_call(&db, &raw("traz_rollback", Value::Object(many)), &claude).await;
+        assert!(text(&res).contains("and 3 more"), "{}", text(&res));
+
+        // Missing or null arguments mean none were given: the main agent.
+        for req in [
+            json!({ "params": { "name": "traz_rollback" } }),
+            raw("traz_rollback", Value::Null),
+        ] {
+            let res = handle_tool_call(&db, &req, &claude).await;
+            assert!(!is_error(&res), "{req}: {res}");
+        }
+        let titles = all_titles(&db).await;
+        assert!(!titles.contains(&"main after".to_string()));
+        assert!(titles.contains(&"planner after".to_string()));
 
         cleanup_test_env(test_dir);
     }

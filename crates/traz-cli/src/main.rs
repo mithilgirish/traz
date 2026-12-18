@@ -581,7 +581,7 @@ async fn run_command(
 
         Commands::Rollback { tool, agent_id } => {
             let owner = cli_owner(&tool, agent_id)?;
-            let branch = traz_integrations::git::get_current_branch_normalized();
+            let branch = traz_integrations::git::branch_for_deletion()?;
             let outcome = db.rollback_to_checkpoint(&owner, branch.as_deref()).await?;
             if outcome.deleted_events > 0 {
                 print_success(&format!(
@@ -607,7 +607,7 @@ async fn run_command(
             summary,
             target_tool,
         } => {
-            let branch = traz_integrations::git::get_current_branch_normalized();
+            let branch = traz_integrations::git::branch_for_deletion()?;
             let outcome = run_rollup(
                 &db,
                 &agent_id,
