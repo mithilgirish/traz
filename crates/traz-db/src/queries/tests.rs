@@ -21,6 +21,7 @@ mod tests {
                 embeddings_enabled,
                 embeddings_model_path: None,
             },
+            write_lock: tokio::sync::Mutex::new(()),
         };
         db.migrate().await.unwrap();
         db

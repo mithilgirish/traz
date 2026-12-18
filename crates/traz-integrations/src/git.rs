@@ -179,8 +179,9 @@ pub fn generate_pre_push_hook() -> String {
     r#"#!/bin/sh
 # traz: auto-capture git pushes as engineering events
 current_branch=$(git branch --show-current)
-# Use `git remote get-url` to avoid exposing credentials that may be embedded in .git/config URLs
-remote_url=$(git remote get-url origin 2>/dev/null || echo "unknown")
+# Strip any credentials embedded in the remote URL (https://user:token@host/...)
+# before it is stored in the traz database.
+remote_url=$(git remote get-url origin 2>/dev/null | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]*@#\1#' || echo "unknown")
 commits=$(git log "origin/$current_branch..HEAD" --oneline 2>/dev/null | head -10)
 
 traz add --tool git --event-type pre_push \
@@ -241,7 +242,10 @@ pub fn install_post_commit_hook(repo_path: &Path) -> Result<()> {
         .args(["rev-parse", "--git-dir"])
         .current_dir(repo_path)
         .output()
-        .context("Not a git repository")?;
+        .context("Failed to run `git rev-parse --git-dir`")?;
+    if !output.status.success() {
+        anyhow::bail!("Not a git repository: {}", repo_path.display());
+    }
 
     let git_dir_raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let git_dir = Path::new(&git_dir_raw);
@@ -261,7 +265,10 @@ pub fn install_post_checkout_hook(repo_path: &Path) -> Result<()> {
         .args(["rev-parse", "--git-dir"])
         .current_dir(repo_path)
         .output()
-        .context("Not a git repository")?;
+        .context("Failed to run `git rev-parse --git-dir`")?;
+    if !output.status.success() {
+        anyhow::bail!("Not a git repository: {}", repo_path.display());
+    }
 
     let git_dir_raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let git_dir = Path::new(&git_dir_raw);
@@ -285,7 +292,10 @@ pub fn install_pre_push_hook(repo_path: &Path) -> Result<()> {
         .args(["rev-parse", "--git-dir"])
         .current_dir(repo_path)
         .output()
-        .context("Not a git repository")?;
+        .context("Failed to run `git rev-parse --git-dir`")?;
+    if !output.status.success() {
+        anyhow::bail!("Not a git repository: {}", repo_path.display());
+    }
 
     let git_dir_raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let git_dir = Path::new(&git_dir_raw);
@@ -330,6 +340,19 @@ mod tests {
         let pre_push = generate_pre_push_hook();
         assert!(pre_push.contains("#!/bin/sh"));
         assert!(pre_push.contains("traz add --tool git --event-type pre_push"));
+        // Credentials embedded in remote URLs must be stripped before logging.
+        assert!(pre_push.contains("sed -E"));
+    }
+
+    #[test]
+    fn test_hook_installation_outside_git_repo_fails() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("traz_nogit_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let res = install_post_commit_hook(&temp_dir);
+        assert!(res.is_err());
+        assert!(!temp_dir.join("hooks").exists());
+        fs::remove_dir_all(&temp_dir).unwrap();
     }
 
     #[test]

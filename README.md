@@ -46,7 +46,7 @@
 
 `traz` is a local-first engineering memory layer designed specifically for AI-augmented development. 
 
-By capturing debugging history, architectural decisions, file modifications, and workflow traces as you code, `traz` establishes a highly searchable, persistent context timeline. This timeline is securely stored in a local SQLite vector database and automatically exposed via the **Model Context Protocol (MCP)**. This enables any compatible AI agent (Claude Code, Cursor, Aider, Gemini CLI, OpenAI Codex) to instantly synchronize context without manual developer intervention or copy-pasting.
+By capturing debugging history, architectural decisions, file modifications, and workflow traces as you code, `traz` establishes a highly searchable, persistent context timeline. This timeline is stored in a local SQLite database (FTS5 keyword index plus optional on-device embeddings) and automatically exposed via the **Model Context Protocol (MCP)**. This enables any compatible AI agent (Claude Code, Cursor, Aider, Gemini CLI, OpenAI Codex) to instantly synchronize context without manual developer intervention or copy-pasting.
 
 ## The Context Fragmentation Problem
 
@@ -72,7 +72,7 @@ graph TD
     A[Claude Code] -->|stdio / MCP| C(traz MCP Server)
     B[Cursor IDE] -->|stdio / MCP| C
     D[CLI / Shell Hooks] -->|Commands| C
-    C --> E[(SQLite Vector DB)]
+    C --> E[(SQLite + FTS5 DB)]
     C --> F[fastembed-rs ONNX]
     E --> G[Timeline Engine]
 ```
@@ -138,7 +138,7 @@ traz init
 
 Running `traz init` performs the following automated steps:
 1. Creates the `.traz/` local directory.
-2. Initializes the SQLite schema (`traz.db`) and vector index.
+2. Initializes the SQLite schema (`traz.db`) and FTS5 full-text index.
 3. Automatically appends `.traz/` to your `.gitignore` to prevent committing the database to remote version control.
 
 ## Command Line Interface Reference
@@ -267,17 +267,17 @@ Once configured, the AI tool will automatically query the `traz` server on initi
 
 ### Semantic Vector Search
 
-By default, `traz` generates local embeddings for all ingested events using an ONNX-accelerated MiniLM model (`fastembed-rs`). This enables semantic retrieval, allowing you to find contextually relevant history even when exact keywords are omitted.
+Semantic search is opt-in. After `traz init --with-embeddings` (one-time ~90MB model download), `traz` generates local embeddings for ingested events using an ONNX-accelerated MiniLM model (`fastembed-rs`), and `traz backfill-embeddings` covers older events. Results from keyword (FTS5) and semantic search are merged with Reciprocal Rank Fusion and listed in rank order. Similarity is computed by a linear scan, which is fast for typical personal timelines (thousands of events) but is not an ANN index.
 
 ```bash
 $ traz search "database connection pooling"
 
-[semantic search] Search: "database connection pooling" (2 results)
+[search] Search: "database connection pooling" (2 results)
 ─────────────────────────────────────────────
- 1. Added pg_bouncer for connections (72%)
+ 1. Added pg_bouncer for connections
     Tool: cursor       Type: commit     Age: 3d ago     Tags: #db
 
- 2. Re-architected connection lifecycle (64%)
+ 2. Re-architected connection lifecycle
     Tool: gemini       Type: refactor   Age: 1w ago     Tags: #db #performance
 ```
 

@@ -53,17 +53,48 @@ async fn validate_host(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, axum::http::StatusCode> {
-    if let Some(host) = req.headers().get(axum::http::header::HOST) {
-        let host_str = host.to_str().unwrap_or_default();
-        if host_str == "localhost"
-            || host_str.starts_with("127.0.0.1")
-            || host_str.starts_with("localhost:")
-            || host_str.starts_with("[::1]")
-        {
-            return Ok(next.run(req).await);
-        }
+    if let Some(host) = req.headers().get(axum::http::header::HOST)
+        && is_loopback_authority(host.to_str().unwrap_or_default())
+    {
+        return Ok(next.run(req).await);
     }
     Err(axum::http::StatusCode::BAD_REQUEST)
+}
+
+/// Returns true only if `authority` is exactly a loopback host, optionally with a
+/// numeric port. Prefix matching is NOT safe: `127.0.0.1.evil.com` or
+/// `localhost.evil.com` would pass, enabling DNS-rebinding attacks.
+fn is_loopback_authority(authority: &str) -> bool {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 literal: [::1] or [::1]:port
+        match rest.split_once(']') {
+            Some((h, "")) => (h, None),
+            Some((h, tail)) => match tail.strip_prefix(':') {
+                Some(p) => (h, Some(p)),
+                None => return false,
+            },
+            None => return false,
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if let Some(p) = port
+        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Returns true only for `http://<loopback>[:port]` origins.
+fn is_loopback_origin(origin: &[u8]) -> bool {
+    std::str::from_utf8(origin)
+        .ok()
+        .and_then(|o| o.strip_prefix("http://"))
+        .is_some_and(is_loopback_authority)
 }
 
 /// Build the traz REST API router.
@@ -72,10 +103,7 @@ pub fn create_router(db: Arc<Db>) -> Router {
 
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _| {
-            let origin = origin.as_bytes();
-            origin.starts_with(b"http://localhost")
-                || origin.starts_with(b"http://127.0.0.1")
-                || origin.starts_with(b"http://[::1]")
+            is_loopback_origin(origin.as_bytes())
         }))
         .allow_methods(tower_http::cors::Any)
         .allow_headers(tower_http::cors::Any);
@@ -492,6 +520,34 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
         cleanup_test_env(test_dir);
+    }
+
+    #[test]
+    fn test_loopback_authority_rejects_rebinding_hosts() {
+        for ok in [
+            "localhost",
+            "localhost:4000",
+            "127.0.0.1",
+            "127.0.0.1:4000",
+            "[::1]",
+            "[::1]:4000",
+        ] {
+            assert!(is_loopback_authority(ok), "{ok} should be allowed");
+        }
+        for bad in [
+            "127.0.0.1.evil.com",
+            "127.0.0.1.evil.com:4000",
+            "localhost.evil.com",
+            "localhost:evil",
+            "[::1].evil.com",
+            "evil.com",
+            "",
+        ] {
+            assert!(!is_loopback_authority(bad), "{bad} should be rejected");
+        }
+        assert!(is_loopback_origin(b"http://localhost:5173"));
+        assert!(!is_loopback_origin(b"http://localhost.evil.com"));
+        assert!(!is_loopback_origin(b"http://127.0.0.1.evil.com"));
     }
 
     #[tokio::test]

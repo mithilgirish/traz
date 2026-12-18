@@ -52,7 +52,11 @@ async fn main() -> Result<()> {
         Some(command) => {
             let needs_tracing = matches!(&command, Commands::Serve { .. } | Commands::Mcp);
             if needs_tracing {
-                tracing_subscriber::fmt::init();
+                // Logs MUST go to stderr: for `traz mcp`, stdout is the JSON-RPC channel
+                // and any log line written there corrupts the protocol stream.
+                tracing_subscriber::fmt()
+                    .with_writer(std::io::stderr)
+                    .init();
             }
 
             let db_existed = config.db_path.exists();
@@ -158,7 +162,7 @@ async fn run_command(
             }
 
             if with_embeddings {
-                println!("  Downloading embedding model (all-MiniLM-L6-v2, ~25MB)...");
+                println!("  Downloading embedding model (all-MiniLM-L6-v2, ~90MB)...");
                 let spinner_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
                 let spinner_running_clone = spinner_running.clone();
                 let spinner_handle = std::thread::spawn(move || {
@@ -372,7 +376,8 @@ async fn run_command(
                     results.len()
                 ));
 
-                for (idx, (event, score)) in results.iter().enumerate() {
+                // Results are ordered by RRF score; raw RRF values are not percentages.
+                for (idx, (event, _)) in results.iter().enumerate() {
                     let num = idx + 1;
                     let age = display::relative_time(&event.timestamp);
                     let tags_str = event
@@ -388,13 +393,7 @@ async fn run_command(
 
                     let highlighted_title = highlight_term(&event.title, &query);
 
-                    let score_str = if *score >= 0.99 {
-                        format!("{GREEN}(exact match){RESET}")
-                    } else {
-                        format!("{GREEN}({:.0}%){RESET}", score * 100.0)
-                    };
-
-                    println!("  {:>2}. {} {}", num, highlighted_title, score_str);
+                    println!("  {:>2}. {}", num, highlighted_title);
                     println!(
                         "      {DIM}Tool:{RESET} {:<12} {DIM}Type:{RESET} {:<12} {DIM}Age:{RESET} {:<10} {DIM}Tags:{RESET} {}",
                         event.tool, event.event_type, age, tags_str
@@ -659,12 +658,15 @@ async fn run_command(
             } else {
                 traz_core::OutputFormat::Markdown
             };
-            let branch_name = traz_integrations::git::get_current_branch_normalized()
-                .unwrap_or_else(|| "main".to_string());
-            let branch_names = db
-                .get_ancestor_branches(&branch_name)
-                .await
-                .unwrap_or_else(|_| vec!["main".to_string()]);
+            // Outside git, events have a NULL branch: don't filter them out.
+            let branch_names: Vec<String> =
+                match traz_integrations::git::get_current_branch_normalized() {
+                    Some(bn) => db
+                        .get_ancestor_branches(&bn)
+                        .await
+                        .unwrap_or_else(|_| vec!["main".to_string()]),
+                    None => Vec::new(),
+                };
             let branch_refs: Vec<&str> = branch_names.iter().map(|s| s.as_str()).collect();
             let branch_filter = if branch_refs.is_empty() {
                 None
@@ -827,7 +829,7 @@ async fn run_command(
         }
 
         Commands::Export => {
-            let events = db.get_timeline(u32::MAX).await?;
+            let events = db.get_all_events().await?;
             let json = serde_json::to_string_pretty(&events)?;
             println!("{}", json);
         }
@@ -1551,12 +1553,25 @@ fn highlight_term(title: &str, query: &str) -> String {
     let query_lower = query.to_lowercase();
     let title_lower = title.to_lowercase();
 
+    // Byte offsets found in the lowercased strings are only valid in the originals
+    // when lowercasing preserves byte lengths (always true for ASCII). Otherwise
+    // skip highlighting rather than risk slicing inside a UTF-8 character.
+    if title_lower.len() != title.len() || query_lower.len() != query.len() {
+        return title.to_string();
+    }
+
     let mut result = String::new();
     let mut last_idx = 0;
 
     while let Some(start_idx) = title_lower[last_idx..].find(&query_lower) {
         let match_start = last_idx + start_idx;
         let match_end = match_start + query.len();
+        if match_end > title.len()
+            || !title.is_char_boundary(match_start)
+            || !title.is_char_boundary(match_end)
+        {
+            break;
+        }
 
         result.push_str(&title[last_idx..match_start]);
         result.push_str("\x1b[1m");

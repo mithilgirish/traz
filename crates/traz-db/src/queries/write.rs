@@ -76,6 +76,7 @@ impl Db {
             None
         };
 
+        let _write_guard = self.write_lock.lock().await;
         let tx = self.conn.transaction().await?;
 
         // Auto-assign parent_event_id to build the DAG
@@ -188,11 +189,36 @@ impl Db {
 
     /// Mark the current state as a checkpoint by inserting a new checkpoint event.
     pub async fn mark_checkpoint(&self, branch: &str, message: Option<String>) -> Result<i64> {
-        let title = message.unwrap_or_else(|| "Memory Checkpoint".to_string());
+        let message = message
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "Memory Checkpoint".to_string());
 
-        let mut event =
-            traz_core::Event::new("traz".into(), "checkpoint".into(), title, None, None, None)
-                .with_branch(Some(branch.to_string()));
+        // Short single-line messages become the title. Longer checkpoint summaries
+        // (which agents are encouraged to write) keep a truncated first line as the
+        // title and store the full text in `summary`, instead of failing title validation.
+        let (title, summary) = if message.len() <= MAX_FIELD_LEN && !message.contains('\n') {
+            (message, None)
+        } else {
+            let first_line = message.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            let mut title: String = first_line.trim().chars().take(120).collect();
+            if title.len() < first_line.trim().len() {
+                title.push('…');
+            }
+            if title.is_empty() {
+                title = "Memory Checkpoint".to_string();
+            }
+            (title, Some(message))
+        };
+
+        let mut event = traz_core::Event::new(
+            "traz".into(),
+            "checkpoint".into(),
+            title,
+            summary,
+            None,
+            None,
+        )
+        .with_branch(Some(branch.to_string()));
         event.is_checkpoint = Some(true);
 
         self.insert_event(&event).await
@@ -234,6 +260,7 @@ impl Db {
         older_than_days: u32,
         summary: String,
     ) -> Result<(usize, i64)> {
+        let _write_guard = self.write_lock.lock().await;
         let tx = self.conn.transaction().await?;
 
         // 1. Find how many events we are compressing.
@@ -312,6 +339,7 @@ impl Db {
             validate_field("branch_name", b, MAX_FIELD_LEN)?;
         }
 
+        let _write_guard = self.write_lock.lock().await;
         let tx = self.conn.transaction().await?;
 
         // 1. Delete episodic events for the subagent, scoped by branch when provided.
@@ -504,6 +532,7 @@ impl Db {
             }
 
             if !embeddings_batch.is_empty() {
+                let _write_guard = self.write_lock.lock().await;
                 let tx = self.conn.transaction().await?;
                 let created_at = chrono::Utc::now().to_rfc3339();
                 for (id, bytes) in embeddings_batch {

@@ -175,6 +175,17 @@ impl Db {
         collect_events(rows).await
     }
 
+    /// Return every event, oldest first, with no result cap. Used by `traz export`
+    /// so backups are never silently truncated at `MAX_RESULTS`.
+    pub async fn get_all_events(&self) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+             FROM events ORDER BY timestamp ASC, id ASC",
+        ).await?;
+        let rows = stmt.query(()).await?;
+        collect_events(rows).await
+    }
+
     /// Get a single event by its UUID.
     pub async fn get_event_by_uuid(&self, uuid: &str) -> Result<Option<Event>> {
         let mut stmt = self.conn.prepare(

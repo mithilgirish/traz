@@ -65,6 +65,25 @@ pub fn session_key_for_branch(branch_name: &str) -> String {
         .collect()
 }
 
+/// Max bytes for hook-generated titles/summaries. Kept under the DB validation
+/// limits (500 / 10_000 bytes) so large tool outputs are truncated instead of
+/// the whole event being rejected and silently dropped.
+const HOOK_TITLE_MAX: usize = 480;
+const HOOK_SUMMARY_MAX: usize = 9_500;
+
+/// Truncate `s` to at most `max_bytes` on a UTF-8 char boundary, appending a marker.
+fn clamp_text(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    const MARKER: &str = "\n…[truncated by traz]";
+    let mut end = max_bytes.saturating_sub(MARKER.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &s[..end], MARKER)
+}
+
 pub async fn handle_hook(
     db: &Db,
     platform: &str,
@@ -294,6 +313,8 @@ pub async fn handle_hook(
                     _ => None,
                 };
 
+                let title = clamp_text(title, HOOK_TITLE_MAX);
+                let summary = summary.map(|s| clamp_text(s, HOOK_SUMMARY_MAX));
                 let branch = branch_name_opt.clone();
                 let event =
                     Event::new(platform.to_string(), event_type, title, summary, None, None)
@@ -311,11 +332,12 @@ pub async fn handle_hook(
 
         "file-edit" => {
             if let Some(ref file_path) = input.file_path {
-                let title = format!("Modified file: {}", file_path);
+                let title = clamp_text(format!("Modified file: {}", file_path), HOOK_TITLE_MAX);
                 let summary = input
                     .edits
                     .as_ref()
-                    .map(|e| serde_json::to_string_pretty(e).unwrap_or_default());
+                    .map(|e| serde_json::to_string_pretty(e).unwrap_or_default())
+                    .map(|s| clamp_text(s, HOOK_SUMMARY_MAX));
                 let branch = branch_name_opt.clone();
                 let event = Event::new(
                     platform.to_string(),
@@ -347,7 +369,7 @@ pub async fn handle_hook(
                     platform.to_string(),
                     "note".to_string(),
                     format!("Session ended: {}", platform),
-                    Some(last_msg.to_string()),
+                    Some(clamp_text(last_msg.to_string(), HOOK_SUMMARY_MAX)),
                     None,
                     None,
                 )

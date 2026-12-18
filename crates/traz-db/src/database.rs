@@ -8,6 +8,10 @@ pub struct Db {
     pub(crate) conn: libsql::Connection,
     pub(crate) path: PathBuf,
     pub config: traz_core::TrazConfig,
+    /// Serializes multi-statement write transactions. All callers share one
+    /// libSQL connection, so two concurrent `BEGIN`s (e.g. parallel REST
+    /// requests) would otherwise fail with "transaction within a transaction".
+    pub(crate) write_lock: tokio::sync::Mutex<()>,
 }
 
 impl Db {
@@ -83,6 +87,7 @@ impl Db {
             conn,
             path: db_path.to_path_buf(),
             config,
+            write_lock: tokio::sync::Mutex::new(()),
         };
         db_instance
             .migrate()

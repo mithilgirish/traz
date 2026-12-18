@@ -62,5 +62,3 @@ strip = true
 inherits = "release"
 lto = "thin"
 
-[patch.crates-io]
-hf-hub = { path = "crates/hf-hub" }

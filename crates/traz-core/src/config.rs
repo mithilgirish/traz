@@ -81,6 +81,13 @@ impl TrazConfig {
             config.api_port = p;
         }
 
+        // Escape hatch for CI / headless environments without ONNX runtime support.
+        if std::env::var("TRAZ_DISABLE_EMBEDDINGS")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+        {
+            config.embeddings_enabled = false;
+        }
+
         config
     }
 

@@ -152,6 +152,9 @@ pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
 
             "notifications/initialized" => continue,
 
+            // MCP spec: servers must answer `ping` with an empty result.
+            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -401,7 +404,7 @@ async fn handle_tool_call(db: &Db, req: &Value, experimental: bool) -> Value {
             if query.is_empty() {
                 return tool_err("Missing required argument: query");
             }
-            let query = &query[..query.len().min(500)];
+            let query = truncate_on_char_boundary(query, 500);
 
             let tool_filter = args.get("tool").and_then(|v| v.as_str());
             let type_filter = args.get("type").and_then(|v| v.as_str());
@@ -437,16 +440,12 @@ async fn handle_tool_call(db: &Db, req: &Value, experimental: bool) -> Value {
                 Ok(results) => {
                     let mut output = String::new();
                     output.push_str("[search]\n");
-                    for (idx, (event, score)) in results.iter().enumerate() {
-                        let score_str = if *score >= 0.99 {
-                            "exact match".to_string()
-                        } else {
-                            format!("{:.0}%", score * 100.0)
-                        };
+                    // Results are already ordered by RRF score. Raw RRF values (~0.01–0.03)
+                    // are not percentages, so only the rank is shown.
+                    for (idx, (event, _)) in results.iter().enumerate() {
                         output.push_str(&format!(
-                            "{}. [{}] {} - {} (tool: {}, type: {})\n",
+                            "{}. {} - {} (tool: {}, type: {})\n",
                             idx + 1,
-                            score_str,
                             event.title,
                             event.summary.as_deref().unwrap_or_default(),
                             event.tool,
@@ -535,23 +534,25 @@ async fn handle_tool_call(db: &Db, req: &Value, experimental: bool) -> Value {
                 .and_then(|d| d.as_bool())
                 .unwrap_or(false);
 
-            let branch_name = traz_integrations::git::get_current_branch_normalized()
-                .unwrap_or_else(|| "main".to_string());
-            let branch_names = db
-                .get_ancestor_branches(&branch_name)
-                .await
-                .unwrap_or_else(|_| vec!["main".to_string()]);
+            // Outside a git repo, events are stored with a NULL branch, so don't
+            // filter by branch at all (filtering to "main" would hide them).
+            let branch_names: Vec<String> =
+                match traz_integrations::git::get_current_branch_normalized() {
+                    Some(bn) => db
+                        .get_ancestor_branches(&bn)
+                        .await
+                        .unwrap_or_else(|_| vec!["main".to_string()]),
+                    None => Vec::new(),
+                };
             let branch_refs: Vec<&str> = branch_names.iter().map(|s| s.as_str()).collect();
+            let branch_filter = if branch_refs.is_empty() {
+                None
+            } else {
+                Some(branch_refs)
+            };
 
             match db
-                .get_context_optimized(
-                    query,
-                    limit,
-                    format,
-                    max_tokens,
-                    deduplicate,
-                    Some(branch_refs),
-                )
+                .get_context_optimized(query, limit, format, max_tokens, deduplicate, branch_filter)
                 .await
             {
                 Ok(ctx) => tool_ok(&ctx),
@@ -736,7 +737,9 @@ async fn handle_tool_call(db: &Db, req: &Value, experimental: bool) -> Value {
                                     e.event_type,
                                     e.summary
                                         .as_deref()
-                                        .map(|s| format!(" — {}", &s[..s.len().min(80)]))
+                                        .map(|s| {
+                                            format!(" — {}", truncate_on_char_boundary(s, 80))
+                                        })
                                         .unwrap_or_default()
                                 ));
                             }
@@ -749,6 +752,19 @@ async fn handle_tool_call(db: &Db, req: &Value, experimental: bool) -> Value {
         }
         _ => tool_err(&format!("Unknown tool: {}", name)),
     }
+}
+
+/// Truncate `s` to at most `max_bytes`, backing off to a UTF-8 char boundary
+/// so multi-byte characters (emoji, CJK, em-dashes) never cause a panic.
+fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn tool_ok(text: &str) -> Value {
@@ -1177,6 +1193,42 @@ mod tests {
         });
         let res_diff = handle_tool_call(&db, &bad_diff, false).await;
         assert_eq!(res_diff["isError"], true);
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[test]
+    fn test_truncate_on_char_boundary_multibyte() {
+        let s = "é".repeat(100); // 200 bytes, 2 bytes per char
+        let t = truncate_on_char_boundary(&s, 81);
+        assert_eq!(t.len(), 80);
+        assert_eq!(truncate_on_char_boundary("abc", 10), "abc");
+    }
+
+    #[tokio::test]
+    async fn test_handle_tool_call_recap_and_search_multibyte_no_panic() {
+        let (db, test_dir) = setup_test_env("multibyte").await;
+        let summary = format!("{}—tail", "日本語".repeat(10));
+        db.insert_event(&Event::new(
+            "cursor".to_string(),
+            "feature".to_string(),
+            "Unicode summary".to_string(),
+            Some(summary),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+
+        let recap = json!({ "params": { "name": "traz_recap", "arguments": {} } });
+        let res = handle_tool_call(&db, &recap, false).await;
+        assert!(res.get("isError").is_none());
+
+        let long_query = "🚀".repeat(200);
+        let search = json!({
+            "params": { "name": "traz_search", "arguments": { "query": long_query } }
+        });
+        let _ = handle_tool_call(&db, &search, false).await;
 
         cleanup_test_env(test_dir);
     }

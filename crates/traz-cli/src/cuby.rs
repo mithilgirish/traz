@@ -158,7 +158,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
             if args.is_empty() {
                 let lines = vec![
                     format!("{}Confused!{} 🌀", BOLD, RESET),
-                    format!("You need to tell me what to search for!"),
+                    "You need to tell me what to search for!".to_string(),
                     format!("Example: {}traz cuby ask \"memory leak\"{}", CYAN, RESET),
                 ];
                 print_cuby_side_by_side("dizzy", &lines);
@@ -173,7 +173,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
                 let lines = vec![
                     format!("{}My brain is blank!{} 🧠❌", BOLD, RESET),
                     format!("I couldn't find any memories matching '{}'.", query),
-                    format!("Are you sure you fed me that trace? Try another word!"),
+                    "Are you sure you fed me that trace? Try another word!".to_string(),
                 ];
                 print_cuby_side_by_side("dizzy", &lines);
             } else {
@@ -211,7 +211,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
             if args.is_empty() {
                 let lines = vec![
                     format!("{}Wait! What are we eating?{} 🍕", BOLD, RESET),
-                    format!("Please specify a memory title to feed me!"),
+                    "Please specify a memory title to feed me!".to_string(),
                     format!(
                         "Example: {}traz cuby feed \"Fixed login database bug\"{}",
                         CYAN, RESET
@@ -250,7 +250,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
                 format!("{}*NOM NOM NOM* Delicious!{} 😋", BOLD, RESET),
                 format!("I swallowed a new memory #{}! {}", id, title),
                 format!("My vault now contains {} memories!", total),
-                format!("Thank you for the delicious context!"),
+                "Thank you for the delicious context!".to_string(),
             ];
 
             print_cuby_side_by_side("excited", &lines);
@@ -261,8 +261,8 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
             if recent.is_empty() {
                 let lines = vec![
                     format!("{}Zzz... *snore*...{}", BOLD, RESET),
-                    format!("My memory is completely empty!"),
-                    format!("Feed me some code events so I have something to talk about!"),
+                    "My memory is completely empty!".to_string(),
+                    "Feed me some code events so I have something to talk about!".to_string(),
                 ];
                 print_cuby_side_by_side("asleep", &lines);
             } else {
@@ -329,11 +329,10 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
             if args.is_empty() {
                 let lines = vec![
                     format!("{}Which mood?{} 🤔", BOLD, RESET),
-                    format!("Tell me which mood to show! Available moods:"),
-                    format!("  neutral, happy, sad, angry, surprised, wink, suspicious,"),
-                    format!(
-                        "  error, excited, dizzy, asleep, crying, focused, derp, chill, premium"
-                    ),
+                    "Tell me which mood to show! Available moods:".to_string(),
+                    "  neutral, happy, sad, angry, surprised, wink, suspicious,".to_string(),
+                    "  error, excited, dizzy, asleep, crying, focused, derp, chill, premium"
+                        .to_string(),
                 ];
                 print_cuby_side_by_side("curious", &lines);
                 return Ok(());
@@ -373,12 +372,8 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
             if quote.is_empty() {
                 let lines = vec![
                     format!("{}Invalid mood: '{}'{} 😵", BOLD, requested_mood, RESET),
-                    format!(
-                        "Valid moods: neutral, happy, sad, angry, surprised, wink, suspicious,"
-                    ),
-                    format!(
-                        "             error, excited, dizzy, asleep, crying, focused, derp, chill, premium"
-                    ),
+                    "Valid moods: neutral, happy, sad, angry, surprised, wink, suspicious,".to_string(),
+                    "             error, excited, dizzy, asleep, crying, focused, derp, chill, premium".to_string(),
                 ];
                 print_cuby_side_by_side("derp", &lines);
             } else {
@@ -435,7 +430,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
         _ => {
             let lines = vec![
                 format!("{}Beep? I don't know that command!{} ❓", BOLD, RESET),
-                format!("Here are the commands I understand:"),
+                "Here are the commands I understand:".to_string(),
                 format!(
                     "  {}cuby status{}       - Check my mood and memory status",
                     CYAN, RESET
