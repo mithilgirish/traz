@@ -225,6 +225,10 @@ pub enum Commands {
     Rollback,
 
     /// Rollup subagent memory into a single summary event and delete the subagent's episodic memory
+    ///
+    /// Only the subagent's events on the current branch (or, outside git, events
+    /// with no branch) are deleted. Checkpoints are always kept. The summary event
+    /// is recorded as written by `cli`.
     Rollup {
         /// The agent ID to rollup
         #[arg(short, long)]
@@ -233,6 +237,11 @@ pub enum Commands {
         /// The summary text for the rollup event
         #[arg(short, long)]
         summary: String,
+
+        /// Tool whose subagent to roll up (e.g. cursor, claude-code). Needed when
+        /// more than one tool has events for this agent ID; otherwise inferred.
+        #[arg(long)]
+        target_tool: Option<String>,
     },
 
     /// Show full details of a specific event

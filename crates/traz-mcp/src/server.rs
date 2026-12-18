@@ -297,7 +297,7 @@ fn build_tool_definitions(experimental: bool) -> Value {
         }),
         json!({
             "name": "traz_rollup",
-            "description": "Roll up a subagent's memory into a single summary event, deleting their granular episodic memory to keep the main context window clean.",
+            "description": "Roll up one of your own subagents' memory into a single summary event, deleting that subagent's granular episodic memory on the current branch to keep the main context window clean. Only this client's subagent is affected: other clients' events, other agents' events, other branches and all checkpoints are kept.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -488,7 +488,10 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
         }
         "traz_add" => {
-            let resolved = session.resolve_tool(args.get("tool").and_then(|t| t.as_str()));
+            let resolved = match session.resolve_tool(args.get("tool").and_then(|t| t.as_str())) {
+                Ok(resolved) => resolved,
+                Err(e) => return tool_err(&e.to_string()),
+            };
             let event_type = args
                 .get("type")
                 .and_then(|t| t.as_str())
@@ -711,24 +714,53 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
         }
         "traz_rollup" => {
-            let agent_id = args.get("agent_id").and_then(|s| s.as_str());
-            let summary = args.get("summary").and_then(|s| s.as_str());
+            let (Some(agent_id), Some(summary)) = (
+                args.get("agent_id").and_then(|s| s.as_str()),
+                args.get("summary").and_then(|s| s.as_str()),
+            ) else {
+                return tool_err("Missing required arguments: agent_id, summary");
+            };
 
-            if let (Some(a), Some(s)) = (agent_id, summary) {
-                let branch = traz_integrations::git::get_current_branch_normalized();
-                let owner = session.owner(None);
-                match db
-                    .rollup_agent_memory(a, s.to_string(), branch, &owner)
-                    .await
-                {
-                    Ok(id) => tool_ok(&format!(
-                        "Rolled up subagent memory into summary event #{}",
-                        id
-                    )),
-                    Err(e) => tool_err(&e.to_string()),
+            // A rollup deletes memory, so it is scoped to this client's own
+            // subagents and needs a trustworthy client identity.
+            let tool = match session.destructive_scope_tool() {
+                Ok(tool) => tool,
+                Err(e) => return tool_err(&e.to_string()),
+            };
+            // The model must not be able to point the deletion at another
+            // client's memory through a stray argument.
+            for key in ["tool", "target_tool"] {
+                let Some(claimed) = args
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                else {
+                    continue;
+                };
+                let names_this_client = claimed.len() <= crate::session::MAX_TOOL_ARG_BYTES
+                    && crate::session::normalize_client_name(claimed).as_deref() == Some(tool);
+                if !names_this_client {
+                    return tool_err(&format!(
+                        "traz_rollup only rolls up this client's own subagents (client '{tool}'); \
+                         the '{key}' argument cannot select another client. Use the traz CLI \
+                         (`traz rollup --target-tool ...`) to roll up another client's subagent."
+                    ));
                 }
-            } else {
-                tool_err("Missing required arguments: agent_id, summary")
+            }
+
+            let branch = traz_integrations::git::get_current_branch_normalized();
+            let scope = traz_db::RollupScope::Exact { tool, agent_id };
+            let author = session.owner(None);
+            match db
+                .rollup_agent_memory(scope, branch.as_deref(), summary, &author)
+                .await
+            {
+                Ok(outcome) => tool_ok(&format!(
+                    "Rolled up {} events of subagent '{}' into summary event #{}. Checkpoints were kept.",
+                    outcome.rolled_up_events, agent_id, outcome.summary_event_id
+                )),
+                Err(e) => tool_err(&e.to_string()),
             }
         }
         "traz_recap" => {
@@ -1177,10 +1209,180 @@ mod tests {
         let events = db.get_all_events().await.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].tool, "cursor");
+        let meta = events[0].metadata.as_ref().unwrap();
+        assert_eq!(meta["rolled_up_agent_id"], "explorer");
+        assert_eq!(meta["rolled_up_tool"], "cursor");
+        assert_eq!(meta["rolled_up_events"], 1);
+
+        cleanup_test_env(test_dir);
+    }
+
+    fn is_error(res: &Value) -> bool {
+        res.get("isError").and_then(Value::as_bool) == Some(true)
+    }
+
+    fn text(res: &Value) -> &str {
+        res["content"][0]["text"].as_str().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_traz_add_reported_tool_bounds() {
+        let (db, test_dir) = setup_test_env("reported_bounds").await;
+        let session = initialized_session("claude-code");
+        let add = |tool: String, title: &'static str| {
+            call(
+                "traz_add",
+                json!({ "tool": tool, "type": "note", "title": title }),
+            )
+        };
+
+        // Exactly 500 bytes: accepted and preserved.
+        let at_limit = "t".repeat(crate::session::MAX_TOOL_ARG_BYTES);
+        let res = handle_tool_call(&db, &add(at_limit.clone(), "at limit"), &session).await;
+        assert!(!is_error(&res), "{res}");
+
+        // 501 bytes, 251 two-byte characters (502 bytes), and 1 MB: rejected.
+        for tool in [
+            "t".repeat(crate::session::MAX_TOOL_ARG_BYTES + 1),
+            "é".repeat(crate::session::MAX_TOOL_ARG_BYTES / 2 + 1),
+            "x".repeat(1_000_000),
+        ] {
+            let res = handle_tool_call(&db, &add(tool, "too long"), &session).await;
+            assert!(is_error(&res), "{res}");
+            assert!(text(&res).contains("too long"), "{}", text(&res));
+            assert!(text(&res).len() < 200, "error must not echo the input");
+        }
+
+        let events = db.get_all_events().await.unwrap();
+        assert_eq!(events.len(), 1, "rejected calls inserted nothing");
+        assert_eq!(events[0].tool, "claude-code", "session owner unchanged");
         assert_eq!(
-            events[0].metadata.as_ref().unwrap()["rolled_up_agent_id"],
-            "explorer"
+            events[0].metadata.as_ref().unwrap()["reported_tool"],
+            at_limit
         );
+
+        // Same rule without a client identity.
+        let anonymous = McpSession::new(false, None);
+        let res = handle_tool_call(&db, &add("t".repeat(501), "anon"), &anonymous).await;
+        assert!(is_error(&res));
+        assert_eq!(db.get_all_events().await.unwrap().len(), 1);
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_rollup_requires_client_identity() {
+        let (db, test_dir) = setup_test_env("rollup_no_identity").await;
+        let anonymous = McpSession::new(false, None);
+        // Writes without an identity still work (recorded as "unknown").
+        handle_tool_call(
+            &db,
+            &call(
+                "traz_add",
+                json!({ "type": "note", "title": "sub", "agent_id": "planner" }),
+            ),
+            &anonymous,
+        )
+        .await;
+
+        let res = handle_tool_call(
+            &db,
+            &call(
+                "traz_rollup",
+                json!({ "agent_id": "planner", "summary": "s" }),
+            ),
+            &anonymous,
+        )
+        .await;
+        assert!(is_error(&res));
+        assert!(text(&res).contains("TRAZ_CLIENT_NAME"), "{}", text(&res));
+        assert_eq!(
+            db.get_all_events().await.unwrap().len(),
+            1,
+            "nothing deleted"
+        );
+
+        // A client literally named "unknown" shares the fallback name: refused too.
+        let reserved = initialized_session("unknown");
+        let res = handle_tool_call(
+            &db,
+            &call(
+                "traz_rollup",
+                json!({ "agent_id": "planner", "summary": "s" }),
+            ),
+            &reserved,
+        )
+        .await;
+        assert!(is_error(&res));
+        assert_eq!(
+            db.get_all_events().await.unwrap().len(),
+            1,
+            "nothing deleted"
+        );
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_rollup_cannot_be_redirected_by_tool_argument() {
+        let (db, test_dir) = setup_test_env("rollup_redirect").await;
+        let cursor = initialized_session("cursor");
+        let claude = initialized_session("claude-code");
+        for (session, title) in [(&cursor, "cursor sub"), (&claude, "claude sub")] {
+            handle_tool_call(
+                &db,
+                &call(
+                    "traz_add",
+                    json!({ "type": "note", "title": title, "agent_id": "planner" }),
+                ),
+                session,
+            )
+            .await;
+        }
+
+        for key in ["tool", "target_tool"] {
+            let res = handle_tool_call(
+                &db,
+                &call(
+                    "traz_rollup",
+                    json!({ "agent_id": "planner", "summary": "s", key: "claude-code" }),
+                ),
+                &cursor,
+            )
+            .await;
+            assert!(is_error(&res), "{key}: {res}");
+        }
+        assert_eq!(
+            db.get_all_events().await.unwrap().len(),
+            2,
+            "nothing deleted"
+        );
+
+        // Naming itself (any spelling that normalizes the same) or a blank value is fine.
+        let res = handle_tool_call(
+            &db,
+            &call(
+                "traz_rollup",
+                json!({ "agent_id": "planner", "summary": "s", "tool": " Cursor ", "target_tool": "  " }),
+            ),
+            &cursor,
+        )
+        .await;
+        assert!(!is_error(&res), "{res}");
+        assert!(text(&res).contains("Rolled up 1 events"), "{}", text(&res));
+
+        let titles: Vec<String> = db
+            .get_all_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.title)
+            .collect();
+        assert!(
+            titles.contains(&"claude sub".to_string()),
+            "other client's subagent kept: {titles:?}"
+        );
+        assert!(!titles.contains(&"cursor sub".to_string()));
 
         cleanup_test_env(test_dir);
     }
