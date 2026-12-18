@@ -765,7 +765,7 @@ mod tests {
         let db = test_db().await;
         let owner = traz_core::EventOwner::new("claude-code");
         let id = db
-            .mark_checkpoint("main", Some("Before refactor".into()), &owner)
+            .mark_checkpoint(Some("main"), Some("Before refactor".into()), &owner)
             .await
             .unwrap();
 
@@ -783,7 +783,10 @@ mod tests {
     async fn test_mark_checkpoint_records_subagent_owner() {
         let db = test_db().await;
         let owner = traz_core::EventOwner::new("cursor").with_agent(Some("planner".into()));
-        let id = db.mark_checkpoint("feat/x", None, &owner).await.unwrap();
+        let id = db
+            .mark_checkpoint(Some("feat/x"), None, &owner)
+            .await
+            .unwrap();
 
         let cp = db.get_event(id).await.unwrap().unwrap();
         assert_eq!(cp.tool, "cursor");
@@ -797,7 +800,7 @@ mod tests {
         let message = format!("First line of the summary\n{}", "detail ".repeat(200));
         let id = db
             .mark_checkpoint(
-                "main",
+                Some("main"),
                 Some(message.clone()),
                 &traz_core::EventOwner::new("cli"),
             )
@@ -1544,6 +1547,491 @@ mod tests {
                     .is_err()
             );
             assert_eq!(db.get_all_events().await.unwrap().len(), 1);
+        }
+    }
+
+    // ── Rollback: owner scope, branch scope, transactionality ───────────────
+
+    mod rollback {
+        use super::test_db;
+        use crate::database::Db;
+        use crate::{RollbackError, RollbackOutcome};
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+        use traz_core::{Event, EventOwner};
+
+        const MAIN: Option<&str> = Some("main");
+
+        fn owner(tool: &str, agent: Option<&str>) -> EventOwner {
+            EventOwner::new(tool).with_agent(agent.map(str::to_owned))
+        }
+
+        /// Insert a note written by `tool`/`agent` and return its ID. The
+        /// parent is assigned automatically, as for every real write.
+        async fn note(
+            db: &Db,
+            tool: &str,
+            agent: Option<&str>,
+            branch: Option<&str>,
+            title: &str,
+        ) -> i64 {
+            let mut e = Event::new(tool.into(), "note".into(), title.into(), None, None, None)
+                .with_branch(branch.map(str::to_owned));
+            if let Some(a) = agent {
+                e = e.with_agent(a.into());
+            }
+            db.insert_event(&e).await.unwrap()
+        }
+
+        async fn checkpoint(
+            db: &Db,
+            tool: &str,
+            agent: Option<&str>,
+            branch: Option<&str>,
+            title: &str,
+        ) -> i64 {
+            db.mark_checkpoint(branch, Some(title.into()), &owner(tool, agent))
+                .await
+                .unwrap()
+        }
+
+        async fn rollback(
+            db: &Db,
+            tool: &str,
+            agent: Option<&str>,
+            branch: Option<&str>,
+        ) -> anyhow::Result<RollbackOutcome> {
+            db.rollback_to_checkpoint(&owner(tool, agent), branch).await
+        }
+
+        fn rollback_error(e: anyhow::Error) -> RollbackError {
+            e.downcast_ref::<RollbackError>()
+                .unwrap_or_else(|| panic!("expected RollbackError, got: {e:#}"))
+                .clone()
+        }
+
+        async fn titles(db: &Db) -> HashSet<String> {
+            db.get_all_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.title)
+                .collect()
+        }
+
+        /// Every event's (id, parent), to compare whole-database state.
+        async fn snapshot(db: &Db) -> HashMap<i64, Option<i64>> {
+            db.get_all_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.id.unwrap(), e.parent_event_id))
+                .collect()
+        }
+
+        async fn assert_no_dangling_parents(db: &Db) {
+            let events = snapshot(db).await;
+            for (id, parent) in &events {
+                if let Some(p) = parent {
+                    assert!(
+                        events.contains_key(p),
+                        "#{id} points at missing parent #{p}"
+                    );
+                }
+            }
+        }
+
+        async fn scalar(db: &Db, sql: &str) -> i64 {
+            let mut rows = db.conn.query(sql, ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+        }
+
+        #[tokio::test]
+        async fn deletes_only_the_owners_events_after_its_checkpoint() {
+            let db = test_db().await;
+            note(&db, "claude-code", None, MAIN, "before").await;
+            let cp = checkpoint(&db, "claude-code", None, MAIN, "cp").await;
+            note(&db, "claude-code", None, MAIN, "wrong path 1").await;
+            note(&db, "claude-code", None, MAIN, "wrong path 2").await;
+
+            let out = rollback(&db, "claude-code", None, MAIN).await.unwrap();
+            assert_eq!(out.checkpoint_id, cp);
+            assert_eq!(out.deleted_events, 2);
+
+            let t = titles(&db).await;
+            assert_eq!(t, HashSet::from(["before".into(), "cp".into()]));
+            assert_no_dangling_parents(&db).await;
+        }
+
+        // Issue #8: a rollback by one agent does not delete another's events.
+        #[tokio::test]
+        async fn other_tools_events_after_the_checkpoint_are_kept() {
+            let db = test_db().await;
+            checkpoint(&db, "claude-code", None, MAIN, "claude cp").await;
+            note(&db, "claude-code", None, MAIN, "claude after").await;
+            note(&db, "cursor", None, MAIN, "cursor after").await;
+            note(&db, "git", None, MAIN, "commit after").await;
+
+            let out = rollback(&db, "claude-code", None, MAIN).await.unwrap();
+            assert_eq!(out.deleted_events, 1);
+            let t = titles(&db).await;
+            assert!(!t.contains("claude after"));
+            assert!(t.contains("cursor after"));
+            assert!(t.contains("commit after"));
+        }
+
+        #[tokio::test]
+        async fn main_agent_and_subagents_are_separate_owners() {
+            let db = test_db().await;
+            checkpoint(&db, "claude-code", None, MAIN, "main cp").await;
+            checkpoint(&db, "claude-code", Some("planner"), MAIN, "planner cp").await;
+            note(&db, "claude-code", None, MAIN, "main after").await;
+            note(&db, "claude-code", Some("planner"), MAIN, "planner after").await;
+            note(&db, "claude-code", Some("coder"), MAIN, "coder after").await;
+
+            // The main agent's rollback leaves every subagent alone.
+            let out = rollback(&db, "claude-code", None, MAIN).await.unwrap();
+            assert_eq!(out.deleted_events, 1);
+            let t = titles(&db).await;
+            assert!(!t.contains("main after"));
+            assert!(t.contains("planner after") && t.contains("coder after"));
+
+            // A subagent's rollback deletes only that subagent's events.
+            let out = rollback(&db, "claude-code", Some("planner"), MAIN)
+                .await
+                .unwrap();
+            assert_eq!(out.deleted_events, 1);
+            let t = titles(&db).await;
+            assert!(!t.contains("planner after"));
+            assert!(t.contains("coder after"));
+            assert!(t.contains("main cp") && t.contains("planner cp"));
+        }
+
+        #[tokio::test]
+        async fn same_agent_id_under_two_tools_rolls_back_independently() {
+            let db = test_db().await;
+            checkpoint(&db, "cursor", Some("planner"), MAIN, "cursor cp").await;
+            checkpoint(&db, "claude-code", Some("planner"), MAIN, "claude cp").await;
+            note(&db, "cursor", Some("planner"), MAIN, "cursor after").await;
+            note(&db, "claude-code", Some("planner"), MAIN, "claude after").await;
+
+            rollback(&db, "cursor", Some("planner"), MAIN)
+                .await
+                .unwrap();
+            let t = titles(&db).await;
+            assert!(!t.contains("cursor after"));
+            assert!(t.contains("claude after"));
+
+            rollback(&db, "claude-code", Some("planner"), MAIN)
+                .await
+                .unwrap();
+            let t = titles(&db).await;
+            assert!(!t.contains("claude after"));
+            assert!(t.contains("cursor cp") && t.contains("claude cp"));
+        }
+
+        #[tokio::test]
+        async fn returns_to_own_latest_checkpoint_and_keeps_every_checkpoint() {
+            let db = test_db().await;
+            checkpoint(&db, "claude-code", None, MAIN, "old cp").await;
+            note(&db, "claude-code", None, MAIN, "between cps").await;
+            let latest = checkpoint(&db, "claude-code", None, MAIN, "latest cp").await;
+            // Another owner's later checkpoint is not a rollback target and
+            // is never deleted.
+            checkpoint(&db, "cursor", None, MAIN, "cursor cp").await;
+            note(&db, "claude-code", None, MAIN, "after latest").await;
+
+            let out = rollback(&db, "claude-code", None, MAIN).await.unwrap();
+            assert_eq!(out.checkpoint_id, latest);
+            assert_eq!(out.deleted_events, 1);
+            let t = titles(&db).await;
+            for kept in ["old cp", "between cps", "latest cp", "cursor cp"] {
+                assert!(t.contains(kept), "{kept} kept");
+            }
+            assert!(!t.contains("after latest"));
+        }
+
+        #[tokio::test]
+        async fn branch_is_matched_exactly_including_no_branch() {
+            let db = test_db().await;
+            for branch in [MAIN, None, Some("feat/x")] {
+                checkpoint(&db, "claude-code", None, branch, "cp").await;
+            }
+            note(&db, "claude-code", None, MAIN, "main after").await;
+            note(&db, "claude-code", None, None, "nobranch after").await;
+            note(&db, "claude-code", None, Some("feat/x"), "feat after").await;
+
+            // Outside git (no branch) never touches `main`, and the reverse.
+            let out = rollback(&db, "claude-code", None, None).await.unwrap();
+            assert_eq!(out.deleted_events, 1);
+            let t = titles(&db).await;
+            assert!(!t.contains("nobranch after"));
+            assert!(t.contains("main after") && t.contains("feat after"));
+
+            let out = rollback(&db, "claude-code", None, MAIN).await.unwrap();
+            assert_eq!(out.deleted_events, 1);
+            let t = titles(&db).await;
+            assert!(!t.contains("main after"));
+            assert!(t.contains("feat after"));
+        }
+
+        #[tokio::test]
+        async fn detached_checkouts_do_not_share_a_scope() {
+            let db = test_db().await;
+            let a = Some("detached@aaaaaaaaaaaa");
+            let b = Some("detached@bbbbbbbbbbbb");
+            checkpoint(&db, "claude-code", None, a, "cp a").await;
+            checkpoint(&db, "claude-code", None, b, "cp b").await;
+            note(&db, "claude-code", None, a, "after a").await;
+            note(&db, "claude-code", None, b, "after b").await;
+
+            rollback(&db, "claude-code", None, a).await.unwrap();
+            let t = titles(&db).await;
+            assert!(!t.contains("after a"));
+            assert!(t.contains("after b"));
+        }
+
+        #[tokio::test]
+        async fn outside_git_checkpoint_round_trips() {
+            let db = test_db().await;
+            let cp = checkpoint(&db, "cli", None, None, "cp").await;
+            assert_eq!(db.get_event(cp).await.unwrap().unwrap().branch_name, None);
+            note(&db, "cli", None, None, "after").await;
+
+            let out = rollback(&db, "cli", None, None).await.unwrap();
+            assert_eq!((out.checkpoint_id, out.deleted_events), (cp, 1));
+        }
+
+        #[tokio::test]
+        async fn without_own_checkpoint_nothing_is_deleted() {
+            let db = test_db().await;
+            // A pre-#32 checkpoint was recorded as "traz": it belongs to no client.
+            checkpoint(&db, "traz", None, MAIN, "legacy cp").await;
+            checkpoint(&db, "cursor", None, MAIN, "cursor cp").await;
+            checkpoint(&db, "claude-code", None, None, "no-branch cp").await;
+            note(&db, "claude-code", None, MAIN, "after").await;
+            let before = snapshot(&db).await;
+
+            let err = rollback_error(rollback(&db, "claude-code", None, MAIN).await.unwrap_err());
+            assert_eq!(
+                err,
+                RollbackError::NoCheckpoint {
+                    owner: "claude-code".into(),
+                    branch: Some("main".into()),
+                    other_checkpoints: 2,
+                }
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("nothing was deleted"), "{msg}");
+            assert!(msg.contains("2 checkpoint(s)"), "{msg}");
+            assert_eq!(snapshot(&db).await, before);
+
+            // A subagent does not fall back to its parent's checkpoint.
+            checkpoint(&db, "claude-code", None, MAIN, "main cp").await;
+            note(&db, "claude-code", Some("planner"), MAIN, "planner after").await;
+            let err = rollback_error(
+                rollback(&db, "claude-code", Some("planner"), MAIN)
+                    .await
+                    .unwrap_err(),
+            );
+            assert!(
+                matches!(err, RollbackError::NoCheckpoint { ref owner, .. } if owner == "claude-code/planner"),
+                "{err:?}"
+            );
+            assert!(titles(&db).await.contains("planner after"));
+        }
+
+        #[tokio::test]
+        async fn nothing_after_the_checkpoint_is_a_successful_no_op() {
+            let db = test_db().await;
+            let cp = checkpoint(&db, "claude-code", None, MAIN, "cp").await;
+            note(&db, "cursor", None, MAIN, "cursor after").await;
+            let before = snapshot(&db).await;
+
+            let out = rollback(&db, "claude-code", None, MAIN).await.unwrap();
+            assert_eq!(
+                out,
+                RollbackOutcome {
+                    checkpoint_id: cp,
+                    deleted_events: 0,
+                    relinked_events: 0
+                }
+            );
+            assert_eq!(snapshot(&db).await, before);
+        }
+
+        #[tokio::test]
+        async fn survivors_are_relinked_past_deleted_events() {
+            let db = test_db().await;
+            let cp = checkpoint(&db, "claude-code", None, MAIN, "cp").await;
+            // Each write's parent is the previous event on the branch, so the
+            // chain is cp <- c1 <- c2 <- cursor <- c3 <- git.
+            note(&db, "claude-code", None, MAIN, "c1").await;
+            note(&db, "claude-code", None, MAIN, "c2").await;
+            let cursor = note(&db, "cursor", None, MAIN, "cursor").await;
+            note(&db, "claude-code", None, MAIN, "c3").await;
+            let git = note(&db, "git", None, MAIN, "git").await;
+
+            let out = rollback(&db, "claude-code", None, MAIN).await.unwrap();
+            assert_eq!(out.deleted_events, 3);
+            assert_eq!(out.relinked_events, 2);
+
+            let after = snapshot(&db).await;
+            assert_eq!(after[&cursor], Some(cp), "cursor skips c2 and c1");
+            assert_eq!(after[&git], Some(cursor), "git skips c3");
+            assert_no_dangling_parents(&db).await;
+        }
+
+        #[tokio::test]
+        async fn embeddings_and_search_index_go_with_deleted_events() {
+            let db = test_db().await;
+            // Embeddings must go even on a connection where `ON DELETE
+            // CASCADE` does not run.
+            db.conn
+                .execute("PRAGMA foreign_keys = OFF", ())
+                .await
+                .unwrap();
+            assert_eq!(scalar(&db, "PRAGMA foreign_keys").await, 0);
+            checkpoint(&db, "claude-code", None, MAIN, "cp").await;
+            let doomed = note(&db, "claude-code", None, MAIN, "zebra doomed").await;
+            let kept = note(&db, "cursor", None, MAIN, "zebra kept").await;
+            for id in [doomed, kept] {
+                db.conn
+                    .execute(
+                        "INSERT INTO event_embeddings (event_id, vector, model_version, created_at)
+                         VALUES (?1, x'00000000', 'test', '2026-01-01T00:00:00Z')",
+                        libsql::params![id],
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            rollback(&db, "claude-code", None, MAIN).await.unwrap();
+
+            assert_eq!(
+                scalar(
+                    &db,
+                    &format!("SELECT COUNT(*) FROM event_embeddings WHERE event_id = {doomed}")
+                )
+                .await,
+                0
+            );
+            assert_eq!(
+                scalar(
+                    &db,
+                    &format!("SELECT COUNT(*) FROM event_embeddings WHERE event_id = {kept}")
+                )
+                .await,
+                1
+            );
+            let found: Vec<i64> = db
+                .search_events("zebra", &Default::default(), 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| e.id)
+                .collect();
+            assert_eq!(found, vec![kept]);
+        }
+
+        // Issue #9: a failed rollback does not persist partial deletions.
+        #[tokio::test]
+        async fn failure_part_way_leaves_everything_unchanged() {
+            let db = test_db().await;
+            checkpoint(&db, "claude-code", None, MAIN, "cp").await;
+            let first = note(&db, "claude-code", None, MAIN, "first").await;
+            note(&db, "cursor", None, MAIN, "cursor child").await;
+            note(&db, "claude-code", None, MAIN, "boom").await;
+            db.conn
+                .execute(
+                    "INSERT INTO event_embeddings (event_id, vector, model_version, created_at)
+                     VALUES (?1, x'00000000', 'test', '2026-01-01T00:00:00Z')",
+                    libsql::params![first],
+                )
+                .await
+                .unwrap();
+            let before = snapshot(&db).await;
+
+            // The re-link has already run when the delete fails on one row.
+            for trigger in [
+                "CREATE TRIGGER fail_rollback BEFORE DELETE ON events WHEN OLD.title = 'boom'
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+                "CREATE TRIGGER fail_rollback BEFORE UPDATE OF parent_event_id ON events
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+            ] {
+                db.conn.execute(trigger, ()).await.unwrap();
+                let err = rollback(&db, "claude-code", None, MAIN).await.unwrap_err();
+                assert!(format!("{err:#}").contains("injected failure"), "{err:#}");
+                assert!(db.conn.is_autocommit(), "transaction left open");
+                db.conn
+                    .execute("DROP TRIGGER fail_rollback", ())
+                    .await
+                    .unwrap();
+
+                assert_eq!(snapshot(&db).await, before, "events and parents unchanged");
+                assert_eq!(
+                    scalar(&db, "SELECT COUNT(*) FROM event_embeddings").await,
+                    1
+                );
+                let found = db
+                    .search_events("first", &Default::default(), 10)
+                    .await
+                    .unwrap();
+                assert_eq!(found.len(), 1, "search index unchanged");
+            }
+
+            // Once the fault is gone the same rollback succeeds.
+            let out = rollback(&db, "claude-code", None, MAIN).await.unwrap();
+            assert_eq!(out.deleted_events, 2);
+            assert_eq!(
+                scalar(&db, "SELECT COUNT(*) FROM event_embeddings").await,
+                0
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn concurrent_rollbacks_delete_each_event_once() {
+            let db = Arc::new(test_db().await);
+            checkpoint(&db, "claude-code", None, MAIN, "cp").await;
+            for i in 0..10 {
+                note(&db, "claude-code", None, MAIN, &format!("after {i}")).await;
+            }
+
+            let tasks: Vec<_> = (0..4)
+                .map(|_| {
+                    let db = Arc::clone(&db);
+                    tokio::spawn(async move { rollback(&db, "claude-code", None, MAIN).await })
+                })
+                .collect();
+            let mut deleted = Vec::new();
+            for t in tasks {
+                deleted.push(t.await.unwrap().unwrap().deleted_events);
+            }
+            deleted.sort();
+            assert_eq!(deleted, vec![0, 0, 0, 10]);
+            assert_eq!(titles(&db).await, HashSet::from(["cp".to_string()]));
+        }
+
+        #[tokio::test]
+        async fn invalid_owner_or_branch_is_rejected_before_any_change() {
+            let db = test_db().await;
+            checkpoint(&db, "claude-code", None, MAIN, "cp").await;
+            note(&db, "claude-code", None, MAIN, "after").await;
+
+            assert!(rollback(&db, "", None, MAIN).await.is_err());
+            assert!(rollback(&db, "  ", None, MAIN).await.is_err());
+            let long = "b".repeat(crate::MAX_FIELD_LEN + 1);
+            assert!(
+                rollback(&db, "claude-code", None, Some(&long))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                rollback(&db, "claude-code", Some(&long), MAIN)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(db.get_all_events().await.unwrap().len(), 2);
         }
     }
 }

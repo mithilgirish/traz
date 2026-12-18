@@ -124,19 +124,62 @@ pub fn get_uncommitted_diff() -> Result<Option<String>> {
     }
 }
 
-/// Helper to get the current branch name safely, treating empty results as None.
+/// Prefix of the branch scope used for a detached HEAD.
+pub const DETACHED_PREFIX: &str = "detached@";
+
+/// Number of hex digits of the commit in a detached-HEAD scope. Fixed, so the
+/// scope does not change when git's automatic abbreviation grows.
+const DETACHED_SHA_LEN: usize = 12;
+
+/// The branch scope events are stored under in the current directory, or
+/// `None` outside a git repository.
+///
+/// - On a branch, including one with no commits yet: the branch name.
+/// - On a detached HEAD: `detached@<first 12 hex digits of the commit>`, so
+///   separate detached checkouts don't share one scope. It changes when a
+///   commit is made while detached.
+/// - Outside a repository, or if git is missing or fails: `None`.
 pub fn get_current_branch_normalized() -> Option<String> {
-    get_current_branch().ok().filter(|b| !b.trim().is_empty())
+    current_branch_in(None)
 }
 
-/// Get the name of the current git branch.
+/// Get the name of the current git branch, as [`get_current_branch_normalized`]
+/// describes it. Fails outside a git repository.
 pub fn get_current_branch() -> Result<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .context("Failed to get current branch")?;
+    get_current_branch_normalized().context("Not on a git branch (not a git repository?)")
+}
 
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+fn current_branch_in(dir: Option<&Path>) -> Option<String> {
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args);
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
+        cmd.output().ok()
+    };
+    let stdout = |output: &std::process::Output| {
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    };
+
+    // `symbolic-ref` names the branch even before its first commit, where
+    // `rev-parse --abbrev-ref HEAD` prints "HEAD" and fails. With `--quiet`
+    // it exits 1 for a detached HEAD and 128 outside a repository.
+    let symbolic = git(&["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    if symbolic.status.success() {
+        return stdout(&symbolic);
+    }
+    if symbolic.status.code() != Some(1) {
+        return None;
+    }
+
+    let short_sha = format!("--short={DETACHED_SHA_LEN}");
+    let commit = git(&["rev-parse", "--verify", "--quiet", &short_sha, "HEAD"])?;
+    if !commit.status.success() {
+        return None;
+    }
+    stdout(&commit).map(|sha| format!("{DETACHED_PREFIX}{sha}"))
 }
 
 /// Generate a post-commit hook script that auto-captures commits.
@@ -342,6 +385,98 @@ mod tests {
         assert!(pre_push.contains("traz add --tool git --event-type pre_push"));
         // Credentials embedded in remote URLs must be stripped before logging.
         assert!(pre_push.contains("sed -E"));
+    }
+
+    /// A fresh directory under the system temp dir, removed on drop.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("traz_{label}_{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Run git in `dir` with a fixed identity and no signing, so the test
+    /// doesn't depend on the machine's git configuration.
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=traz-test",
+                "-c",
+                "user.email=traz-test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn branch_outside_a_repository_is_none() {
+        let dir = TempDir::new("branch_norepo");
+        // The temp dir must not itself be inside a repository for this test.
+        let inside = Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        if inside.status.success() {
+            eprintln!("skipping: the temp dir is inside a git work tree");
+            return;
+        }
+        assert_eq!(current_branch_in(Some(&dir.0)), None);
+    }
+
+    #[test]
+    fn branch_without_commits_is_the_branch_name() {
+        let dir = TempDir::new("branch_unborn");
+        git(&dir.0, &["init", "-q"]);
+        git(&dir.0, &["checkout", "-q", "-b", "feat/unborn"]);
+        assert_eq!(
+            current_branch_in(Some(&dir.0)).as_deref(),
+            Some("feat/unborn")
+        );
+    }
+
+    #[test]
+    fn branch_on_a_branch_and_detached() {
+        let dir = TempDir::new("branch_detached");
+        git(&dir.0, &["init", "-q"]);
+        git(&dir.0, &["checkout", "-q", "-b", "feat/x"]);
+        git(&dir.0, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        assert_eq!(current_branch_in(Some(&dir.0)).as_deref(), Some("feat/x"));
+
+        let sha = git(&dir.0, &["rev-parse", "HEAD"]);
+        git(&dir.0, &["checkout", "-q", "--detach"]);
+        let detached = current_branch_in(Some(&dir.0)).unwrap();
+        assert_eq!(detached, format!("detached@{}", &sha[..12]));
+
+        // Another commit while detached is a different scope; it is never the
+        // literal "HEAD" that every detached checkout used to share.
+        git(&dir.0, &["commit", "-q", "--allow-empty", "-m", "second"]);
+        let moved = current_branch_in(Some(&dir.0)).unwrap();
+        assert!(moved.starts_with(DETACHED_PREFIX));
+        assert_ne!(moved, detached);
+        assert_ne!(moved, "HEAD");
     }
 
     #[test]

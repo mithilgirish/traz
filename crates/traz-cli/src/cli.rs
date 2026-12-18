@@ -221,8 +221,22 @@ pub enum Commands {
         agent_id: Option<String>,
     },
 
-    /// Roll back memory to the last checkpoint on the current branch
-    Rollback,
+    /// Roll back one owner's memory to its last checkpoint on the current branch
+    ///
+    /// Deletes only the events the owner (`--tool`, plus `--agent-id` for a
+    /// subagent) wrote after its own latest checkpoint on the current branch
+    /// (or, outside git, among events with no branch). Other tools' and agents'
+    /// events, other branches and all checkpoints are kept. Use the same
+    /// `--tool` and `--agent-id` as the `traz checkpoint` you are returning to.
+    Rollback {
+        /// Tool whose memory to roll back (defaults to cli)
+        #[arg(long, default_value = "cli")]
+        tool: String,
+
+        /// Subagent whose memory to roll back; omit for the tool's main agent
+        #[arg(long)]
+        agent_id: Option<String>,
+    },
 
     /// Rollup subagent memory into a single summary event and delete the subagent's episodic memory
     ///
