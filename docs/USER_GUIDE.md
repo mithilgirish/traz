@@ -30,6 +30,7 @@ You can have isolated `traz` timelines for specific projects! If `traz` detects 
 You can override default behaviors using environment variables:
 - `TRAZ_DB=/path/to/custom/traz.db`: Explicitly sets the database path.
 - `TRAZ_PORT=7474`: Overrides the default port (`4000`) used by the MCP and API server.
+- `TRAZ_CLIENT_NAME=claude`: Sets the name `traz mcp` records as the author of every event it writes, instead of the name the MCP client reports. `traz_rollup` requires a client name: set this for clients that send none. See [Event ownership](MCP_INTEGRATION.md#event-ownership).
 
 ### The `config.toml` File
 When `traz` creates a database, it also creates a `config.toml` next to it (e.g., `~/.local/share/traz/config.toml`). 

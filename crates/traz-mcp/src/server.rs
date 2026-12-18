@@ -5,6 +5,8 @@ use std::sync::Arc;
 use traz_core::Event;
 use traz_db::Db;
 
+use crate::session::McpSession;
+
 #[allow(dead_code)]
 const STABLE_TOOLS: &[&str] = &[
     "traz_recent",
@@ -31,6 +33,7 @@ pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
     eprintln!("   (Note: this mode is for AI clients. Press Ctrl+C to exit.)");
 
     let experimental = std::env::var("TRAZ_EXPERIMENTAL").unwrap_or_default() == "1";
+    let mut session = McpSession::from_env(experimental);
     if experimental {
         eprintln!(
             "[traz] experimental MCP tools enabled (traz_timeline, traz_delete, traz_compress). These may change in v0.2."
@@ -131,7 +134,9 @@ pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
         let response = match method {
-            "initialize" => json!({
+            "initialize" => {
+                handle_initialize(&mut session, req.get("params"));
+                json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
@@ -142,13 +147,14 @@ pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
                         "version": env!("CARGO_PKG_VERSION")
                     },
                     "instructions": "You have access to traz, a local-first engineering memory layer. \
-            ALWAYS call traz_recent at the start of every new chat to retrieve the latest checkpoint and resume context. \
-            Use format='dense' for all traz tool calls to save 60-75% of tokens. \
-            Use traz_add to log significant decisions, bug fixes, and architectural changes during the session. \
-            Use traz_checkpoint before the context window fills up to save progress and enable a clean restart. \
-            Use traz_recap for a quick summary of what happened in the last 24h instead of reading the full timeline."
+                ALWAYS call traz_recent at the start of every new chat to retrieve the latest checkpoint and resume context. \
+                Use format='dense' for all traz tool calls to save 60-75% of tokens. \
+                Use traz_add to log significant decisions, bug fixes, and architectural changes during the session. \
+                Use traz_checkpoint before the context window fills up to save progress and enable a clean restart. \
+                Use traz_recap for a quick summary of what happened in the last 24h instead of reading the full timeline."
                 }
-            }),
+                })
+            }
 
             "notifications/initialized" => continue,
 
@@ -158,11 +164,11 @@ pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": build_tool_definitions(experimental) }
+                "result": { "tools": build_tool_definitions(session.experimental) }
             }),
 
             "tools/call" => {
-                let result = handle_tool_call(&db, &req, experimental).await;
+                let result = handle_tool_call(&db, &req, &session).await;
                 json!({ "jsonrpc": "2.0", "id": id, "result": result })
             }
 
@@ -178,6 +184,29 @@ pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Record the client identity sent in `initialize` and log it to stderr.
+fn handle_initialize(session: &mut McpSession, params: Option<&Value>) {
+    let client = session.record_initialize(params).cloned();
+    match (client, session.session_tool()) {
+        (Some(client), Some(owner)) => tracing::info!(
+            client = %client.name,
+            version = client.version.as_deref().unwrap_or("?"),
+            owner,
+            "MCP client connected; events from this session are recorded as '{}'",
+            owner
+        ),
+        (None, Some(owner)) => tracing::info!(
+            owner,
+            "MCP client sent no clientInfo.name; events from this session are recorded as '{}'",
+            owner
+        ),
+        (_, None) => tracing::warn!(
+            "MCP client sent no clientInfo.name; events will use the tool argument or '{}'",
+            crate::session::UNKNOWN_TOOL
+        ),
+    }
 }
 
 fn build_tool_definitions(experimental: bool) -> Value {
@@ -215,7 +244,7 @@ fn build_tool_definitions(experimental: bool) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "tool":    { "type": "string", "description": "Name of your AI tool" },
+                    "tool":    { "type": "string", "description": "Name of your AI tool. Optional: traz records the MCP client's own name from initialize, and only uses this when the client sent none." },
                     "type":    { "type": "string", "description": "Event category: bug_fix, refactor, feature, decision, debug, test, deploy, revert" },
                     "title":   { "type": "string", "description": "Short, descriptive title" },
                     "summary": { "type": "string", "description": "Longer explanation of reasoning and context" },
@@ -223,7 +252,7 @@ fn build_tool_definitions(experimental: bool) -> Value {
                     "diff":    { "type": "string", "description": "Unified diff or patch content for this change" },
                     "agent_id": { "type": "string", "description": "Optional identifier for the subagent making the change" }
                 },
-                "required": ["tool", "type", "title"]
+                "required": ["type", "title"]
             }
         }),
         json!({
@@ -251,7 +280,8 @@ fn build_tool_definitions(experimental: bool) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "summary": { "type": "string", "description": "A dense summary of what was accomplished, what failed, and exact next steps." }
+                    "summary": { "type": "string", "description": "A dense summary of what was accomplished, what failed, and exact next steps." },
+                    "agent_id": { "type": "string", "description": "Optional identifier for the subagent that owns this checkpoint" }
                 },
                 "required": ["summary"]
             }
@@ -267,7 +297,7 @@ fn build_tool_definitions(experimental: bool) -> Value {
         }),
         json!({
             "name": "traz_rollup",
-            "description": "Roll up a subagent's memory into a single summary event, deleting their granular episodic memory to keep the main context window clean.",
+            "description": "Roll up one of your own subagents' memory into a single summary event, deleting that subagent's granular episodic memory on the current branch to keep the main context window clean. Only this client's subagent is affected: other clients' events, other agents' events, other branches and all checkpoints are kept.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -352,14 +382,14 @@ fn build_tool_definitions(experimental: bool) -> Value {
     Value::Array(tools)
 }
 
-async fn handle_tool_call(db: &Db, req: &Value, experimental: bool) -> Value {
+async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
     let default_params = json!({});
     let params = req.get("params").unwrap_or(&default_params);
     let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
     let default_args = json!({});
     let args = params.get("arguments").unwrap_or(&default_args);
 
-    if !experimental && EXPERIMENTAL_TOOLS.contains(&name) {
+    if !session.experimental && EXPERIMENTAL_TOOLS.contains(&name) {
         return tool_err(&format!("Unknown tool: {}", name));
     }
 
@@ -458,11 +488,10 @@ async fn handle_tool_call(db: &Db, req: &Value, experimental: bool) -> Value {
             }
         }
         "traz_add" => {
-            let tool = args
-                .get("tool")
-                .and_then(|t| t.as_str())
-                .unwrap_or("unknown")
-                .to_string();
+            let resolved = match session.resolve_tool(args.get("tool").and_then(|t| t.as_str())) {
+                Ok(resolved) => resolved,
+                Err(e) => return tool_err(&e.to_string()),
+            };
             let event_type = args
                 .get("type")
                 .and_then(|t| t.as_str())
@@ -493,7 +522,11 @@ async fn handle_tool_call(db: &Db, req: &Value, experimental: bool) -> Value {
                 .and_then(|a| a.as_str())
                 .map(|s| s.to_string());
 
-            let mut event = Event::new(tool, event_type, title, summary, files, None);
+            let mut event = Event::new(resolved.tool, event_type, title, summary, files, None);
+            if let Some(reported) = resolved.reported_tool {
+                // Keep the name the caller claimed when it differs from the client's own.
+                event = event.with_metadata(json!({ "reported_tool": reported }));
+            }
             if let Some(d) = diff {
                 event = event.with_diff(d);
             }
@@ -654,9 +687,14 @@ async fn handle_tool_call(db: &Db, req: &Value, experimental: bool) -> Value {
                 .and_then(|s| s.as_str())
                 .unwrap_or("No summary provided.");
 
+            let owner = session.owner(args.get("agent_id").and_then(|a| a.as_str()));
+
             let branch = traz_integrations::git::get_current_branch_normalized()
                 .unwrap_or_else(|| "main".to_string());
-            match db.mark_checkpoint(&branch, Some(summary.to_string())).await {
+            match db
+                .mark_checkpoint(&branch, Some(summary.to_string()), &owner)
+                .await
+            {
                 Ok(id) => tool_ok(&format!("Checkpoint created at event #{}", id)),
                 Err(e) => tool_err(&e.to_string()),
             }
@@ -676,20 +714,53 @@ async fn handle_tool_call(db: &Db, req: &Value, experimental: bool) -> Value {
             }
         }
         "traz_rollup" => {
-            let agent_id = args.get("agent_id").and_then(|s| s.as_str());
-            let summary = args.get("summary").and_then(|s| s.as_str());
+            let (Some(agent_id), Some(summary)) = (
+                args.get("agent_id").and_then(|s| s.as_str()),
+                args.get("summary").and_then(|s| s.as_str()),
+            ) else {
+                return tool_err("Missing required arguments: agent_id, summary");
+            };
 
-            if let (Some(a), Some(s)) = (agent_id, summary) {
-                let branch = traz_integrations::git::get_current_branch_normalized();
-                match db.rollup_agent_memory(a, s.to_string(), branch).await {
-                    Ok(id) => tool_ok(&format!(
-                        "Rolled up subagent memory into summary event #{}",
-                        id
-                    )),
-                    Err(e) => tool_err(&e.to_string()),
+            // A rollup deletes memory, so it is scoped to this client's own
+            // subagents and needs a trustworthy client identity.
+            let tool = match session.destructive_scope_tool() {
+                Ok(tool) => tool,
+                Err(e) => return tool_err(&e.to_string()),
+            };
+            // The model must not be able to point the deletion at another
+            // client's memory through a stray argument.
+            for key in ["tool", "target_tool"] {
+                let Some(claimed) = args
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                else {
+                    continue;
+                };
+                let names_this_client = claimed.len() <= crate::session::MAX_TOOL_ARG_BYTES
+                    && crate::session::normalize_client_name(claimed).as_deref() == Some(tool);
+                if !names_this_client {
+                    return tool_err(&format!(
+                        "traz_rollup only rolls up this client's own subagents (client '{tool}'); \
+                         the '{key}' argument cannot select another client. Use the traz CLI \
+                         (`traz rollup --target-tool ...`) to roll up another client's subagent."
+                    ));
                 }
-            } else {
-                tool_err("Missing required arguments: agent_id, summary")
+            }
+
+            let branch = traz_integrations::git::get_current_branch_normalized();
+            let scope = traz_db::RollupScope::Exact { tool, agent_id };
+            let author = session.owner(None);
+            match db
+                .rollup_agent_memory(scope, branch.as_deref(), summary, &author)
+                .await
+            {
+                Ok(outcome) => tool_ok(&format!(
+                    "Rolled up {} events of subagent '{}' into summary event #{}. Checkpoints were kept.",
+                    outcome.rolled_up_events, agent_id, outcome.summary_event_id
+                )),
+                Err(e) => tool_err(&e.to_string()),
             }
         }
         "traz_recap" => {
@@ -834,7 +905,7 @@ mod tests {
             }
         });
 
-        let res = handle_tool_call(&db, &add_payload, false).await;
+        let res = handle_tool_call(&db, &add_payload, &McpSession::new(false, None)).await;
         assert!(res.get("isError").is_none());
         let text = res["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Event created with ID"));
@@ -849,7 +920,8 @@ mod tests {
                 }
             }
         });
-        let res_recent = handle_tool_call(&db, &recent_payload, false).await;
+        let res_recent =
+            handle_tool_call(&db, &recent_payload, &McpSession::new(false, None)).await;
         let text_recent = res_recent["content"][0]["text"].as_str().unwrap();
         assert!(text_recent.contains("cursor"));
         assert!(text_recent.contains("ft")); // abbreviated type for feature
@@ -883,7 +955,7 @@ mod tests {
             }
         });
 
-        let res = handle_tool_call(&db, &search_payload, false).await;
+        let res = handle_tool_call(&db, &search_payload, &McpSession::new(false, None)).await;
         let text = res["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Resolved panic in parser"));
         assert!(text.contains("aider"));
@@ -912,7 +984,7 @@ mod tests {
             }
         });
 
-        let res = handle_tool_call(&db, &stats_payload, false).await;
+        let res = handle_tool_call(&db, &stats_payload, &McpSession::new(false, None)).await;
         let text = res["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Total Events: 1"));
 
@@ -932,7 +1004,7 @@ mod tests {
             }
         });
 
-        let res = handle_tool_call(&db, &checkpoint_payload, false).await;
+        let res = handle_tool_call(&db, &checkpoint_payload, &McpSession::new(false, None)).await;
         let text = res["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Checkpoint created at event #"));
 
@@ -946,6 +1018,393 @@ mod tests {
         cleanup_test_env(test_dir);
     }
 
+    /// A session as it is after a client named `client` sent `initialize`.
+    fn initialized_session(client: &str) -> McpSession {
+        let mut session = McpSession::new(false, None);
+        handle_initialize(
+            &mut session,
+            Some(&json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": client, "version": "2.1.0" }
+            })),
+        );
+        session
+    }
+
+    fn call(name: &str, arguments: Value) -> Value {
+        json!({ "params": { "name": name, "arguments": arguments } })
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_owned_by_initialized_client() {
+        let (db, test_dir) = setup_test_env("checkpoint_owner").await;
+        let session = initialized_session("claude-code");
+
+        let res = handle_tool_call(
+            &db,
+            &call("traz_checkpoint", json!({ "summary": "Auth done" })),
+            &session,
+        )
+        .await;
+        assert!(res.get("isError").is_none(), "{res}");
+
+        let events = db.get_recent_events(5).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].tool, "claude-code");
+        assert!(events[0].agent_id.is_none());
+        assert_eq!(events[0].is_checkpoint, Some(true));
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_explicit_agent_id() {
+        let (db, test_dir) = setup_test_env("checkpoint_agent").await;
+        let session = initialized_session("claude-code");
+
+        handle_tool_call(
+            &db,
+            &call(
+                "traz_checkpoint",
+                json!({ "summary": "Planner checkpoint", "agent_id": "planner" }),
+            ),
+            &session,
+        )
+        .await;
+
+        let events = db.get_recent_events(5).await.unwrap();
+        assert_eq!(events[0].tool, "claude-code");
+        assert_eq!(events[0].agent_id.as_deref(), Some("planner"));
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_checkpoint_without_initialize_is_unknown() {
+        let (db, test_dir) = setup_test_env("checkpoint_unknown").await;
+
+        handle_tool_call(
+            &db,
+            &call("traz_checkpoint", json!({ "summary": "No client info" })),
+            &McpSession::new(false, None),
+        )
+        .await;
+
+        let events = db.get_recent_events(5).await.unwrap();
+        assert_eq!(events[0].tool, crate::session::UNKNOWN_TOOL);
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_traz_add_uses_client_identity_and_keeps_reported_tool() {
+        let (db, test_dir) = setup_test_env("add_owner").await;
+        let session = initialized_session("claude-code");
+
+        // The model calls itself "claude"; the client says "claude-code".
+        handle_tool_call(
+            &db,
+            &call(
+                "traz_add",
+                json!({ "tool": "claude", "type": "bug_fix", "title": "Fix login", "agent_id": "fixer" }),
+            ),
+            &session,
+        )
+        .await;
+        // No tool argument at all: now allowed, falls back to the client name.
+        let res = handle_tool_call(
+            &db,
+            &call(
+                "traz_add",
+                json!({ "type": "note", "title": "No tool arg" }),
+            ),
+            &session,
+        )
+        .await;
+        assert!(res.get("isError").is_none(), "{res}");
+
+        let events = db.get_all_events().await.unwrap();
+        assert_eq!(events.len(), 2);
+        let fix = events.iter().find(|e| e.title == "Fix login").unwrap();
+        assert_eq!(fix.tool, "claude-code");
+        assert_eq!(fix.agent_id.as_deref(), Some("fixer"));
+        assert_eq!(fix.metadata.as_ref().unwrap()["reported_tool"], "claude");
+
+        let note = events.iter().find(|e| e.title == "No tool arg").unwrap();
+        assert_eq!(note.tool, "claude-code");
+        assert!(note.metadata.is_none());
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_traz_add_without_initialize_keeps_tool_argument() {
+        let (db, test_dir) = setup_test_env("add_no_init").await;
+
+        handle_tool_call(
+            &db,
+            &call(
+                "traz_add",
+                json!({ "tool": "aider", "type": "note", "title": "Legacy" }),
+            ),
+            &McpSession::new(false, None),
+        )
+        .await;
+
+        let events = db.get_all_events().await.unwrap();
+        assert_eq!(events[0].tool, "aider");
+        assert!(events[0].metadata.is_none());
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_env_override_wins_over_client_info() {
+        let (db, test_dir) = setup_test_env("env_override").await;
+        let mut session = McpSession::new(false, Some("claude"));
+        handle_initialize(
+            &mut session,
+            Some(&json!({ "clientInfo": { "name": "claude-code" } })),
+        );
+
+        handle_tool_call(
+            &db,
+            &call("traz_checkpoint", json!({ "summary": "pinned" })),
+            &session,
+        )
+        .await;
+
+        let events = db.get_recent_events(5).await.unwrap();
+        assert_eq!(events[0].tool, "claude");
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_rollup_owned_by_client() {
+        let (db, test_dir) = setup_test_env("rollup_owner").await;
+        let session = initialized_session("cursor");
+
+        handle_tool_call(
+            &db,
+            &call(
+                "traz_add",
+                json!({ "type": "note", "title": "sub work", "agent_id": "explorer" }),
+            ),
+            &session,
+        )
+        .await;
+        let res = handle_tool_call(
+            &db,
+            &call(
+                "traz_rollup",
+                json!({ "agent_id": "explorer", "summary": "Explored" }),
+            ),
+            &session,
+        )
+        .await;
+        assert!(res.get("isError").is_none(), "{res}");
+
+        let events = db.get_all_events().await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].tool, "cursor");
+        let meta = events[0].metadata.as_ref().unwrap();
+        assert_eq!(meta["rolled_up_agent_id"], "explorer");
+        assert_eq!(meta["rolled_up_tool"], "cursor");
+        assert_eq!(meta["rolled_up_events"], 1);
+
+        cleanup_test_env(test_dir);
+    }
+
+    fn is_error(res: &Value) -> bool {
+        res.get("isError").and_then(Value::as_bool) == Some(true)
+    }
+
+    fn text(res: &Value) -> &str {
+        res["content"][0]["text"].as_str().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_traz_add_reported_tool_bounds() {
+        let (db, test_dir) = setup_test_env("reported_bounds").await;
+        let session = initialized_session("claude-code");
+        let add = |tool: String, title: &'static str| {
+            call(
+                "traz_add",
+                json!({ "tool": tool, "type": "note", "title": title }),
+            )
+        };
+
+        // Exactly 500 bytes: accepted and preserved.
+        let at_limit = "t".repeat(crate::session::MAX_TOOL_ARG_BYTES);
+        let res = handle_tool_call(&db, &add(at_limit.clone(), "at limit"), &session).await;
+        assert!(!is_error(&res), "{res}");
+
+        // 501 bytes, 251 two-byte characters (502 bytes), and 1 MB: rejected.
+        for tool in [
+            "t".repeat(crate::session::MAX_TOOL_ARG_BYTES + 1),
+            "é".repeat(crate::session::MAX_TOOL_ARG_BYTES / 2 + 1),
+            "x".repeat(1_000_000),
+        ] {
+            let res = handle_tool_call(&db, &add(tool, "too long"), &session).await;
+            assert!(is_error(&res), "{res}");
+            assert!(text(&res).contains("too long"), "{}", text(&res));
+            assert!(text(&res).len() < 200, "error must not echo the input");
+        }
+
+        let events = db.get_all_events().await.unwrap();
+        assert_eq!(events.len(), 1, "rejected calls inserted nothing");
+        assert_eq!(events[0].tool, "claude-code", "session owner unchanged");
+        assert_eq!(
+            events[0].metadata.as_ref().unwrap()["reported_tool"],
+            at_limit
+        );
+
+        // Same rule without a client identity.
+        let anonymous = McpSession::new(false, None);
+        let res = handle_tool_call(&db, &add("t".repeat(501), "anon"), &anonymous).await;
+        assert!(is_error(&res));
+        assert_eq!(db.get_all_events().await.unwrap().len(), 1);
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_rollup_requires_client_identity() {
+        let (db, test_dir) = setup_test_env("rollup_no_identity").await;
+        let anonymous = McpSession::new(false, None);
+        // Writes without an identity still work (recorded as "unknown").
+        handle_tool_call(
+            &db,
+            &call(
+                "traz_add",
+                json!({ "type": "note", "title": "sub", "agent_id": "planner" }),
+            ),
+            &anonymous,
+        )
+        .await;
+
+        let res = handle_tool_call(
+            &db,
+            &call(
+                "traz_rollup",
+                json!({ "agent_id": "planner", "summary": "s" }),
+            ),
+            &anonymous,
+        )
+        .await;
+        assert!(is_error(&res));
+        assert!(text(&res).contains("TRAZ_CLIENT_NAME"), "{}", text(&res));
+        assert_eq!(
+            db.get_all_events().await.unwrap().len(),
+            1,
+            "nothing deleted"
+        );
+
+        // A client literally named "unknown" shares the fallback name: refused too.
+        let reserved = initialized_session("unknown");
+        let res = handle_tool_call(
+            &db,
+            &call(
+                "traz_rollup",
+                json!({ "agent_id": "planner", "summary": "s" }),
+            ),
+            &reserved,
+        )
+        .await;
+        assert!(is_error(&res));
+        assert_eq!(
+            db.get_all_events().await.unwrap().len(),
+            1,
+            "nothing deleted"
+        );
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_rollup_cannot_be_redirected_by_tool_argument() {
+        let (db, test_dir) = setup_test_env("rollup_redirect").await;
+        let cursor = initialized_session("cursor");
+        let claude = initialized_session("claude-code");
+        for (session, title) in [(&cursor, "cursor sub"), (&claude, "claude sub")] {
+            handle_tool_call(
+                &db,
+                &call(
+                    "traz_add",
+                    json!({ "type": "note", "title": title, "agent_id": "planner" }),
+                ),
+                session,
+            )
+            .await;
+        }
+
+        for key in ["tool", "target_tool"] {
+            let res = handle_tool_call(
+                &db,
+                &call(
+                    "traz_rollup",
+                    json!({ "agent_id": "planner", "summary": "s", key: "claude-code" }),
+                ),
+                &cursor,
+            )
+            .await;
+            assert!(is_error(&res), "{key}: {res}");
+        }
+        assert_eq!(
+            db.get_all_events().await.unwrap().len(),
+            2,
+            "nothing deleted"
+        );
+
+        // Naming itself (any spelling that normalizes the same) or a blank value is fine.
+        let res = handle_tool_call(
+            &db,
+            &call(
+                "traz_rollup",
+                json!({ "agent_id": "planner", "summary": "s", "tool": " Cursor ", "target_tool": "  " }),
+            ),
+            &cursor,
+        )
+        .await;
+        assert!(!is_error(&res), "{res}");
+        assert!(text(&res).contains("Rolled up 1 events"), "{}", text(&res));
+
+        let titles: Vec<String> = db
+            .get_all_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.title)
+            .collect();
+        assert!(
+            titles.contains(&"claude sub".to_string()),
+            "other client's subagent kept: {titles:?}"
+        );
+        assert!(!titles.contains(&"cursor sub".to_string()));
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[test]
+    fn test_traz_add_tool_argument_is_optional_in_schema() {
+        let tools = build_tool_definitions(false);
+        let add = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "traz_add")
+            .unwrap();
+        let required: Vec<&str> = add["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(required, vec!["type", "title"]);
+    }
+
     #[tokio::test]
     async fn test_handle_tool_call_unknown_and_experimental() {
         let (db, test_dir) = setup_test_env("unknown_experimental").await;
@@ -957,7 +1416,7 @@ mod tests {
                 "arguments": {}
             }
         });
-        let res = handle_tool_call(&db, &unknown_payload, false).await;
+        let res = handle_tool_call(&db, &unknown_payload, &McpSession::new(false, None)).await;
         assert_eq!(res["isError"], true);
 
         // 2. Experimental tool with experimental = false
@@ -967,7 +1426,8 @@ mod tests {
                 "arguments": {}
             }
         });
-        let res_exp_false = handle_tool_call(&db, &exp_payload, false).await;
+        let res_exp_false =
+            handle_tool_call(&db, &exp_payload, &McpSession::new(false, None)).await;
         assert_eq!(res_exp_false["isError"], true);
 
         cleanup_test_env(test_dir);
@@ -998,7 +1458,7 @@ mod tests {
             }
         });
 
-        let res = handle_tool_call(&db, &context_payload, false).await;
+        let res = handle_tool_call(&db, &context_payload, &McpSession::new(false, None)).await;
         assert!(res.get("isError").is_none());
         let text = res["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("MCP context testing"));
@@ -1031,7 +1491,7 @@ mod tests {
                 }
             }
         });
-        let res_show = handle_tool_call(&db, &show_payload, false).await;
+        let res_show = handle_tool_call(&db, &show_payload, &McpSession::new(false, None)).await;
         assert!(res_show.get("isError").is_none());
         let text_show = res_show["content"][0]["text"].as_str().unwrap();
         assert!(text_show.contains("Testing show and diff"));
@@ -1045,7 +1505,7 @@ mod tests {
                 }
             }
         });
-        let res_diff = handle_tool_call(&db, &diff_payload, false).await;
+        let res_diff = handle_tool_call(&db, &diff_payload, &McpSession::new(false, None)).await;
         assert!(res_diff.get("isError").is_none());
         let text_diff = res_diff["content"][0]["text"].as_str().unwrap();
         assert!(text_diff.contains("+hello"));
@@ -1059,7 +1519,8 @@ mod tests {
                 }
             }
         });
-        let res_show_missing = handle_tool_call(&db, &show_missing, false).await;
+        let res_show_missing =
+            handle_tool_call(&db, &show_missing, &McpSession::new(false, None)).await;
         assert_eq!(res_show_missing["isError"], true);
 
         cleanup_test_env(test_dir);
@@ -1089,7 +1550,7 @@ mod tests {
             }
         });
 
-        let res = handle_tool_call(&db, &recap_payload, false).await;
+        let res = handle_tool_call(&db, &recap_payload, &McpSession::new(false, None)).await;
         assert!(res.get("isError").is_none());
         let text = res["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Recap"));
@@ -1119,7 +1580,8 @@ mod tests {
                 "arguments": {}
             }
         });
-        let res_timeline = handle_tool_call(&db, &timeline_payload, true).await;
+        let res_timeline =
+            handle_tool_call(&db, &timeline_payload, &McpSession::new(true, None)).await;
         assert!(res_timeline.get("isError").is_none());
         assert!(
             res_timeline["content"][0]["text"]
@@ -1137,7 +1599,7 @@ mod tests {
                 }
             }
         });
-        let res_delete = handle_tool_call(&db, &delete_payload, true).await;
+        let res_delete = handle_tool_call(&db, &delete_payload, &McpSession::new(true, None)).await;
         assert!(res_delete.get("isError").is_none());
         assert!(
             res_delete["content"][0]["text"]
@@ -1163,7 +1625,7 @@ mod tests {
                 "arguments": {}
             }
         });
-        let res_search = handle_tool_call(&db, &bad_search, false).await;
+        let res_search = handle_tool_call(&db, &bad_search, &McpSession::new(false, None)).await;
         assert_eq!(res_search["isError"], true);
         assert!(
             res_search["content"][0]["text"]
@@ -1179,7 +1641,7 @@ mod tests {
                 "arguments": {}
             }
         });
-        let res_show = handle_tool_call(&db, &bad_show, false).await;
+        let res_show = handle_tool_call(&db, &bad_show, &McpSession::new(false, None)).await;
         assert_eq!(res_show["isError"], true);
 
         // 3. traz_diff bad id format
@@ -1191,7 +1653,7 @@ mod tests {
                 }
             }
         });
-        let res_diff = handle_tool_call(&db, &bad_diff, false).await;
+        let res_diff = handle_tool_call(&db, &bad_diff, &McpSession::new(false, None)).await;
         assert_eq!(res_diff["isError"], true);
 
         cleanup_test_env(test_dir);
@@ -1221,14 +1683,14 @@ mod tests {
         .unwrap();
 
         let recap = json!({ "params": { "name": "traz_recap", "arguments": {} } });
-        let res = handle_tool_call(&db, &recap, false).await;
+        let res = handle_tool_call(&db, &recap, &McpSession::new(false, None)).await;
         assert!(res.get("isError").is_none());
 
         let long_query = "🚀".repeat(200);
         let search = json!({
             "params": { "name": "traz_search", "arguments": { "query": long_query } }
         });
-        let _ = handle_tool_call(&db, &search, false).await;
+        let _ = handle_tool_call(&db, &search, &McpSession::new(false, None)).await;
 
         cleanup_test_env(test_dir);
     }
@@ -1258,7 +1720,7 @@ mod tests {
             }
         });
 
-        let res = handle_tool_call(&db, &payload, false).await;
+        let res = handle_tool_call(&db, &payload, &McpSession::new(false, None)).await;
         // Must not be an error
         assert!(
             res.get("isError").is_none(),
@@ -1301,7 +1763,7 @@ mod tests {
             }
         });
 
-        let res = handle_tool_call(&db, &payload, false).await;
+        let res = handle_tool_call(&db, &payload, &McpSession::new(false, None)).await;
         assert!(
             res.get("isError").is_none(),
             "traz_recap toon returned error: {:?}",

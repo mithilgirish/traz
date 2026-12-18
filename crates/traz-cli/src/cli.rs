@@ -211,12 +211,24 @@ pub enum Commands {
         /// Optional message for the checkpoint
         #[arg(short, long)]
         message: Option<String>,
+
+        /// Tool recorded as the checkpoint's owner (defaults to cli)
+        #[arg(long, default_value = "cli")]
+        tool: String,
+
+        /// Subagent recorded as the checkpoint's owner
+        #[arg(long)]
+        agent_id: Option<String>,
     },
 
     /// Roll back memory to the last checkpoint on the current branch
     Rollback,
 
     /// Rollup subagent memory into a single summary event and delete the subagent's episodic memory
+    ///
+    /// Only the subagent's events on the current branch (or, outside git, events
+    /// with no branch) are deleted. Checkpoints are always kept. The summary event
+    /// is recorded as written by `cli`.
     Rollup {
         /// The agent ID to rollup
         #[arg(short, long)]
@@ -225,6 +237,11 @@ pub enum Commands {
         /// The summary text for the rollup event
         #[arg(short, long)]
         summary: String,
+
+        /// Tool whose subagent to roll up (e.g. cursor, claude-code). Needed when
+        /// more than one tool has events for this agent ID; otherwise inferred.
+        #[arg(long)]
+        target_tool: Option<String>,
     },
 
     /// Show full details of a specific event

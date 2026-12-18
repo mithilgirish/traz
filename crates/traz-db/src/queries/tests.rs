@@ -760,4 +760,790 @@ mod tests {
         );
         assert_eq!(results[0].0.id, Some(target_id));
     }
+    #[tokio::test]
+    async fn test_mark_checkpoint_records_owner() {
+        let db = test_db().await;
+        let owner = traz_core::EventOwner::new("claude-code");
+        let id = db
+            .mark_checkpoint("main", Some("Before refactor".into()), &owner)
+            .await
+            .unwrap();
+
+        let cp = db.get_event(id).await.unwrap().unwrap();
+        assert_eq!(cp.tool, "claude-code");
+        assert!(cp.agent_id.is_none());
+        assert_eq!(cp.event_type, "checkpoint");
+        assert_eq!(cp.is_checkpoint, Some(true));
+        assert_eq!(cp.branch_name.as_deref(), Some("main"));
+        assert_eq!(cp.title, "Before refactor");
+        assert!(cp.summary.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_mark_checkpoint_records_subagent_owner() {
+        let db = test_db().await;
+        let owner = traz_core::EventOwner::new("cursor").with_agent(Some("planner".into()));
+        let id = db.mark_checkpoint("feat/x", None, &owner).await.unwrap();
+
+        let cp = db.get_event(id).await.unwrap().unwrap();
+        assert_eq!(cp.tool, "cursor");
+        assert_eq!(cp.agent_id.as_deref(), Some("planner"));
+        assert_eq!(cp.title, "Memory Checkpoint");
+    }
+
+    #[tokio::test]
+    async fn test_mark_checkpoint_long_message_keeps_full_summary() {
+        let db = test_db().await;
+        let message = format!("First line of the summary\n{}", "detail ".repeat(200));
+        let id = db
+            .mark_checkpoint(
+                "main",
+                Some(message.clone()),
+                &traz_core::EventOwner::new("cli"),
+            )
+            .await
+            .unwrap();
+
+        let cp = db.get_event(id).await.unwrap().unwrap();
+        assert_eq!(cp.title, "First line of the summary");
+        assert_eq!(cp.summary.as_deref(), Some(message.as_str()));
+    }
+
+    // ── Rollup: scope, preservation, integrity ──────────────────────────────
+
+    mod rollup {
+        use super::{test_db, test_db_with_embeddings};
+        use crate::database::Db;
+        use crate::{RollupError, RollupOutcome, RollupScope};
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+        use traz_core::{Event, EventOwner};
+
+        const MAIN: Option<&str> = Some("main");
+
+        /// Insert an event (or a checkpoint) and return its ID.
+        async fn put(
+            db: &Db,
+            tool: &str,
+            agent: Option<&str>,
+            branch: Option<&str>,
+            title: &str,
+            checkpoint: bool,
+            parent: Option<i64>,
+        ) -> i64 {
+            let mut e = Event::new(
+                tool.into(),
+                if checkpoint { "checkpoint" } else { "note" }.into(),
+                title.into(),
+                Some(format!("Summary for {title}")),
+                None,
+                None,
+            )
+            .with_branch(branch.map(str::to_string))
+            .with_parent(parent)
+            .with_checkpoint(checkpoint);
+            if let Some(a) = agent {
+                e = e.with_agent(a.into());
+            }
+            db.insert_event(&e).await.unwrap()
+        }
+
+        async fn note(db: &Db, tool: &str, agent: &str, branch: Option<&str>, title: &str) -> i64 {
+            put(db, tool, Some(agent), branch, title, false, None).await
+        }
+
+        async fn checkpoint(
+            db: &Db,
+            tool: &str,
+            agent: &str,
+            branch: Option<&str>,
+            title: &str,
+        ) -> i64 {
+            put(db, tool, Some(agent), branch, title, true, None).await
+        }
+
+        async fn titles(db: &Db) -> HashSet<String> {
+            db.get_all_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.title)
+                .collect()
+        }
+
+        async fn rollup(
+            db: &Db,
+            scope: RollupScope<'_>,
+            branch: Option<&str>,
+            author: &str,
+        ) -> anyhow::Result<RollupOutcome> {
+            db.rollup_agent_memory(scope, branch, "Rolled-up work", &EventOwner::new(author))
+                .await
+        }
+
+        fn exact<'a>(tool: &'a str, agent_id: &'a str) -> RollupScope<'a> {
+            RollupScope::Exact { tool, agent_id }
+        }
+
+        fn rollup_error(e: anyhow::Error) -> RollupError {
+            e.downcast_ref::<RollupError>()
+                .unwrap_or_else(|| panic!("expected RollupError, got: {e:#}"))
+                .clone()
+        }
+
+        /// No event's parent points at a missing event.
+        async fn assert_no_dangling_parents(db: &Db) {
+            let events = db.get_all_events().await.unwrap();
+            let ids: HashSet<i64> = events.iter().filter_map(|e| e.id).collect();
+            for e in &events {
+                if let Some(p) = e.parent_event_id {
+                    assert!(
+                        ids.contains(&p),
+                        "'{}' points at missing parent #{p}",
+                        e.title
+                    );
+                }
+            }
+        }
+
+        // 1, 14, 15, 16
+        #[tokio::test]
+        async fn same_agent_id_under_two_tools_only_target_tool_is_removed() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", MAIN, "cursor note").await;
+            checkpoint(&db, "cursor", "planner", MAIN, "cursor cp").await;
+            note(&db, "claude-code", "planner", MAIN, "claude note").await;
+            checkpoint(&db, "claude-code", "planner", MAIN, "claude cp").await;
+
+            let out = rollup(&db, exact("cursor", "planner"), MAIN, "cursor")
+                .await
+                .unwrap();
+            assert_eq!(out.rolled_up_events, 1);
+            assert_eq!(out.rolled_up_tool, "cursor");
+
+            let t = titles(&db).await;
+            assert!(!t.contains("cursor note"));
+            for kept in ["cursor cp", "claude note", "claude cp"] {
+                assert!(t.contains(kept), "{kept} was deleted");
+            }
+
+            let summary = db.get_event(out.summary_event_id).await.unwrap().unwrap();
+            assert_eq!(summary.tool, "cursor");
+            assert_eq!(summary.agent_id, None);
+            assert_eq!(summary.event_type, "summary");
+            assert_eq!(summary.branch_name.as_deref(), Some("main"));
+            let meta = summary.metadata.unwrap();
+            assert_eq!(meta["rolled_up_agent_id"], "planner");
+            assert_eq!(meta["rolled_up_tool"], "cursor");
+            assert_eq!(meta["rolled_up_events"], 1);
+        }
+
+        // 2
+        #[tokio::test]
+        async fn same_tool_and_agent_on_two_branches_only_target_branch_is_removed() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", MAIN, "main note").await;
+            note(&db, "cursor", "planner", Some("feat/x"), "feature note").await;
+
+            rollup(&db, exact("cursor", "planner"), Some("feat/x"), "cursor")
+                .await
+                .unwrap();
+
+            let t = titles(&db).await;
+            assert!(t.contains("main note"));
+            assert!(!t.contains("feature note"));
+        }
+
+        // 3
+        #[tokio::test]
+        async fn other_agents_of_the_same_tool_are_kept() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", MAIN, "planner note").await;
+            note(&db, "cursor", "reviewer", MAIN, "reviewer note").await;
+            put(&db, "cursor", None, MAIN, "main agent note", false, None).await;
+
+            let out = rollup(&db, exact("cursor", "planner"), MAIN, "cursor")
+                .await
+                .unwrap();
+            assert_eq!(out.rolled_up_events, 1);
+            let t = titles(&db).await;
+            assert!(t.contains("reviewer note"));
+            assert!(t.contains("main agent note"));
+            assert!(!t.contains("planner note"));
+        }
+
+        // 4
+        #[tokio::test]
+        async fn target_checkpoints_are_kept() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", MAIN, "n1").await;
+            checkpoint(&db, "cursor", "planner", MAIN, "cp").await;
+            note(&db, "cursor", "planner", MAIN, "n2").await;
+
+            let out = rollup(&db, exact("cursor", "planner"), MAIN, "cursor")
+                .await
+                .unwrap();
+            assert_eq!(out.rolled_up_events, 2);
+            let t = titles(&db).await;
+            assert!(t.contains("cp"));
+            assert!(!t.contains("n1") && !t.contains("n2"));
+            assert_no_dangling_parents(&db).await;
+        }
+
+        // 5
+        #[tokio::test]
+        async fn target_with_only_checkpoints_changes_nothing() {
+            let db = test_db().await;
+            checkpoint(&db, "cursor", "planner", MAIN, "cp1").await;
+            checkpoint(&db, "cursor", "planner", MAIN, "cp2").await;
+
+            let err = rollup(&db, exact("cursor", "planner"), MAIN, "cursor")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                rollup_error(err),
+                RollupError::NoEligibleEvents {
+                    agent_id: "planner".into(),
+                    tool: Some("cursor".into()),
+                    checkpoints_kept: 2
+                }
+            );
+            assert_eq!(
+                db.get_all_events().await.unwrap().len(),
+                2,
+                "no summary written"
+            );
+        }
+
+        // 6
+        #[tokio::test]
+        async fn null_branch_rollup_matches_null_branch_events() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", None, "unbranched").await;
+
+            let out = rollup(&db, exact("cursor", "planner"), None, "cursor")
+                .await
+                .unwrap();
+            assert_eq!(out.rolled_up_events, 1);
+            let summary = db.get_event(out.summary_event_id).await.unwrap().unwrap();
+            assert_eq!(summary.branch_name, None);
+            assert!(!titles(&db).await.contains("unbranched"));
+        }
+
+        // 7
+        #[tokio::test]
+        async fn null_branch_and_main_are_isolated_both_ways() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", None, "unbranched").await;
+            note(&db, "cursor", "planner", MAIN, "on main").await;
+
+            rollup(&db, exact("cursor", "planner"), None, "cursor")
+                .await
+                .unwrap();
+            let t = titles(&db).await;
+            assert!(
+                t.contains("on main"),
+                "NULL-branch rollup must not touch main"
+            );
+            assert!(!t.contains("unbranched"));
+
+            note(&db, "cursor", "planner", None, "unbranched 2").await;
+            rollup(&db, exact("cursor", "planner"), MAIN, "cursor")
+                .await
+                .unwrap();
+            let t = titles(&db).await;
+            assert!(
+                t.contains("unbranched 2"),
+                "main rollup must not touch NULL branch"
+            );
+            assert!(!t.contains("on main"));
+        }
+
+        // 8 (DB side; the CLI wiring is tested in traz-cli)
+        #[tokio::test]
+        async fn author_may_differ_from_target_tool() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", MAIN, "cursor note").await;
+
+            let out = rollup(&db, exact("cursor", "planner"), MAIN, "cli")
+                .await
+                .unwrap();
+            let summary = db.get_event(out.summary_event_id).await.unwrap().unwrap();
+            assert_eq!(summary.tool, "cli");
+            assert_eq!(summary.metadata.unwrap()["rolled_up_tool"], "cursor");
+        }
+
+        // 9 (DB side)
+        #[tokio::test]
+        async fn unique_tool_scope_refuses_ambiguous_targets() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", MAIN, "a").await;
+            note(&db, "claude-code", "planner", MAIN, "b").await;
+
+            let err = rollup(
+                &db,
+                RollupScope::UniqueTool {
+                    agent_id: "planner",
+                },
+                MAIN,
+                "cli",
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                rollup_error(err),
+                RollupError::AmbiguousTarget {
+                    agent_id: "planner".into(),
+                    tools: vec!["claude-code".into(), "cursor".into()]
+                }
+            );
+            assert_eq!(
+                db.get_all_events().await.unwrap().len(),
+                2,
+                "nothing deleted"
+            );
+        }
+
+        #[tokio::test]
+        async fn unique_tool_scope_resolves_a_single_tool() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", MAIN, "a").await;
+            // Another tool's checkpoint for the same agent is not a candidate.
+            checkpoint(&db, "claude-code", "planner", MAIN, "cc cp").await;
+
+            let out = rollup(
+                &db,
+                RollupScope::UniqueTool {
+                    agent_id: "planner",
+                },
+                MAIN,
+                "cli",
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.rolled_up_tool, "cursor");
+            assert!(titles(&db).await.contains("cc cp"));
+        }
+
+        // 11
+        #[tokio::test]
+        async fn no_matching_events_is_reported_and_changes_nothing() {
+            let db = test_db().await;
+            note(&db, "cursor", "other", MAIN, "x").await;
+
+            let err = rollup(&db, exact("cursor", "planner"), MAIN, "cursor")
+                .await
+                .unwrap_err();
+            assert_eq!(
+                rollup_error(err),
+                RollupError::NoEligibleEvents {
+                    agent_id: "planner".into(),
+                    tool: Some("cursor".into()),
+                    checkpoints_kept: 0
+                }
+            );
+            let err = rollup(
+                &db,
+                RollupScope::UniqueTool {
+                    agent_id: "planner",
+                },
+                MAIN,
+                "cli",
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                rollup_error(err),
+                RollupError::NoEligibleEvents { tool: None, .. }
+            ));
+            assert_eq!(db.get_all_events().await.unwrap().len(), 1);
+        }
+
+        // 12
+        #[tokio::test]
+        async fn second_rollup_finds_nothing_and_keeps_the_first_summary() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", MAIN, "n").await;
+            let first = rollup(&db, exact("cursor", "planner"), MAIN, "cursor")
+                .await
+                .unwrap();
+
+            let err = rollup(&db, exact("cursor", "planner"), MAIN, "cursor")
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                rollup_error(err),
+                RollupError::NoEligibleEvents { .. }
+            ));
+            assert!(
+                db.get_event(first.summary_event_id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        // 13
+        #[tokio::test]
+        async fn summary_owned_by_the_rolled_up_agent_is_rejected() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", MAIN, "n").await;
+            let self_owner = EventOwner::new("cursor").with_agent(Some("planner".into()));
+
+            for scope in [
+                exact("cursor", "planner"),
+                RollupScope::UniqueTool {
+                    agent_id: "planner",
+                },
+            ] {
+                let err = db
+                    .rollup_agent_memory(scope, MAIN, "s", &self_owner)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(
+                    rollup_error(err),
+                    RollupError::SelfOwnedSummary { .. }
+                ));
+            }
+            assert_eq!(
+                db.get_all_events().await.unwrap().len(),
+                1,
+                "nothing deleted"
+            );
+
+            // The same agent ID under another tool is a different owner: allowed.
+            let other = EventOwner::new("claude-code").with_agent(Some("planner".into()));
+            db.rollup_agent_memory(exact("cursor", "planner"), MAIN, "s", &other)
+                .await
+                .unwrap();
+        }
+
+        // 17
+        #[tokio::test]
+        async fn failure_while_writing_the_summary_rolls_everything_back() {
+            let db = test_db().await;
+            let root = put(&db, "cursor", None, MAIN, "root", false, None).await;
+            let doomed = put(
+                &db,
+                "cursor",
+                Some("planner"),
+                MAIN,
+                "doomed",
+                false,
+                Some(root),
+            )
+            .await;
+            let child = put(&db, "cursor", None, MAIN, "child", false, Some(doomed)).await;
+            db.conn
+                .execute_batch(
+                    "CREATE TRIGGER fail_summary BEFORE INSERT ON events WHEN NEW.type = 'summary'
+                     BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+                )
+                .await
+                .unwrap();
+
+            let err = rollup(&db, exact("cursor", "planner"), MAIN, "cursor")
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("injected failure"), "{err:#}");
+
+            // Deletion and re-linking were rolled back.
+            assert!(db.get_event(doomed).await.unwrap().is_some());
+            let child = db.get_event(child).await.unwrap().unwrap();
+            assert_eq!(child.parent_event_id, Some(doomed));
+            assert_eq!(db.get_all_events().await.unwrap().len(), 3);
+            assert!(db.conn.is_autocommit(), "transaction left open");
+
+            // The connection is still usable.
+            db.conn
+                .execute("DROP TRIGGER fail_summary", ())
+                .await
+                .unwrap();
+            rollup(&db, exact("cursor", "planner"), MAIN, "cursor")
+                .await
+                .unwrap();
+        }
+
+        // 18
+        #[tokio::test]
+        async fn references_are_relinked_and_unrelated_rows_untouched() {
+            let db = test_db().await;
+            // main: root <- p1 <- p2 <- after <- other, where p1/p2 are cursor/planner.
+            let root = put(&db, "cursor", None, MAIN, "root", false, None).await;
+            let p1 = put(
+                &db,
+                "cursor",
+                Some("planner"),
+                MAIN,
+                "p1",
+                false,
+                Some(root),
+            )
+            .await;
+            let p2 = put(&db, "cursor", Some("planner"), MAIN, "p2", false, Some(p1)).await;
+            let after = put(&db, "cursor", None, MAIN, "after", false, Some(p2)).await;
+            let other = put(
+                &db,
+                "claude-code",
+                Some("planner"),
+                MAIN,
+                "other",
+                false,
+                Some(after),
+            )
+            .await;
+            // A checkpoint of the target whose parent is doomed is kept and re-linked.
+            let cp = put(&db, "cursor", Some("planner"), MAIN, "cp", true, Some(p2)).await;
+            let feature = put(
+                &db,
+                "cursor",
+                Some("planner"),
+                Some("feat"),
+                "feature",
+                false,
+                Some(root),
+            )
+            .await;
+            let before: HashMap<i64, Event> = db
+                .get_all_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.id.unwrap(), e))
+                .collect();
+
+            let out = rollup(&db, exact("cursor", "planner"), MAIN, "cursor")
+                .await
+                .unwrap();
+            assert_eq!(out.rolled_up_events, 2);
+            assert_eq!(out.relinked_events, 2);
+
+            let parent = |id| {
+                let db = &db;
+                async move { db.get_event(id).await.unwrap().unwrap().parent_event_id }
+            };
+            assert_eq!(parent(after).await, Some(root), "walks past p2 and p1");
+            assert_eq!(parent(cp).await, Some(root));
+            assert_eq!(parent(other).await, Some(after), "untouched");
+            assert_eq!(parent(feature).await, Some(root), "other branch untouched");
+            // The summary hangs off the latest surviving event on its own branch
+            // (cp has the highest id on main; feature is on another branch).
+            assert_eq!(parent(out.summary_event_id).await, Some(cp));
+
+            // Every surviving row other than re-linked parents is byte-for-byte unchanged.
+            for e in db.get_all_events().await.unwrap() {
+                let id = e.id.unwrap();
+                if id == out.summary_event_id {
+                    continue;
+                }
+                let old = &before[&id];
+                assert_eq!(
+                    (
+                        &e.uuid,
+                        &e.tool,
+                        &e.title,
+                        &e.agent_id,
+                        &e.branch_name,
+                        e.is_checkpoint
+                    ),
+                    (
+                        &old.uuid,
+                        &old.tool,
+                        &old.title,
+                        &old.agent_id,
+                        &old.branch_name,
+                        old.is_checkpoint
+                    )
+                );
+            }
+            assert_no_dangling_parents(&db).await;
+        }
+
+        // 19
+        #[tokio::test]
+        async fn full_text_search_reflects_the_rollup() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", MAIN, "zebra migration plan").await;
+            note(&db, "claude-code", "planner", MAIN, "zebra caching fix").await;
+
+            let search = |q: &'static str| {
+                let db = &db;
+                async move {
+                    db.hybrid_search(q, &crate::SearchFilters::default(), 10)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|(e, _)| e.title)
+                        .collect::<Vec<_>>()
+                }
+            };
+            assert_eq!(search("zebra").await.len(), 2);
+
+            db.rollup_agent_memory(
+                exact("cursor", "planner"),
+                MAIN,
+                "Okapi summary of the plan",
+                &EventOwner::new("cursor"),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(search("zebra").await, vec!["zebra caching fix".to_string()]);
+            assert_eq!(search("okapi").await.len(), 1, "summary is indexed");
+            assert!(
+                search("migration").await.is_empty(),
+                "deleted event left the index"
+            );
+        }
+
+        // 20
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn concurrent_rollups_of_the_same_target_apply_once() {
+            let db = Arc::new(test_db().await);
+            for i in 0..5 {
+                note(&db, "cursor", "planner", MAIN, &format!("n{i}")).await;
+            }
+            note(&db, "cursor", "keep", MAIN, "keep").await;
+
+            let tasks: Vec<_> = (0..4)
+                .map(|_| {
+                    let db = Arc::clone(&db);
+                    tokio::spawn(async move {
+                        rollup(&db, exact("cursor", "planner"), MAIN, "cursor").await
+                    })
+                })
+                .collect();
+            let mut ok = Vec::new();
+            for t in tasks {
+                match t.await.unwrap() {
+                    Ok(out) => ok.push(out),
+                    Err(e) => assert!(matches!(
+                        rollup_error(e),
+                        RollupError::NoEligibleEvents { .. }
+                    )),
+                }
+            }
+            assert_eq!(ok.len(), 1, "exactly one rollup applies");
+            assert_eq!(ok[0].rolled_up_events, 5);
+            let events = db.get_all_events().await.unwrap();
+            assert_eq!(events.len(), 2, "keep + one summary");
+            assert_eq!(
+                events.iter().filter(|e| e.event_type == "summary").count(),
+                1
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "Requires downloading embedding model"]
+        async fn rollup_with_embeddings_indexes_the_summary_and_drops_deleted_vectors() {
+            let db = test_db_with_embeddings(true).await;
+            note(
+                &db,
+                "cursor",
+                "planner",
+                MAIN,
+                "Investigated flaky login tests",
+            )
+            .await;
+            note(
+                &db,
+                "cursor",
+                "planner",
+                MAIN,
+                "Mapped the session token flow",
+            )
+            .await;
+            put(
+                &db,
+                "cursor",
+                None,
+                MAIN,
+                "Redesigned the CSS grid",
+                false,
+                None,
+            )
+            .await;
+
+            let vectors = |db: &Db| {
+                let conn = db.conn.clone();
+                async move {
+                    let mut rows = conn
+                        .query("SELECT COUNT(*) FROM event_embeddings", ())
+                        .await
+                        .unwrap();
+                    rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+                }
+            };
+            assert_eq!(vectors(&db).await, 3);
+
+            let out = db
+                .rollup_agent_memory(
+                    exact("cursor", "planner"),
+                    MAIN,
+                    "Authentication login session analysis",
+                    &EventOwner::new("cursor"),
+                )
+                .await
+                .unwrap();
+            // Two vectors cascaded away with their events; the summary got one.
+            assert_eq!(vectors(&db).await, 2);
+
+            let hits = db
+                .hybrid_search(
+                    "login authentication session",
+                    &crate::SearchFilters::default(),
+                    5,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                hits.first().and_then(|(e, _)| e.id),
+                Some(out.summary_event_id)
+            );
+        }
+
+        #[tokio::test]
+        async fn legacy_events_with_another_tool_name_are_not_matched() {
+            // Before #32, traz_add stored the model's own tool claim; such rows
+            // only match a rollup that names that exact tool.
+            let db = test_db().await;
+            note(&db, "Claude", "planner", MAIN, "legacy").await;
+            let err = rollup(&db, exact("claude-code", "planner"), MAIN, "claude-code")
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                rollup_error(err),
+                RollupError::NoEligibleEvents { .. }
+            ));
+            assert!(titles(&db).await.contains("legacy"));
+        }
+
+        #[tokio::test]
+        async fn invalid_input_is_rejected_before_any_change() {
+            let db = test_db().await;
+            note(&db, "cursor", "planner", MAIN, "n").await;
+            assert!(
+                rollup(&db, exact("", "planner"), MAIN, "cursor")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                rollup(&db, exact("cursor", "  "), MAIN, "cursor")
+                    .await
+                    .is_err()
+            );
+            assert!(
+                rollup(&db, exact("cursor", "planner"), MAIN, "")
+                    .await
+                    .is_err()
+            );
+            let long = "x".repeat(crate::MAX_FIELD_LEN + 1);
+            assert!(
+                rollup(&db, exact(&long, "planner"), MAIN, "cursor")
+                    .await
+                    .is_err()
+            );
+            assert_eq!(db.get_all_events().await.unwrap().len(), 1);
+        }
+    }
 }

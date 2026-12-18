@@ -1,7 +1,10 @@
 use anyhow::Result;
 use traz_core::Event;
 
-pub(crate) const MAX_FIELD_LEN: usize = 500;
+/// Maximum length, in bytes, of short text fields (`tool`, `type`, `title`,
+/// `agent_id`, `branch_name`, file paths). Public so callers can reject
+/// oversized input before building an event.
+pub const MAX_FIELD_LEN: usize = 500;
 pub(crate) const MAX_SUMMARY_LEN: usize = 10_000;
 pub(crate) const MAX_FILES_COUNT: usize = 100;
 pub(crate) const MAX_RESULTS: u32 = 1000;

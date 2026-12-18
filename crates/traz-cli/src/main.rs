@@ -16,6 +16,9 @@ use tokio::net::TcpListener;
 use traz_core::{Event, TrazConfig};
 use traz_db::Db;
 
+/// Owner recorded for events written by CLI commands that do not take `--tool`.
+const CLI_TOOL: &str = "cli";
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -558,13 +561,22 @@ async fn run_command(
             }
         }
 
-        Commands::Checkpoint { message } => {
+        Commands::Checkpoint {
+            message,
+            tool,
+            agent_id,
+        } => {
+            let tool = tool.trim();
+            if tool.is_empty() {
+                anyhow::bail!("--tool must not be empty");
+            }
+            let owner = traz_core::EventOwner::new(tool).with_agent(agent_id);
             let branch = traz_integrations::git::get_current_branch_normalized()
                 .unwrap_or_else(|| "main".to_string());
-            let id = db.mark_checkpoint(&branch, message).await?;
+            let id = db.mark_checkpoint(&branch, message, &owner).await?;
             print_success(&format!(
-                "Memory checkpoint created on branch '{}' (Event #{})",
-                branch, id
+                "Memory checkpoint created on branch '{}' by {} (Event #{})",
+                branch, owner, id
             ));
         }
 
@@ -589,17 +601,27 @@ async fn run_command(
             }
         }
 
-        Commands::Rollup { agent_id, summary } => {
+        Commands::Rollup {
+            agent_id,
+            summary,
+            target_tool,
+        } => {
             let branch = traz_integrations::git::get_current_branch_normalized();
-            match db.rollup_agent_memory(&agent_id, summary, branch).await {
-                Ok(id) => {
-                    print_success(&format!(
-                        "Rolled up subagent '{}' memory into new summary event #{}.",
-                        agent_id, id
-                    ));
-                }
-                Err(e) => return Err(e),
-            }
+            let outcome = run_rollup(
+                &db,
+                &agent_id,
+                target_tool.as_deref(),
+                &summary,
+                branch.as_deref(),
+            )
+            .await?;
+            print_success(&format!(
+                "Rolled up {} events of '{}/{}' into summary event #{} (checkpoints kept).",
+                outcome.rolled_up_events,
+                outcome.rolled_up_tool,
+                agent_id,
+                outcome.summary_event_id
+            ));
         }
 
         Commands::Show { id, json } => match db.get_event(id).await? {
@@ -1665,6 +1687,31 @@ pub async fn do_import(db: &traz_db::Db, input: &str) -> anyhow::Result<(usize, 
     Ok((imported, skipped))
 }
 
+/// Run `traz rollup`: roll up `agent_id` of `target_tool` (or of the only
+/// tool that has events for it) on `branch`, with the summary owned by `cli`.
+async fn run_rollup(
+    db: &Db,
+    agent_id: &str,
+    target_tool: Option<&str>,
+    summary: &str,
+    branch: Option<&str>,
+) -> Result<traz_db::RollupOutcome> {
+    let scope = match target_tool.map(str::trim) {
+        Some("") => anyhow::bail!("--target-tool must not be empty"),
+        Some(tool) => traz_db::RollupScope::Exact { tool, agent_id },
+        None => traz_db::RollupScope::UniqueTool { agent_id },
+    };
+    let author = traz_core::EventOwner::new(CLI_TOOL);
+    db.rollup_agent_memory(scope, branch, summary, &author)
+        .await
+        .map_err(|e| match e.downcast_ref::<traz_db::RollupError>() {
+            Some(traz_db::RollupError::AmbiguousTarget { .. }) => {
+                e.context("Pass --target-tool <tool> to choose which tool's subagent to roll up")
+            }
+            _ => e,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1691,5 +1738,174 @@ mod tests {
         let (imported, skipped) = do_import(&db, &json_input).await.unwrap();
         assert_eq!(imported, 1);
         assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn test_checkpoint_owner_defaults_to_cli() {
+        let cli = Cli::try_parse_from(["traz", "checkpoint", "-m", "before refactor"]).unwrap();
+        match cli.command {
+            Some(Commands::Checkpoint {
+                message,
+                tool,
+                agent_id,
+            }) => {
+                assert_eq!(message.as_deref(), Some("before refactor"));
+                assert_eq!(tool, CLI_TOOL);
+                assert!(agent_id.is_none());
+            }
+            other => panic!("expected checkpoint command, got {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn test_checkpoint_owner_can_be_overridden() {
+        let cli = Cli::try_parse_from([
+            "traz",
+            "checkpoint",
+            "--tool",
+            "claude-code",
+            "--agent-id",
+            "planner",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Checkpoint { tool, agent_id, .. }) => {
+                assert_eq!(tool, "claude-code");
+                assert_eq!(agent_id.as_deref(), Some("planner"));
+            }
+            other => panic!("expected checkpoint command, got {:?}", other.is_some()),
+        }
+    }
+
+    async fn rollup_db() -> (tempfile::TempDir, Db) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&temp_dir.path().join("traz.db")).await.unwrap();
+        for tool in ["cursor", "claude-code"] {
+            let e = Event::new(
+                tool.into(),
+                "note".into(),
+                format!("{tool} sub"),
+                None,
+                None,
+                None,
+            )
+            .with_branch(Some("main".into()))
+            .with_agent("planner".into());
+            db.insert_event(&e).await.unwrap();
+        }
+        (temp_dir, db)
+    }
+
+    #[tokio::test]
+    async fn test_rollup_targets_another_tool_and_is_owned_by_cli() {
+        let (_dir, db) = rollup_db().await;
+        let out = run_rollup(
+            &db,
+            "planner",
+            Some(" cursor "),
+            "Cursor planner done",
+            Some("main"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.rolled_up_tool, "cursor");
+        assert_eq!(out.rolled_up_events, 1);
+
+        let summary = db.get_event(out.summary_event_id).await.unwrap().unwrap();
+        assert_eq!(summary.tool, CLI_TOOL);
+        assert_eq!(summary.metadata.unwrap()["rolled_up_tool"], "cursor");
+        let titles: Vec<String> = db
+            .get_all_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.title)
+            .collect();
+        assert!(titles.contains(&"claude-code sub".to_string()));
+        assert!(!titles.contains(&"cursor sub".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_rollup_ambiguous_target_asks_for_target_tool() {
+        let (_dir, db) = rollup_db().await;
+        let err = run_rollup(&db, "planner", None, "s", Some("main"))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("--target-tool"), "{msg}");
+        assert!(
+            msg.contains("claude-code") && msg.contains("cursor"),
+            "{msg}"
+        );
+        assert!(matches!(
+            err.downcast_ref::<traz_db::RollupError>(),
+            Some(traz_db::RollupError::AmbiguousTarget { .. })
+        ));
+        assert_eq!(
+            db.get_all_events().await.unwrap().len(),
+            2,
+            "nothing deleted"
+        );
+
+        assert!(
+            run_rollup(&db, "planner", Some("  "), "s", Some("main"))
+                .await
+                .is_err()
+        );
+        assert_eq!(db.get_all_events().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_rollup_infers_the_only_matching_tool() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&temp_dir.path().join("traz.db")).await.unwrap();
+        let e = Event::new(
+            "cursor".into(),
+            "note".into(),
+            "only".into(),
+            None,
+            None,
+            None,
+        )
+        .with_agent("planner".into());
+        db.insert_event(&e).await.unwrap();
+
+        // Outside git (no branch) the rollup matches only events with no branch.
+        let out = run_rollup(&db, "planner", None, "s", None).await.unwrap();
+        assert_eq!(out.rolled_up_tool, "cursor");
+    }
+
+    #[test]
+    fn test_rollup_parses_target_tool() {
+        let cli = Cli::try_parse_from([
+            "traz",
+            "rollup",
+            "-a",
+            "planner",
+            "-s",
+            "done",
+            "--target-tool",
+            "cursor",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Rollup {
+                agent_id,
+                target_tool,
+                ..
+            }) => {
+                assert_eq!(agent_id, "planner");
+                assert_eq!(target_tool.as_deref(), Some("cursor"));
+            }
+            other => panic!("expected rollup command, got {:?}", other.is_some()),
+        }
+        let cli = Cli::try_parse_from(["traz", "rollup", "-a", "planner", "-s", "done"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Rollup {
+                target_tool: None,
+                ..
+            })
+        ));
     }
 }

@@ -154,6 +154,45 @@ impl Event {
     }
 }
 
+/// Who wrote an event: the tool or client that produced it and, optionally,
+/// a subagent within that tool.
+///
+/// Stored in an event's `tool` and `agent_id` columns. Operations that act on
+/// "your own" memory (checkpoints, rollback, rollup) use this to tell one
+/// writer's events from another's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventOwner {
+    /// The tool or MCP client, e.g. `claude-code`, `cursor`, `cli`, `git`.
+    pub tool: String,
+    /// A subagent or conversation within `tool`, when the writer names one.
+    pub agent_id: Option<String>,
+}
+
+impl EventOwner {
+    /// An owner with no subagent.
+    pub fn new(tool: impl Into<String>) -> Self {
+        Self {
+            tool: tool.into(),
+            agent_id: None,
+        }
+    }
+
+    /// Builder-style setter for the subagent. Blank IDs are treated as absent.
+    pub fn with_agent(mut self, agent_id: Option<String>) -> Self {
+        self.agent_id = agent_id.filter(|a| !a.trim().is_empty());
+        self
+    }
+}
+
+impl fmt::Display for EventOwner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.agent_id {
+            Some(agent) => write!(f, "{}/{}", self.tool, agent),
+            None => write!(f, "{}", self.tool),
+        }
+    }
+}
+
 impl fmt::Display for Event {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ts = self.timestamp.format("%Y-%m-%d %H:%M:%S");
@@ -266,6 +305,22 @@ mod tests {
             display_str,
             "[2026-06-26 12:00:00] aider · refactor — Clean codebase"
         );
+    }
+
+    #[test]
+    fn test_event_owner_builder_and_display() {
+        let owner = EventOwner::new("claude-code");
+        assert_eq!(owner.tool, "claude-code");
+        assert!(owner.agent_id.is_none());
+        assert_eq!(owner.to_string(), "claude-code");
+
+        let sub = EventOwner::new("claude-code").with_agent(Some("planner".into()));
+        assert_eq!(sub.agent_id.as_deref(), Some("planner"));
+        assert_eq!(sub.to_string(), "claude-code/planner");
+
+        // Blank agent IDs are ignored rather than stored as empty strings.
+        let blank = EventOwner::new("cli").with_agent(Some("   ".into()));
+        assert!(blank.agent_id.is_none());
     }
 
     #[test]

@@ -188,7 +188,15 @@ impl Db {
     }
 
     /// Mark the current state as a checkpoint by inserting a new checkpoint event.
-    pub async fn mark_checkpoint(&self, branch: &str, message: Option<String>) -> Result<i64> {
+    ///
+    /// The checkpoint is recorded as written by `owner`, so later operations
+    /// (such as rolling back to it) can tell whose checkpoint it is.
+    pub async fn mark_checkpoint(
+        &self,
+        branch: &str,
+        message: Option<String>,
+        owner: &traz_core::EventOwner,
+    ) -> Result<i64> {
         let message = message
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| "Memory Checkpoint".to_string());
@@ -211,7 +219,7 @@ impl Db {
         };
 
         let mut event = traz_core::Event::new(
-            "traz".into(),
+            owner.tool.clone(),
             "checkpoint".into(),
             title,
             summary,
@@ -219,6 +227,7 @@ impl Db {
             None,
         )
         .with_branch(Some(branch.to_string()));
+        event.agent_id = owner.agent_id.clone();
         event.is_checkpoint = Some(true);
 
         self.insert_event(&event).await
@@ -323,146 +332,6 @@ impl Db {
         tx.commit().await?;
 
         Ok((count as usize, epoch_id))
-    }
-
-    /// Rollup a subagent's memory into a single Semantic Summary Event in the parent agent's timeline.
-    /// Deletion is scoped to the given branch (or all branches if None).
-    pub async fn rollup_agent_memory(
-        &self,
-        agent_id: &str,
-        summary: String,
-        branch_name: Option<String>,
-    ) -> Result<i64> {
-        validate_field("agent_id", agent_id, MAX_FIELD_LEN)?;
-        validate_field("summary", &summary, MAX_SUMMARY_LEN)?;
-        if let Some(ref b) = branch_name {
-            validate_field("branch_name", b, MAX_FIELD_LEN)?;
-        }
-
-        let _write_guard = self.write_lock.lock().await;
-        let tx = self.conn.transaction().await?;
-
-        // 1. Delete episodic events for the subagent, scoped by branch when provided.
-        let count = if let Some(ref branch) = branch_name {
-            tx.execute(
-                "DELETE FROM events WHERE agent_id = ?1 AND branch_name = ?2",
-                libsql::params![agent_id, branch.clone()],
-            )
-            .await?
-        } else {
-            tx.execute(
-                "DELETE FROM events WHERE agent_id = ?1 AND branch_name IS NULL",
-                libsql::params![agent_id],
-            )
-            .await?
-        };
-
-        if count == 0 {
-            tx.rollback().await?;
-            anyhow::bail!(
-                "No events found for agent_id '{}' on the requested branch",
-                agent_id
-            );
-        }
-
-        // 2. Resolve the latest remaining event on this branch as parent.
-        let parent_id: Option<i64> = if let Some(ref branch) = branch_name {
-            let mut rows = tx
-                .query(
-                    "SELECT id FROM events WHERE branch_name = ?1 ORDER BY id DESC LIMIT 1",
-                    libsql::params![branch.clone()],
-                )
-                .await?;
-            if let Some(row) = rows.next().await? {
-                row.get::<i64>(0).ok()
-            } else {
-                None
-            }
-        } else {
-            let mut rows = tx
-                .query(
-                    "SELECT id FROM events WHERE branch_name IS NULL ORDER BY id DESC LIMIT 1",
-                    libsql::params![],
-                )
-                .await?;
-            if let Some(row) = rows.next().await? {
-                row.get::<i64>(0).ok()
-            } else {
-                None
-            }
-        };
-
-        // 3. Insert the semantic summary event.
-        let title = format!("Subagent Rollup (deleted {} events)", count);
-        let now = chrono::Utc::now();
-        let dummy = traz_core::Event::new(
-            "traz".into(),
-            "summary".into(),
-            title.clone(),
-            None,
-            None,
-            None,
-        );
-        let uuid = dummy.uuid;
-
-        let full_text = format!("{} {}", title, summary);
-
-        tx.execute(
-            "INSERT INTO events (uuid, tool, type, title, summary, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp) 
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            libsql::params![uuid, "traz", "summary", title, summary, branch_name, parent_id, false, None::<String>, now.to_rfc3339()],
-        )
-        .await?;
-
-        let rollup_id = {
-            let mut rows = tx.query("SELECT last_insert_rowid()", ()).await?;
-            if let Some(row) = rows.next().await? {
-                row.get::<i64>(0)?
-            } else {
-                0
-            }
-        };
-
-        let embedding_bytes = if self.config.embeddings_enabled {
-            match tokio::task::spawn_blocking(move || traz_embeddings::embed_text(&full_text))
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("Task failed: {}", e)))
-            {
-                Ok(vec) => {
-                    let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
-                    Some(bytes)
-                }
-                Err(e) => {
-                    if !traz_embeddings::is_embedding_model_downloaded() {
-                        return Err(anyhow::anyhow!(
-                            "Embedding model is not downloaded. Run `traz init --with-embeddings` to generate semantic vectors."
-                        ));
-                    } else {
-                        return Err(anyhow::anyhow!(
-                            "Failed to generate event embedding: {}. Run `traz init --with-embeddings` to re-download if corrupted.",
-                            e
-                        ));
-                    }
-                }
-            }
-        } else {
-            None
-        };
-
-        if let Some(bytes) = embedding_bytes {
-            let model_version = "all-MiniLM-L6-v2";
-            let created_at = chrono::Utc::now().to_rfc3339();
-            tx.execute(
-                "INSERT INTO event_embeddings (event_id, vector, model_version, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                libsql::params![rollup_id, bytes, model_version, created_at],
-            )
-            .await?;
-        }
-
-        tx.commit().await?;
-
-        Ok(rollup_id)
     }
 
     pub async fn backfill_missing_embeddings(&self) -> Result<usize> {
