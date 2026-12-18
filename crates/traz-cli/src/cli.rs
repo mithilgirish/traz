@@ -211,6 +211,14 @@ pub enum Commands {
         /// Optional message for the checkpoint
         #[arg(short, long)]
         message: Option<String>,
+
+        /// Tool recorded as the checkpoint's owner (defaults to cli)
+        #[arg(long, default_value = "cli")]
+        tool: String,
+
+        /// Subagent recorded as the checkpoint's owner
+        #[arg(long)]
+        agent_id: Option<String>,
     },
 
     /// Roll back memory to the last checkpoint on the current branch

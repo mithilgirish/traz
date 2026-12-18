@@ -23,6 +23,22 @@ Once connected, your AI agent has access to the following capabilities:
 - **`traz_show`**: Retrieve the full detail of a specific event by its ID, including the complete diff and metadata.
 - **`traz_diff`**: Compare two events or time ranges to understand what changed between two points in your engineering timeline.
 
+## Event ownership
+
+Every event records who wrote it: a `tool` (the client) and, optionally, an `agent_id` (a subagent within it). `traz mcp` takes the client's name from the MCP `initialize` request (`clientInfo.name`, for example `claude-code` or `cursor-vscode`) and uses it for everything that session writes:
+
+- `traz_add`, `traz_checkpoint` and `traz_rollup` events are recorded under the client's name. On `traz_add`, the `tool` argument is optional. If it differs from the client's name, it is kept in the event's metadata as `reported_tool`.
+- `traz_add` and `traz_checkpoint` accept an `agent_id` to mark the event as a subagent's.
+- A rollup's summary event belongs to the agent that ran the rollup. Its metadata records which subagent was rolled up (`rolled_up_agent_id`) and how many events were removed (`rolled_up_events`).
+- If the client sends no name, `traz_add` uses its `tool` argument and other events are recorded as `unknown`.
+- To pin the name (for example behind an MCP proxy, or to match the platform name you use with `traz hook`), set `TRAZ_CLIENT_NAME` in the server's environment:
+
+```json
+{ "mcpServers": { "traz": { "command": "traz", "args": ["mcp"], "env": { "TRAZ_CLIENT_NAME": "claude" } } } }
+```
+
+From the CLI, `traz checkpoint` is recorded as `cli` unless you pass `--tool <name>` (and optionally `--agent-id <id>`). Lifecycle hooks (`traz hook <platform> ...`) record the platform name.
+
 ## Dealing With Context Bloat
 
 When AI chats go on for too long, context windows fill up, causing AI performance to drop (the "Lost in the Middle" problem). `traz` solves this natively through two mechanisms:

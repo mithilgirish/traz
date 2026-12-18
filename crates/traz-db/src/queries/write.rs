@@ -188,7 +188,15 @@ impl Db {
     }
 
     /// Mark the current state as a checkpoint by inserting a new checkpoint event.
-    pub async fn mark_checkpoint(&self, branch: &str, message: Option<String>) -> Result<i64> {
+    ///
+    /// The checkpoint is recorded as written by `owner`, so later operations
+    /// (such as rolling back to it) can tell whose checkpoint it is.
+    pub async fn mark_checkpoint(
+        &self,
+        branch: &str,
+        message: Option<String>,
+        owner: &traz_core::EventOwner,
+    ) -> Result<i64> {
         let message = message
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| "Memory Checkpoint".to_string());
@@ -211,7 +219,7 @@ impl Db {
         };
 
         let mut event = traz_core::Event::new(
-            "traz".into(),
+            owner.tool.clone(),
             "checkpoint".into(),
             title,
             summary,
@@ -219,6 +227,7 @@ impl Db {
             None,
         )
         .with_branch(Some(branch.to_string()));
+        event.agent_id = owner.agent_id.clone();
         event.is_checkpoint = Some(true);
 
         self.insert_event(&event).await
@@ -327,14 +336,30 @@ impl Db {
 
     /// Rollup a subagent's memory into a single Semantic Summary Event in the parent agent's timeline.
     /// Deletion is scoped to the given branch (or all branches if None).
+    ///
+    /// The summary event is recorded as written by `owner` (the agent doing the
+    /// rollup). Its metadata names the subagent that was rolled up and how many
+    /// events were removed.
     pub async fn rollup_agent_memory(
         &self,
         agent_id: &str,
         summary: String,
         branch_name: Option<String>,
+        owner: &traz_core::EventOwner,
     ) -> Result<i64> {
         validate_field("agent_id", agent_id, MAX_FIELD_LEN)?;
         validate_field("summary", &summary, MAX_SUMMARY_LEN)?;
+        validate_field("tool", &owner.tool, MAX_FIELD_LEN)?;
+        if let Some(ref owner_agent) = owner.agent_id {
+            validate_field("agent_id", owner_agent, MAX_FIELD_LEN)?;
+            // The summary must not belong to the subagent being rolled up:
+            // a later rollup of that subagent would delete its own summary.
+            anyhow::ensure!(
+                owner_agent != agent_id,
+                "A rollup cannot be owned by the agent it rolls up ('{}')",
+                agent_id
+            );
+        }
         if let Some(ref b) = branch_name {
             validate_field("branch_name", b, MAX_FIELD_LEN)?;
         }
@@ -406,11 +431,28 @@ impl Db {
         let uuid = dummy.uuid;
 
         let full_text = format!("{} {}", title, summary);
+        let metadata = serde_json::json!({
+            "rolled_up_agent_id": agent_id,
+            "rolled_up_events": count,
+        })
+        .to_string();
 
         tx.execute(
-            "INSERT INTO events (uuid, tool, type, title, summary, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp) 
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            libsql::params![uuid, "traz", "summary", title, summary, branch_name, parent_id, false, None::<String>, now.to_rfc3339()],
+            "INSERT INTO events (uuid, tool, type, title, summary, metadata, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            libsql::params![
+                uuid,
+                owner.tool.clone(),
+                "summary",
+                title,
+                summary,
+                metadata,
+                branch_name,
+                parent_id,
+                false,
+                owner.agent_id.clone(),
+                now.to_rfc3339()
+            ],
         )
         .await?;
 

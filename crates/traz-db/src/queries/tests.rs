@@ -760,4 +760,114 @@ mod tests {
         );
         assert_eq!(results[0].0.id, Some(target_id));
     }
+    #[tokio::test]
+    async fn test_mark_checkpoint_records_owner() {
+        let db = test_db().await;
+        let owner = traz_core::EventOwner::new("claude-code");
+        let id = db
+            .mark_checkpoint("main", Some("Before refactor".into()), &owner)
+            .await
+            .unwrap();
+
+        let cp = db.get_event(id).await.unwrap().unwrap();
+        assert_eq!(cp.tool, "claude-code");
+        assert!(cp.agent_id.is_none());
+        assert_eq!(cp.event_type, "checkpoint");
+        assert_eq!(cp.is_checkpoint, Some(true));
+        assert_eq!(cp.branch_name.as_deref(), Some("main"));
+        assert_eq!(cp.title, "Before refactor");
+        assert!(cp.summary.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_mark_checkpoint_records_subagent_owner() {
+        let db = test_db().await;
+        let owner = traz_core::EventOwner::new("cursor").with_agent(Some("planner".into()));
+        let id = db.mark_checkpoint("feat/x", None, &owner).await.unwrap();
+
+        let cp = db.get_event(id).await.unwrap().unwrap();
+        assert_eq!(cp.tool, "cursor");
+        assert_eq!(cp.agent_id.as_deref(), Some("planner"));
+        assert_eq!(cp.title, "Memory Checkpoint");
+    }
+
+    #[tokio::test]
+    async fn test_mark_checkpoint_long_message_keeps_full_summary() {
+        let db = test_db().await;
+        let message = format!("First line of the summary\n{}", "detail ".repeat(200));
+        let id = db
+            .mark_checkpoint(
+                "main",
+                Some(message.clone()),
+                &traz_core::EventOwner::new("cli"),
+            )
+            .await
+            .unwrap();
+
+        let cp = db.get_event(id).await.unwrap().unwrap();
+        assert_eq!(cp.title, "First line of the summary");
+        assert_eq!(cp.summary.as_deref(), Some(message.as_str()));
+    }
+
+    #[tokio::test]
+    async fn test_rollup_records_owner_and_rolled_up_agent() {
+        let db = test_db().await;
+        for title in ["sub step 1", "sub step 2"] {
+            let e = sample_event("claude-code", "note", title)
+                .with_branch(Some("main".into()))
+                .with_agent("explorer".into());
+            db.insert_event(&e).await.unwrap();
+        }
+        let keep = sample_event("claude-code", "decision", "parent decision")
+            .with_branch(Some("main".into()));
+        let keep_id = db.insert_event(&keep).await.unwrap();
+
+        let owner = traz_core::EventOwner::new("claude-code");
+        let rollup_id = db
+            .rollup_agent_memory(
+                "explorer",
+                "Explored the codebase".into(),
+                Some("main".into()),
+                &owner,
+            )
+            .await
+            .unwrap();
+
+        let rollup = db.get_event(rollup_id).await.unwrap().unwrap();
+        assert_eq!(rollup.tool, "claude-code");
+        assert!(rollup.agent_id.is_none(), "summary belongs to the parent");
+        assert_eq!(rollup.event_type, "summary");
+        assert_eq!(rollup.parent_event_id, Some(keep_id));
+        let meta = rollup.metadata.expect("rollup metadata");
+        assert_eq!(meta["rolled_up_agent_id"], "explorer");
+        assert_eq!(meta["rolled_up_events"], 2);
+
+        // The subagent's events are gone; the parent's event is kept.
+        let remaining = db.get_all_events().await.unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(
+            remaining
+                .iter()
+                .all(|e| e.agent_id.as_deref() != Some("explorer"))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rollup_rejects_owner_equal_to_rolled_up_agent() {
+        let db = test_db().await;
+        let e = sample_event("cursor", "note", "sub step")
+            .with_branch(Some("main".into()))
+            .with_agent("explorer".into());
+        db.insert_event(&e).await.unwrap();
+
+        let owner = traz_core::EventOwner::new("cursor").with_agent(Some("explorer".into()));
+        let err = db
+            .rollup_agent_memory("explorer", "summary".into(), Some("main".into()), &owner)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot be owned"));
+
+        // Nothing was deleted.
+        assert_eq!(db.get_all_events().await.unwrap().len(), 1);
+    }
 }

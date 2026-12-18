@@ -16,6 +16,9 @@ use tokio::net::TcpListener;
 use traz_core::{Event, TrazConfig};
 use traz_db::Db;
 
+/// Owner recorded for events written by CLI commands that do not take `--tool`.
+const CLI_TOOL: &str = "cli";
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -558,13 +561,22 @@ async fn run_command(
             }
         }
 
-        Commands::Checkpoint { message } => {
+        Commands::Checkpoint {
+            message,
+            tool,
+            agent_id,
+        } => {
+            let tool = tool.trim();
+            if tool.is_empty() {
+                anyhow::bail!("--tool must not be empty");
+            }
+            let owner = traz_core::EventOwner::new(tool).with_agent(agent_id);
             let branch = traz_integrations::git::get_current_branch_normalized()
                 .unwrap_or_else(|| "main".to_string());
-            let id = db.mark_checkpoint(&branch, message).await?;
+            let id = db.mark_checkpoint(&branch, message, &owner).await?;
             print_success(&format!(
-                "Memory checkpoint created on branch '{}' (Event #{})",
-                branch, id
+                "Memory checkpoint created on branch '{}' by {} (Event #{})",
+                branch, owner, id
             ));
         }
 
@@ -591,7 +603,11 @@ async fn run_command(
 
         Commands::Rollup { agent_id, summary } => {
             let branch = traz_integrations::git::get_current_branch_normalized();
-            match db.rollup_agent_memory(&agent_id, summary, branch).await {
+            let owner = traz_core::EventOwner::new(CLI_TOOL);
+            match db
+                .rollup_agent_memory(&agent_id, summary, branch, &owner)
+                .await
+            {
                 Ok(id) => {
                     print_success(&format!(
                         "Rolled up subagent '{}' memory into new summary event #{}.",
@@ -1691,5 +1707,42 @@ mod tests {
         let (imported, skipped) = do_import(&db, &json_input).await.unwrap();
         assert_eq!(imported, 1);
         assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn test_checkpoint_owner_defaults_to_cli() {
+        let cli = Cli::try_parse_from(["traz", "checkpoint", "-m", "before refactor"]).unwrap();
+        match cli.command {
+            Some(Commands::Checkpoint {
+                message,
+                tool,
+                agent_id,
+            }) => {
+                assert_eq!(message.as_deref(), Some("before refactor"));
+                assert_eq!(tool, CLI_TOOL);
+                assert!(agent_id.is_none());
+            }
+            other => panic!("expected checkpoint command, got {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn test_checkpoint_owner_can_be_overridden() {
+        let cli = Cli::try_parse_from([
+            "traz",
+            "checkpoint",
+            "--tool",
+            "claude-code",
+            "--agent-id",
+            "planner",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Checkpoint { tool, agent_id, .. }) => {
+                assert_eq!(tool, "claude-code");
+                assert_eq!(agent_id.as_deref(), Some("planner"));
+            }
+            other => panic!("expected checkpoint command, got {:?}", other.is_some()),
+        }
     }
 }
