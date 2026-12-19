@@ -273,7 +273,8 @@ async fn every_delete_path_backs_up_first() {
         Some(chrono::Utc::now() - chrono::Duration::days(30)),
     );
     db.insert_event(&old).await.unwrap();
-    db.compress_events(14, "old work".into()).await.unwrap();
+    let compressed = db.compress_events(14, "old work").await.unwrap();
+    assert!(compressed.backup.as_ref().is_some_and(|p| p.exists()));
 
     // Six backups were taken; retention (5) has removed the first, from
     // the single delete.
@@ -328,7 +329,13 @@ async fn deletes_that_remove_nothing_take_no_backup() {
     db.rewind_to(checkpoint, RewindScope::Branch(None))
         .await
         .unwrap();
-    assert_eq!(db.compress_events(14, "nothing".into()).await.unwrap().0, 0);
+    assert_eq!(
+        db.compress_events(14, "nothing")
+            .await
+            .unwrap()
+            .compressed_events,
+        0
+    );
     // Refused rollups and rewinds delete nothing either.
     assert!(
         db.rollup_agent_memory(

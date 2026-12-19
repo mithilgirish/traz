@@ -535,14 +535,23 @@ async fn run_command(
         }
 
         Commands::Compress { days, summary } => {
-            let (count, new_id) = db.compress_events(days, summary).await?;
-            if count > 0 {
-                print_success(&format!(
-                    "Compressed {} events older than {} days into new Epoch event #{}.",
-                    count, days, new_id
-                ));
-            } else {
-                print_info(&format!("No events older than {} days found.", days));
+            let outcome = db.compress_events(days, &summary).await?;
+            match outcome.epoch_event_id {
+                Some(epoch) => print_success(&format!(
+                    "Compressed {} events older than {} days into epoch event #{}. {}",
+                    outcome.compressed_events,
+                    days,
+                    epoch,
+                    if outcome.backup.is_some() {
+                        "A backup was taken first (`traz restore` undoes this)."
+                    } else {
+                        "Automatic backups are off, so no backup was taken."
+                    }
+                )),
+                None => print_info(&format!(
+                    "No events older than {} days found. Nothing was compressed.",
+                    days
+                )),
             }
         }
 

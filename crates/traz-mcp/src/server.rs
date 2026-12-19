@@ -372,12 +372,12 @@ fn build_tool_definitions(experimental: bool) -> Value {
         }));
         tools.push(json!({
             "name": "traz_compress",
-            "description": "Compress older events into a single 'epoch' summary event to save context space. AI agents can use this to keep the timeline manageable. You should fetch events first, summarize them, and then pass that summary here.",
+            "description": "Compress older events into a single 'epoch' summary event to save context space. AI agents can use this to keep the timeline manageable. You should fetch events first, summarize them, and then pass that summary here. Affects every branch and every tool. The epoch stores your summary followed by a list of the events it replaced, and the database is backed up first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "days": { "type": "number", "description": "Number of days old an event must be to be compressed" },
-                    "summary": { "type": "string", "description": "The high-level summary of the events being compressed" }
+                    "days": { "type": "integer", "minimum": 0, "maximum": 36500, "description": "Number of days old an event must be to be compressed (0 to 36500)" },
+                    "summary": { "type": "string", "maxLength": 5000, "description": "The high-level summary of the events being compressed (not empty, at most 5000 bytes)" }
                 },
                 "required": ["days", "summary"]
             }
@@ -716,26 +716,40 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
         }
         "traz_compress" => {
-            let days = args.get("days").and_then(|d| d.as_u64()).map(|d| d as u32);
+            // Saturate rather than wrap: `as u32` would turn 2^32 + 1 into 1
+            // and compress nearly everything. Too large is then refused.
+            let days = args
+                .get("days")
+                .and_then(|d| d.as_u64())
+                .map(|d| u32::try_from(d).unwrap_or(u32::MAX));
             let summary = args.get("summary").and_then(|s| s.as_str());
 
             if let (Some(d), Some(s)) = (days, summary) {
-                match db.compress_events(d, s.to_string()).await {
-                    Ok((count, new_id)) => {
-                        if count > 0 {
-                            tool_ok(&format!(
-                                "Compressed {} events older than {} days into new Epoch event #{}.",
-                                count, d, new_id
-                            ))
-                        } else {
-                            tool_ok(&format!(
-                                "No events older than {} days found. Nothing was compressed.",
-                                d
-                            ))
-                        }
-                    }
+                match db.compress_events(d, s).await {
+                    Ok(outcome) => match outcome.epoch_event_id {
+                        Some(epoch) => tool_ok(&format!(
+                            "Compressed {} events older than {} days into new Epoch event #{}. {}",
+                            outcome.compressed_events,
+                            d,
+                            epoch,
+                            if outcome.backup.is_some() {
+                                "A backup was taken first."
+                            } else {
+                                "Automatic backups are off, so no backup was taken."
+                            }
+                        )),
+                        None => tool_ok(&format!(
+                            "No events older than {} days found. Nothing was compressed.",
+                            d
+                        )),
+                    },
                     Err(e) => tool_err(&e.to_string()),
                 }
+            } else if args.get("days").is_some_and(|d| !d.is_u64()) {
+                tool_err(&format!(
+                    "days must be a whole number of days from 0 to {}",
+                    traz_db::MAX_COMPRESS_DAYS
+                ))
             } else {
                 tool_err("Missing required arguments: days, summary")
             }
