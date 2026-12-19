@@ -535,13 +535,13 @@ mod tests {
         let new_id = db.insert_event(&new_event).await.unwrap();
 
         // 3. Compress events older than 3 days
-        let (count, epoch_id) = db
-            .compress_events(3, "Summary of older epoch".to_string())
+        let outcome = db
+            .compress_events(3, "Summary of older epoch")
             .await
             .unwrap();
 
-        assert_eq!(count, 1);
-        assert!(epoch_id > 0);
+        assert_eq!(outcome.compressed_events, 1);
+        let epoch_id = outcome.epoch_event_id.unwrap();
 
         // Verify old event was deleted
         assert!(db.get_event(old_id).await.unwrap().is_none());
@@ -552,9 +552,15 @@ mod tests {
         // Verify epoch event was created
         let epoch_event = db.get_event(epoch_id).await.unwrap().unwrap();
         assert_eq!(epoch_event.event_type, "epoch");
-        assert_eq!(
-            epoch_event.summary,
-            Some("Summary of older epoch".to_string())
+        // The caller's summary, then a digest of what it replaced.
+        let summary = epoch_event.summary.unwrap();
+        assert!(
+            summary.starts_with("Summary of older epoch\n\nCompressed 1 event(s):\n- "),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("[bug_fix] Old bug fix (cursor)"),
+            "{summary}"
         );
     }
 
@@ -2590,6 +2596,243 @@ mod tests {
             assert!(rewind(&db, anchor, on(Some(&long))).await.is_err());
             assert!(db.preview_rewind(anchor, on(Some(&long))).await.is_err());
             assert_eq!(db.get_all_events().await.unwrap().len(), 2);
+        }
+    }
+
+    /// #37: compress previews exactly what it removes and keeps the gist of
+    /// it in the epoch, instead of a placeholder.
+    mod compress {
+        use super::*;
+        use crate::queries::helpers::MAX_SUMMARY_LEN;
+        use crate::{CompressError, MAX_COMPRESS_DAYS};
+
+        async fn old(db: &Db, title: &str, days: i64, branch: Option<&str>) -> i64 {
+            let mut event = sample_event("claude-code", "bug_fix", title)
+                .with_branch(branch.map(str::to_owned));
+            event.timestamp = chrono::Utc::now() - chrono::Duration::days(days);
+            db.insert_event(&event).await.unwrap()
+        }
+
+        async fn ids(db: &Db) -> Vec<i64> {
+            let mut ids: Vec<i64> = db
+                .get_all_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| e.id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+
+        #[tokio::test]
+        async fn previewed_compress_removes_exactly_the_preview_and_keeps_a_digest() {
+            let db = test_db().await;
+            let a = old(&db, "Fix login race", 40, Some("main")).await;
+            let b = old(&db, "Fix token refresh", 20, None).await;
+            let recent = old(&db, "Recent work", 2, Some("main")).await;
+
+            let preview = db.preview_compress(14).await.unwrap();
+            assert_eq!(preview.event_ids(), &[a, b]);
+            assert_eq!(preview.older_than_days(), 14);
+            let (first, last) = preview.time_range().unwrap();
+            assert!(first < last, "{first} {last}");
+
+            let outcome = db
+                .compress_previewed(&preview, Some("  Auth hardening sprint  "))
+                .await
+                .unwrap();
+            assert_eq!(outcome.compressed_events, 2);
+            let epoch = outcome.epoch_event_id.unwrap();
+            assert_eq!(ids(&db).await, vec![recent, epoch]);
+
+            let epoch = db.get_event(epoch).await.unwrap().unwrap();
+            assert_eq!(epoch.event_type, "epoch");
+            assert_eq!(epoch.title, "Compressed 2 events (older than 14 days)");
+            let summary = epoch.summary.unwrap();
+            assert!(
+                summary.starts_with("Auth hardening sprint\n\nCompressed 2 event(s):\n"),
+                "{summary}"
+            );
+            // Oldest first, with type, title, tool and branch.
+            let login = summary.find("[bug_fix] Fix login race (claude-code, main)");
+            let token = summary.find("[bug_fix] Fix token refresh (claude-code)");
+            assert!(
+                login.is_some() && token.is_some() && login < token,
+                "{summary}"
+            );
+            assert!(!summary.contains("Interactive TUI compression"));
+        }
+
+        #[tokio::test]
+        async fn without_a_note_the_summary_is_the_digest() {
+            let db = test_db().await;
+            old(&db, "Old work", 30, None).await;
+            let preview = db.preview_compress(14).await.unwrap();
+            // A blank note counts as none.
+            let outcome = db.compress_previewed(&preview, Some("  ")).await.unwrap();
+            let epoch = db
+                .get_event(outcome.epoch_event_id.unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let summary = epoch.summary.unwrap();
+            assert!(
+                summary.starts_with("Compressed 1 event(s):\n- "),
+                "{summary}"
+            );
+            assert!(summary.contains("Old work"), "{summary}");
+        }
+
+        #[tokio::test]
+        async fn confirmed_compress_refuses_if_the_selection_changed() {
+            let db = test_db().await;
+            let a = old(&db, "a", 30, None).await;
+            let b = old(&db, "b", 30, None).await;
+
+            // An old event arrives (e.g. an import) after the preview.
+            let preview = db.preview_compress(14).await.unwrap();
+            let late = old(&db, "imported", 30, None).await;
+            let err = db.compress_previewed(&preview, None).await.unwrap_err();
+            assert_eq!(
+                err.downcast_ref(),
+                Some(&CompressError::SelectionChanged {
+                    previewed: 2,
+                    now: 3
+                })
+            );
+            assert_eq!(ids(&db).await, vec![a, b, late]);
+
+            // A previewed event is deleted, and another takes its place: the
+            // count is the same, the selection is not.
+            let preview = db.preview_compress(14).await.unwrap();
+            assert!(db.delete_event(a).await.unwrap());
+            let swapped = old(&db, "swapped in", 30, None).await;
+            let err = db.compress_previewed(&preview, None).await.unwrap_err();
+            assert!(matches!(
+                err.downcast_ref(),
+                Some(CompressError::SelectionChanged {
+                    previewed: 3,
+                    now: 3
+                })
+            ));
+            assert_eq!(ids(&db).await, vec![b, late, swapped]);
+
+            // A fresh preview goes through.
+            let preview = db.preview_compress(14).await.unwrap();
+            let outcome = db.compress_previewed(&preview, None).await.unwrap();
+            assert_eq!(outcome.compressed_events, 3);
+        }
+
+        #[tokio::test]
+        async fn blank_summaries_are_refused_and_nothing_is_compressed() {
+            let db = test_db().await;
+            let a = old(&db, "a", 30, None).await;
+            for blank in ["", "  \n "] {
+                let err = db.compress_events(14, blank).await.unwrap_err();
+                assert_eq!(err.downcast_ref(), Some(&CompressError::EmptySummary));
+            }
+            assert_eq!(ids(&db).await, vec![a]);
+        }
+
+        #[tokio::test]
+        async fn too_large_a_window_is_refused() {
+            let db = test_db().await;
+            old(&db, "a", 30, None).await;
+            let err = db
+                .compress_events(MAX_COMPRESS_DAYS + 1, "s")
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err.downcast_ref(),
+                Some(CompressError::InvalidWindow { .. })
+            ));
+            assert!(db.preview_compress(u32::MAX).await.is_err());
+            assert_eq!(db.get_all_events().await.unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn nothing_old_enough_compresses_nothing() {
+            let db = test_db().await;
+            let recent = old(&db, "recent", 1, None).await;
+            let preview = db.preview_compress(14).await.unwrap();
+            assert_eq!(preview.event_count(), 0);
+            assert_eq!(preview.time_range(), None);
+            let outcome = db.compress_previewed(&preview, Some("note")).await.unwrap();
+            assert_eq!(outcome.compressed_events, 0);
+            assert_eq!(outcome.epoch_event_id, None);
+            assert_eq!(ids(&db).await, vec![recent]);
+        }
+
+        #[tokio::test]
+        async fn epochs_are_never_compressed_again() {
+            let db = test_db().await;
+            old(&db, "a", 30, None).await;
+            let first = db.compress_events(14, "first").await.unwrap();
+            let first_epoch = first.epoch_event_id.unwrap();
+            // Make the epoch itself old.
+            db.conn
+                .execute(
+                    "UPDATE events SET timestamp = ?1 WHERE id = ?2",
+                    libsql::params![
+                        (chrono::Utc::now() - chrono::Duration::days(60)).to_rfc3339(),
+                        first_epoch
+                    ],
+                )
+                .await
+                .unwrap();
+            let again = db.compress_events(14, "second").await.unwrap();
+            assert_eq!(again.compressed_events, 0);
+            assert!(db.get_event(first_epoch).await.unwrap().is_some());
+        }
+
+        #[tokio::test]
+        async fn survivors_whose_parent_was_compressed_are_relinked() {
+            let db = test_db().await;
+            let parent = old(&db, "old parent", 30, None).await;
+            let child = db
+                .insert_event(&sample_event("cli", "note", "new child").with_parent(Some(parent)))
+                .await
+                .unwrap();
+            db.compress_events(14, "old work").await.unwrap();
+            let child = db.get_event(child).await.unwrap().unwrap();
+            assert_eq!(child.parent_event_id, None, "no dangling parent");
+        }
+
+        #[tokio::test]
+        async fn a_huge_compress_keeps_the_summary_within_the_limit() {
+            let db = test_db().await;
+            let long_title = "x".repeat(400);
+            for i in 0..60 {
+                old(&db, &format!("{i} {long_title}"), 30, None).await;
+            }
+            let note = "n".repeat(MAX_SUMMARY_LEN);
+            let outcome = db.compress_events(14, &note).await.unwrap();
+            assert_eq!(outcome.compressed_events, 60);
+            let summary = db
+                .get_event(outcome.epoch_event_id.unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .summary
+                .unwrap();
+            assert!(summary.len() <= MAX_SUMMARY_LEN, "{}", summary.len());
+
+            // Without a huge note, the digest says how many it could not list.
+            let db = test_db().await;
+            for i in 0..60 {
+                old(&db, &format!("{i} {long_title}"), 30, None).await;
+            }
+            let outcome = db.compress_events(14, "many").await.unwrap();
+            let summary = db
+                .get_event(outcome.epoch_event_id.unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .summary
+                .unwrap();
+            assert!(summary.contains("more (the backup taken before compressing has them all)"));
+            assert!(summary.len() <= MAX_SUMMARY_LEN);
         }
     }
 }

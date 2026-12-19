@@ -190,12 +190,17 @@ pub enum Commands {
     Undo,
 
     /// Compress older events into a single summary epoch to save context size
+    ///
+    /// Replaces every event older than --days, on every branch and from every
+    /// tool (earlier epochs excepted), with one epoch event. Its summary is
+    /// --summary followed by a list of the events it replaced. A backup is
+    /// taken first; `traz restore` brings the events back.
     Compress {
-        /// Number of days old an event must be to be compressed
+        /// Number of days old an event must be to be compressed (at most 36500)
         #[arg(short, long, default_value_t = 14)]
         days: u32,
 
-        /// The summary text for the epoch event
+        /// What the compressed work was (must not be empty)
         #[arg(short, long)]
         summary: String,
     },

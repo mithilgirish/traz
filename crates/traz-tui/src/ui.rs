@@ -885,16 +885,69 @@ fn confirm_message(app: &App, action: &ConfirmAction, theme: &Theme) -> Vec<(Str
             message.push(undo_note(app, theme));
             message
         }
-        ConfirmAction::Compress => vec![
-            ("Compress events older than 14 days?".to_string(), question),
-            (
-                "Creates an epoch checkpoint summary.".to_string(),
-                Style::default().fg(theme.blue),
-            ),
-            ("Older entries will be collapsed.".to_string(), warning),
-            undo_note(app, theme),
-        ],
+        ConfirmAction::Compress(dialog) => compress_message(app, dialog, theme),
     }
+}
+
+/// The compress dialog: what goes, what replaces it, and the controls.
+fn compress_message(
+    app: &App,
+    dialog: &crate::app::CompressDialog,
+    theme: &Theme,
+) -> Vec<(String, Style)> {
+    let question = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    let muted = Style::default().fg(theme.text_muted);
+    let preview = &dialog.preview;
+    let days = preview.older_than_days();
+    let mut message = vec![(
+        format!("Compress events older than {days} day(s)?"),
+        question,
+    )];
+
+    let Some((oldest, newest)) = preview.time_range() else {
+        message.push((
+            format!("No events are older than {days} day(s), so there is nothing to compress."),
+            Style::default().fg(theme.green),
+        ));
+        message.push(("[←/→] change the age".to_string(), muted));
+        return message;
+    };
+    let day = |t: &str| t.get(..10).unwrap_or(t).to_string();
+    message.push((
+        format!(
+            "This replaces {} event(s) from {} to {}, on every branch and from every tool, \
+             with one summary event.",
+            preview.event_count(),
+            day(oldest),
+            day(newest)
+        ),
+        Style::default().fg(theme.red).add_modifier(Modifier::BOLD),
+    ));
+
+    let note = dialog.note.trim();
+    let summary = if dialog.editing_note {
+        format!("Your summary: {}▏", dialog.note)
+    } else if note.is_empty() {
+        "Summary: a list of the compressed events' dates, types and titles.".to_string()
+    } else {
+        format!("Summary: \"{note}\", then a list of the compressed events.")
+    };
+    message.push((summary, Style::default().fg(theme.blue)));
+    if dialog.editing_note {
+        message.push((
+            "Type your summary; it goes above the list. [Enter] done".to_string(),
+            muted,
+        ));
+    } else {
+        message.push((
+            "[←/→] change the age   [e] write your own summary".to_string(),
+            muted,
+        ));
+    }
+    message.push(undo_note(app, theme));
+    message
 }
 
 /// The last line of a delete confirmation: whether the delete can be undone.
@@ -918,6 +971,8 @@ fn undo_note(app: &App, theme: &Theme) -> (String, Style) {
 /// rather than cutting them off.
 fn draw_confirm_popup(f: &mut Frame, app: &App, action: &ConfirmAction, theme: &Theme, area: Rect) {
     let message = confirm_message(app, action, theme);
+    // While a compress note is being typed, y and n are letters.
+    let typing = matches!(action, ConfirmAction::Compress(d) if d.editing_note);
     let confirm = [
         Span::styled(
             "[y] ",
@@ -948,7 +1003,7 @@ fn draw_confirm_popup(f: &mut Frame, app: &App, action: &ConfirmAction, theme: &
     let longest = message
         .iter()
         .map(|(text, _)| text.chars().count())
-        .chain([keys.width()])
+        .chain([if typing { 0 } else { keys.width() }])
         .max()
         .unwrap_or(0) as u16;
     let max_width = area.width.min(CONFIRM_MAX_WIDTH);
@@ -962,7 +1017,10 @@ fn draw_confirm_popup(f: &mut Frame, app: &App, action: &ConfirmAction, theme: &
         }
     }
     lines.push(Line::raw(""));
-    if keys.width() <= text_width {
+    if typing {
+        // The message already says how to finish typing.
+        lines.pop();
+    } else if keys.width() <= text_width {
         lines.push(keys);
     } else {
         // Too narrow for both on one row: one per row.
@@ -1185,10 +1243,16 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         // Mode hints on the left in small text
         let hints = match app.mode {
             AppMode::List => {
-                "j/k Down/Up  •  Enter Detail  •  d Diff  •  s Settings  •  u Undo  •  r Rewind"
+                "j/k Down/Up  •  Enter Detail  •  d Diff  •  s Settings  •  u Undo  •  r Rewind  •  c Compress"
             }
             AppMode::Detail(_) => "j/k Scroll  •  Esc List  •  d Diff  •  u Undo  •  r Rewind",
             AppMode::Diff(_) => "j/k Scroll  •  Esc Detail",
+            AppMode::Confirm(ConfirmAction::Compress(ref d)) if d.editing_note => {
+                "Type your summary  •  Enter Done"
+            }
+            AppMode::Confirm(ConfirmAction::Compress(_)) => {
+                "y Confirm  •  ←/→ Age  •  e Summary  •  n/Esc Cancel"
+            }
             AppMode::Confirm(_) => "y Confirm  •  n/Esc Cancel",
             AppMode::Search => unreachable!(),
             AppMode::Settings => "j/k Navigate  •  Space Toggle  •  Esc Save & Close",
@@ -1275,7 +1339,7 @@ mod tests {
 
     /// An app with `anchor`, three later events on `branch`, and a preview of
     /// rewinding `branch` to the anchor.
-    async fn app_with_preview(branch: &str) -> (App, ConfirmAction, tempfile::TempDir) {
+    async fn app_with_preview(branch: &str) -> (tempfile::TempDir, App, ConfirmAction) {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
         let event = |title: &str| {
@@ -1293,7 +1357,9 @@ mod tests {
             .await
             .unwrap();
         let app = App::new(db, vec![], 0, dir.path().join("theme.json"));
-        (app, ConfirmAction::Rewind(preview), dir)
+        // The folder comes first so the app (and its database) is dropped
+        // before it: Windows cannot delete an open file.
+        (dir, app, ConfirmAction::Rewind(preview))
     }
 
     /// Render the popup on a `width` x `height` screen and return its rows.
@@ -1341,19 +1407,115 @@ mod tests {
         }
     }
 
+    /// Insert an event `days` old on `branch`.
+    async fn add_old(app: &App, title: &str, days: i64, branch: Option<&str>) -> i64 {
+        let mut event =
+            traz_core::Event::new("cli".into(), "note".into(), title.into(), None, None, None)
+                .with_branch(branch.map(str::to_owned));
+        event.timestamp = chrono::Utc::now() - chrono::Duration::days(days);
+        app.db.insert_event(&event).await.unwrap()
+    }
+
+    /// A compress dialog for events older than 14 days, with `note`.
+    async fn compress_dialog(app: &App, note: &str, editing: bool) -> ConfirmAction {
+        ConfirmAction::Compress(crate::app::CompressDialog {
+            preview: app.db.preview_compress(14).await.unwrap(),
+            note: note.to_owned(),
+            editing_note: editing,
+        })
+    }
+
+    /// #37: the compress dialog says how many events go, from when, that
+    /// every branch is affected, and what replaces them.
+    #[tokio::test]
+    async fn compress_dialog_describes_what_it_replaces() {
+        let (_dir, app, _rewind) = app_with_preview("main").await;
+        add_old(&app, "old a", 40, Some("main")).await;
+        add_old(&app, "old b", 20, Some("feature/x")).await;
+        let oldest = (chrono::Utc::now() - chrono::Duration::days(40))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        for (width, height) in [(80, 24), (40, 30)] {
+            let text = squashed(&render(
+                &app,
+                &compress_dialog(&app, "", false).await,
+                width,
+                height,
+            ));
+            for needle in [
+                "Compresseventsolderthan14day(s)?".to_string(),
+                format!("Thisreplaces2event(s)from{oldest}"),
+                "oneverybranchandfromeverytool,withonesummaryevent.".to_string(),
+                "Summary:alistofthecompressedevents'dates,typesandtitles.".to_string(),
+                "[←/→]changetheage[e]writeyourownsummary".to_string(),
+                "[y]confirm".to_string(),
+            ] {
+                assert!(
+                    text.contains(&needle),
+                    "{width}x{height}: missing {needle:?} in {text}"
+                );
+            }
+        }
+
+        let text = squashed(&render(
+            &app,
+            &compress_dialog(&app, "Auth sprint", false).await,
+            80,
+            24,
+        ));
+        assert!(
+            text.contains("Summary:\"Authsprint\",thenalistofthecompressedevents."),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn compress_dialog_while_typing_hides_the_answer_keys() {
+        let (_dir, app, _rewind) = app_with_preview("main").await;
+        add_old(&app, "old", 40, None).await;
+        let text = squashed(&render(
+            &app,
+            &compress_dialog(&app, "my note", true).await,
+            80,
+            24,
+        ));
+        assert!(text.contains("Yoursummary:mynote▏"), "{text}");
+        assert!(text.contains("[Enter]done"), "{text}");
+        assert!(!text.contains("[y]confirm"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn compress_dialog_with_nothing_to_compress_says_so() {
+        let (_dir, app, _rewind) = app_with_preview("main").await;
+        let text = squashed(&render(
+            &app,
+            &compress_dialog(&app, "", false).await,
+            80,
+            24,
+        ));
+        assert!(
+            text.contains("Noeventsareolderthan14day(s),sothereisnothingtocompress."),
+            "{text}"
+        );
+        assert!(!text.contains("backup"), "{text}");
+    }
+
     /// #35: the dialog only promises an undo when a backup will be taken.
     #[tokio::test]
     async fn delete_dialogs_say_whether_a_backup_is_taken() {
-        let (mut app, action, _dir) = app_with_preview("main").await;
+        let (_dir, mut app, action) = app_with_preview("main").await;
         let undo = ConfirmAction::Undo(1);
-        for action in [&action, &undo, &ConfirmAction::Compress] {
+        add_old(&app, "old", 40, None).await;
+        let compress = compress_dialog(&app, "", false).await;
+        for action in [&action, &undo, &compress] {
             let text = squashed(&render(&app, action, 80, 24));
             assert!(text.contains("Abackupistakenfirst;"), "{text}");
             assert!(!text.contains("cannotbeundone"), "{text}");
         }
 
         app.db.config.backup_keep = 0;
-        for action in [&action, &undo, &ConfirmAction::Compress] {
+        for action in [&action, &undo, &compress] {
             let text = squashed(&render(&app, action, 80, 24));
             assert!(text.contains("Thiscannotbeundone."), "{text}");
             assert!(!text.contains("backup"), "{text}");
@@ -1369,7 +1531,7 @@ mod tests {
             "feature/a-very-long-branch-name-that-cannot-fit-on-one-popup-line",
             "(detached at 0123456789abcdef0123456789abcdef01234567)",
         ] {
-            let (app, action, _dir) = app_with_preview(branch).await;
+            let (_dir, app, action) = app_with_preview(branch).await;
             let ConfirmAction::Rewind(preview) = &action else {
                 unreachable!()
             };
@@ -1381,7 +1543,7 @@ mod tests {
     #[tokio::test]
     async fn rewind_popup_fits_a_narrow_terminal() {
         let branch = "feature/a-very-long-branch-name-that-cannot-fit-on-one-popup-line";
-        let (app, action, _dir) = app_with_preview(branch).await;
+        let (_dir, app, action) = app_with_preview(branch).await;
         let ConfirmAction::Rewind(preview) = &action else {
             unreachable!()
         };
@@ -1393,7 +1555,7 @@ mod tests {
 
     #[tokio::test]
     async fn rewind_popup_stays_inside_a_tiny_screen() {
-        let (app, action, _dir) = app_with_preview("main").await;
+        let (_dir, app, action) = app_with_preview("main").await;
         // Must not panic, even when the message cannot fit.
         for (w, h) in [(10, 4), (1, 1), (0, 0)] {
             render(&app, &action, w, h);

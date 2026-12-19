@@ -9,7 +9,40 @@ pub enum ConfirmAction {
     /// out when `r` was pressed) and the exact events to delete, so confirming
     /// deletes what the dialog described and nothing written since.
     Rewind(traz_db::RewindPreview),
-    Compress,
+    /// Compress old events into one epoch event. Confirming compresses
+    /// exactly the previewed events, as for a rewind.
+    Compress(CompressDialog),
+}
+
+/// The compress dialog's state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompressDialog {
+    /// What confirming would compress, for the chosen age.
+    pub preview: traz_db::CompressPreview,
+    /// The user's own summary, put above the generated list of the events.
+    pub note: String,
+    /// Typing goes into `note` instead of being read as commands.
+    pub editing_note: bool,
+}
+
+/// The ages (in days) the compress dialog steps through with the arrow keys.
+pub const COMPRESS_AGES: [u32; 9] = [1, 3, 7, 14, 30, 60, 90, 180, 365];
+
+/// Longest note the dialog accepts, in characters.
+pub const MAX_COMPRESS_NOTE: usize = 500;
+
+impl CompressDialog {
+    /// The next age in [`COMPRESS_AGES`] in direction `step` (+1 older,
+    /// -1 younger), or the current one at either end.
+    pub fn stepped_age(&self, step: i32) -> u32 {
+        let days = self.preview.older_than_days();
+        if step > 0 {
+            COMPRESS_AGES.iter().copied().find(|&a| a > days)
+        } else {
+            COMPRESS_AGES.iter().rev().copied().find(|&a| a < days)
+        }
+        .unwrap_or(days)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -189,6 +222,8 @@ mod tests {
         assert_eq!(app.theme_option, ThemeOption::Dark);
         assert_eq!(app.custom_theme_path, custom_theme);
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(test_dir);
     }
 
@@ -213,6 +248,8 @@ mod tests {
         assert!(app.status_message.is_none());
         assert!(app.status_message_time.is_none());
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(test_dir);
     }
 
@@ -262,6 +299,8 @@ mod tests {
         app.reload_events().await.unwrap();
         assert_eq!(app.all_events.len(), 2);
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(test_dir);
     }
 }

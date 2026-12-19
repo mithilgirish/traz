@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - MCP server command simplified from `traz mcp serve` to `traz mcp` across all docs.
 
 ### Fixed
+- TUI compress no longer replaces history with the placeholder summary "Interactive TUI compression". The dialog shows how many events from which dates it will replace (on every branch), lets you pick the age and write a summary, and compresses exactly what it showed. Every epoch now lists the events it replaced. Compress re-links events whose parent it removed, and refuses an empty summary or an out-of-range window (an MCP `days` too large for 32 bits used to wrap around) (#37).
 - Deleting a single event now re-links its children to its parent instead of leaving them pointing at a deleted event (#35).
 - CI: Fixed `cargo fmt` formatting failures.
 - CI: Fixed flaky semantic search snapshot tests in CI environments where embedding generation fails.

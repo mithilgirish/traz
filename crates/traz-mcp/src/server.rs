@@ -716,24 +716,27 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
         }
         "traz_compress" => {
-            let days = args.get("days").and_then(|d| d.as_u64()).map(|d| d as u32);
+            // Saturate rather than wrap: `as u32` would turn 2^32 + 1 into 1
+            // and compress nearly everything. Too large is then refused.
+            let days = args
+                .get("days")
+                .and_then(|d| d.as_u64())
+                .map(|d| u32::try_from(d).unwrap_or(u32::MAX));
             let summary = args.get("summary").and_then(|s| s.as_str());
 
             if let (Some(d), Some(s)) = (days, summary) {
-                match db.compress_events(d, s.to_string()).await {
-                    Ok((count, new_id)) => {
-                        if count > 0 {
-                            tool_ok(&format!(
-                                "Compressed {} events older than {} days into new Epoch event #{}.",
-                                count, d, new_id
-                            ))
-                        } else {
-                            tool_ok(&format!(
-                                "No events older than {} days found. Nothing was compressed.",
-                                d
-                            ))
-                        }
-                    }
+                match db.compress_events(d, s).await {
+                    Ok(outcome) => match outcome.epoch_event_id {
+                        Some(epoch) => tool_ok(&format!(
+                            "Compressed {} events older than {} days into new Epoch event #{}. \
+                             A backup was taken first.",
+                            outcome.compressed_events, d, epoch
+                        )),
+                        None => tool_ok(&format!(
+                            "No events older than {} days found. Nothing was compressed.",
+                            d
+                        )),
+                    },
                     Err(e) => tool_err(&e.to_string()),
                 }
             } else {

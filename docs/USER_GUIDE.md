@@ -92,6 +92,13 @@ traz rewind 42 --all-branches
 
 A backup is taken before the rewind deletes anything, so it can be undone with `traz restore` (see [Backups and Restoring](#backups-and-restoring)). To undo only one tool's work since its own checkpoint, use `traz rollback` instead (see [Rollbacks](MCP_INTEGRATION.md#rollbacks)).
 
+### Compressing Old History
+To keep the timeline short, replace old events with one summary ("epoch") event:
+```bash
+traz compress --days 30 --summary "Auth rewrite: moved sessions to Redis, fixed token refresh"
+```
+This removes every event older than 30 days (default 14), **on every branch and from every tool**, except earlier epochs. The epoch's summary is your text followed by a list of the events it replaced (date, type, title, tool and branch), so their gist stays searchable. `--summary` must not be empty. A backup is taken first, so `traz restore` brings the full events back.
+
 ### Backups and Restoring
 traz backs up the database automatically before anything deletes events: `traz rollback`, `rewind`, `compress`, `delete` and `undo`; the MCP tools `traz_rollback`, `traz_rollup`, `traz_delete` and `traz_compress`; the REST `DELETE /events/:id`; the TUI's undo, rewind and compress; and `traz restore` itself. An operation that deletes nothing takes no backup. If the backup cannot be written (for example, the disk is full), the operation is refused and nothing is deleted.
 
@@ -131,6 +138,7 @@ traz tui
 - **`Enter`**: Open the Detail View to see the full reasoning, summary, and affected files for an event.
 - **`d`**: View the full source code `diff` (if the AI tool attached one).
 - **`s`**: Enter Semantic Search mode. Type a natural language query and hit enter to instantly filter the timeline.
+- **`c`**: Compress old events into one summary event. The dialog says how many events from which dates will be replaced, on every branch. **`←`/`→`** change the age (1, 3, 7, 14, 30, 60, 90, 180 or 365 days; 14 to start) and **`e`** lets you write your own summary, which goes above the generated list of the compressed events; without one, the list alone is the summary. Confirming compresses exactly the events the dialog showed. If that changes while it is open, nothing is compressed and the dialog shows the new count to confirm again. A backup is taken first.
 - **`u`**: Delete the selected event, after confirming. A backup is taken first (see [Backups and Restoring](#backups-and-restoring)).
 - **`r`**: Rewind the current git branch to the selected event, after confirming. The dialog names the branch and how many later events it will delete, and confirming deletes exactly those events. If anything on the branch changes while the dialog is open (for example an AI tool records a new event), nothing is deleted and the dialog shows the updated list to confirm again. Other branches are kept. The selected event must be on the current branch, and the rewind is refused if git cannot tell which branch that is. The TUI has no all-branches rewind; use `traz rewind <id> --all-branches`.
 

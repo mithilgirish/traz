@@ -3,7 +3,7 @@ use std::cmp::min;
 
 use traz_db::RewindScope;
 
-use crate::app::{App, AppMode, ConfirmAction};
+use crate::app::{App, AppMode, CompressDialog, ConfirmAction, MAX_COMPRESS_NOTE};
 
 /// "branch 'x'", or "events outside git" when there is no branch.
 pub(crate) fn branch_label(branch: Option<&str>) -> String {
@@ -86,6 +86,132 @@ async fn confirm_rewind(app: &mut App, preview: &traz_db::RewindPreview) -> bool
     }
 }
 
+/// Open (or refresh) the compress dialog for events older than `days`,
+/// keeping the note typed so far.
+async fn request_compress(app: &mut App, days: u32, note: String, return_to: AppMode) {
+    match app.db.preview_compress(days).await {
+        Ok(preview) => {
+            if !matches!(app.mode, AppMode::Confirm(_)) {
+                app.previous_mode = Some(return_to);
+            }
+            app.mode = AppMode::Confirm(ConfirmAction::Compress(CompressDialog {
+                preview,
+                note,
+                editing_note: false,
+            }));
+        }
+        Err(e) => app.set_status(&format!("✗ {e}")),
+    }
+}
+
+/// Keys in the compress dialog. While the note is being edited, typing goes
+/// into it (so `y` and `n` are letters, not answers).
+async fn handle_compress_key(
+    app: &mut App,
+    key: KeyEvent,
+    mut dialog: CompressDialog,
+) -> anyhow::Result<()> {
+    if dialog.editing_note {
+        match key.code {
+            KeyCode::Enter | KeyCode::Esc => dialog.editing_note = false,
+            KeyCode::Backspace => {
+                dialog.note.pop();
+            }
+            KeyCode::Char(c) if dialog.note.chars().count() < MAX_COMPRESS_NOTE => {
+                dialog.note.push(c);
+            }
+            _ => {}
+        }
+        app.mode = AppMode::Confirm(ConfirmAction::Compress(dialog));
+        return Ok(());
+    }
+
+    match key.code {
+        KeyCode::Char('y') | KeyCode::Char('Y') => {
+            if confirm_compress(app, &dialog).await {
+                // Memory changed: the dialog shows the fresh preview.
+                app.reload_events().await?;
+                return Ok(());
+            }
+            app.reload_events().await?;
+            app.mode = AppMode::List;
+        }
+        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+            app.mode = app.previous_mode.clone().unwrap_or(AppMode::List);
+        }
+        KeyCode::Char('e') => {
+            dialog.editing_note = true;
+            app.mode = AppMode::Confirm(ConfirmAction::Compress(dialog));
+        }
+        KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') => {
+            let days = dialog.stepped_age(-1);
+            request_compress(app, days, dialog.note, AppMode::List).await;
+        }
+        KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') => {
+            let days = dialog.stepped_age(1);
+            request_compress(app, days, dialog.note, AppMode::List).await;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Perform a confirmed compress. Returns `true` if the dialog should stay
+/// open because memory changed and it now shows a fresh preview.
+async fn confirm_compress(app: &mut App, dialog: &CompressDialog) -> bool {
+    let days = dialog.preview.older_than_days();
+    if dialog.preview.event_count() == 0 {
+        app.set_status(&format!(
+            "No events are older than {days} days; nothing was changed"
+        ));
+        return false;
+    }
+    match app
+        .db
+        .compress_previewed(&dialog.preview, Some(&dialog.note))
+        .await
+    {
+        Ok(outcome) => {
+            app.set_status(&format!(
+                "✓ Compressed {} events older than {days} days into epoch #{}",
+                outcome.compressed_events,
+                outcome.epoch_event_id.unwrap_or_default()
+            ));
+            false
+        }
+        Err(e)
+            if matches!(
+                e.downcast_ref::<traz_db::CompressError>(),
+                Some(traz_db::CompressError::SelectionChanged { .. })
+            ) =>
+        {
+            match app.db.preview_compress(days).await {
+                Ok(preview) => {
+                    app.set_status(&format!(
+                        "✗ Memory changed while you were confirming; nothing was compressed. \
+                         Review: {} events now. Press y again to compress",
+                        preview.event_count()
+                    ));
+                    app.mode = AppMode::Confirm(ConfirmAction::Compress(CompressDialog {
+                        preview,
+                        note: dialog.note.clone(),
+                        editing_note: false,
+                    }));
+                    true
+                }
+                Err(e) => {
+                    app.set_status(&format!("✗ {e}"));
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            app.set_status(&format!("✗ {e}"));
+            false
+        }
+    }
+}
+
 /// Process terminal keyboard input. Returns `Ok(true)` if the application should exit.
 pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
     match &app.mode {
@@ -131,8 +257,13 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
                 }
             }
             KeyCode::Char('c') => {
-                app.previous_mode = Some(AppMode::List);
-                app.mode = AppMode::Confirm(ConfirmAction::Compress);
+                request_compress(
+                    app,
+                    traz_db::DEFAULT_COMPRESS_DAYS,
+                    String::new(),
+                    AppMode::List,
+                )
+                .await;
             }
             KeyCode::Char('/') => {
                 app.mode = AppMode::Search;
@@ -220,6 +351,10 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
             }
             _ => {}
         },
+        AppMode::Confirm(ConfirmAction::Compress(dialog)) => {
+            let dialog = dialog.clone();
+            handle_compress_key(app, key, dialog).await?;
+        }
         AppMode::Confirm(action) => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 match action {
@@ -242,27 +377,8 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
                             return Ok(false);
                         }
                     }
-                    ConfirmAction::Compress => {
-                        match app
-                            .db
-                            .compress_events(14, "Interactive TUI compression".to_string())
-                            .await
-                        {
-                            Ok((count, _)) => {
-                                if count > 0 {
-                                    app.set_status(&format!(
-                                        "✓ Compressed {} events into epoch",
-                                        count
-                                    ));
-                                } else {
-                                    app.set_status("✓ No events older than 14 days to compress");
-                                }
-                            }
-                            Err(e) => {
-                                app.set_status(&format!("✗ {}", e));
-                            }
-                        }
-                    }
+                    // Handled by `handle_compress_key`.
+                    ConfirmAction::Compress(_) => {}
                 }
                 app.reload_events().await?;
                 app.mode = AppMode::List;
@@ -409,6 +525,8 @@ mod tests {
         );
         assert!(handle_input(&mut app, press(KeyCode::Esc)).await.unwrap());
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(test_dir);
     }
 
@@ -443,6 +561,8 @@ mod tests {
             .unwrap();
         assert_eq!(mut_app.selected, 0);
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(mut_app);
         let _ = fs::remove_dir_all(test_dir);
     }
 
@@ -488,6 +608,8 @@ mod tests {
         assert_eq!(app.mode, AppMode::List);
         assert_eq!(app.search_query, "");
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(test_dir);
     }
 
@@ -512,6 +634,8 @@ mod tests {
         handle_input(&mut app, press(KeyCode::Esc)).await.unwrap();
         assert_eq!(app.mode, AppMode::List);
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(test_dir);
     }
 
@@ -617,6 +741,8 @@ mod tests {
             "{status}"
         );
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -637,6 +763,8 @@ mod tests {
         assert_eq!(app.mode, AppMode::Detail(anchor));
         assert_eq!(titles(&app).await.len(), 5);
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -654,6 +782,8 @@ mod tests {
         assert!(status.contains("nothing was deleted"), "{status}");
         assert_eq!(titles(&app).await.len(), 5);
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -675,6 +805,8 @@ mod tests {
         );
         assert_eq!(titles(&app).await.len(), 5);
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -698,6 +830,8 @@ mod tests {
             ["a anchor", "main after", "main before"]
         );
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -745,6 +879,8 @@ mod tests {
             ["a anchor", "main after", "main before"]
         );
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -765,6 +901,227 @@ mod tests {
         assert!(app.status_message.clone().unwrap().contains("not found"));
         assert_eq!(titles(&app).await.len(), 4, "only the anchor is gone");
 
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// An app on its own database with `old` events 30 days old and one
+    /// recent event, and the event list loaded.
+    async fn app_with_old_events(old: usize) -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        db.config.embeddings_enabled = false;
+        for i in 0..old {
+            let mut event = traz_core::Event::new(
+                "cli".into(),
+                "bug_fix".into(),
+                format!("Old fix {i}"),
+                None,
+                None,
+                None,
+            );
+            event.timestamp = chrono::Utc::now() - chrono::Duration::days(30);
+            db.insert_event(&event).await.unwrap();
+        }
+        db.insert_event(&traz_core::Event::new(
+            "cli".into(),
+            "note".into(),
+            "Recent".into(),
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+        let mut app = App::new(db, vec![], 0, dir.path().join("theme.json"));
+        app.reload_events().await.unwrap();
+        // The folder comes first so the app (and its database) is dropped
+        // before it: Windows cannot delete an open file.
+        (dir, app)
+    }
+
+    fn compress_state(app: &App) -> CompressDialog {
+        match &app.mode {
+            AppMode::Confirm(ConfirmAction::Compress(dialog)) => dialog.clone(),
+            other => panic!("not in the compress dialog: {other:?}"),
+        }
+    }
+
+    async fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            handle_input(app, press(KeyCode::Char(c))).await.unwrap();
+        }
+    }
+
+    /// #37 acceptance: compressing from the TUI never stores a placeholder.
+    /// The epoch holds the user's note and a list of what it replaced.
+    #[tokio::test]
+    async fn tui_compress_stores_a_real_summary() {
+        let (_dir, mut app) = app_with_old_events(2).await;
+        handle_input(&mut app, press(KeyCode::Char('c')))
+            .await
+            .unwrap();
+        let dialog = compress_state(&app);
+        assert_eq!(dialog.preview.older_than_days(), 14);
+        assert_eq!(dialog.preview.event_count(), 2);
+
+        handle_input(&mut app, press(KeyCode::Char('e')))
+            .await
+            .unwrap();
+        // While typing, y and n are letters, not answers.
+        type_text(&mut app, "Login yak shaving, now done").await;
+        handle_input(&mut app, press(KeyCode::Backspace))
+            .await
+            .unwrap();
+        assert_eq!(compress_state(&app).note, "Login yak shaving, now don");
+        handle_input(&mut app, press(KeyCode::Enter)).await.unwrap();
+        assert!(!compress_state(&app).editing_note);
+
+        handle_input(&mut app, press(KeyCode::Char('y')))
+            .await
+            .unwrap();
+        assert_eq!(app.mode, AppMode::List);
+        let events = app.db.get_all_events().await.unwrap();
+        let epoch = events.iter().find(|e| e.event_type == "epoch").unwrap();
+        let summary = epoch.summary.as_deref().unwrap();
+        assert!(
+            summary.starts_with("Login yak shaving, now don\n\nCompressed 2 event(s):"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("Old fix 0") && summary.contains("Old fix 1"),
+            "{summary}"
+        );
+        assert!(!summary.contains("Interactive TUI compression"));
+        assert_eq!(events.len(), 2, "recent event and the epoch");
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("Compressed 2 events")
+        );
+    }
+
+    #[tokio::test]
+    async fn tui_compress_without_a_note_stores_the_digest() {
+        let (_dir, mut app) = app_with_old_events(1).await;
+        handle_input(&mut app, press(KeyCode::Char('c')))
+            .await
+            .unwrap();
+        handle_input(&mut app, press(KeyCode::Char('y')))
+            .await
+            .unwrap();
+        let epoch = app
+            .db
+            .get_all_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| e.event_type == "epoch")
+            .unwrap();
+        assert!(
+            epoch
+                .summary
+                .unwrap()
+                .starts_with("Compressed 1 event(s):\n- ")
+        );
+    }
+
+    #[tokio::test]
+    async fn arrow_keys_change_the_age_and_the_preview() {
+        let (_dir, mut app) = app_with_old_events(3).await;
+        handle_input(&mut app, press(KeyCode::Char('c')))
+            .await
+            .unwrap();
+        handle_input(&mut app, press(KeyCode::Char('e')))
+            .await
+            .unwrap();
+        type_text(&mut app, "kept").await;
+        handle_input(&mut app, press(KeyCode::Enter)).await.unwrap();
+
+        // 14 -> 30 -> 60: the 30-day-old events are no longer old enough.
+        handle_input(&mut app, press(KeyCode::Right)).await.unwrap();
+        assert_eq!(compress_state(&app).preview.older_than_days(), 30);
+        handle_input(&mut app, press(KeyCode::Right)).await.unwrap();
+        let dialog = compress_state(&app);
+        assert_eq!(dialog.preview.older_than_days(), 60);
+        assert_eq!(dialog.preview.event_count(), 0);
+        assert_eq!(dialog.note, "kept", "the note survives a change of age");
+
+        // Back down to 7, and the ends of the range are sticky.
+        for _ in 0..3 {
+            handle_input(&mut app, press(KeyCode::Left)).await.unwrap();
+        }
+        assert_eq!(compress_state(&app).preview.older_than_days(), 7);
+        assert_eq!(compress_state(&app).preview.event_count(), 3);
+        for _ in 0..10 {
+            handle_input(&mut app, press(KeyCode::Left)).await.unwrap();
+        }
+        assert_eq!(compress_state(&app).preview.older_than_days(), 1);
+
+        // Cancelling returns to the list and changes nothing.
+        handle_input(&mut app, press(KeyCode::Esc)).await.unwrap();
+        assert_eq!(app.mode, AppMode::List);
+        assert_eq!(app.db.get_all_events().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn confirming_with_nothing_old_enough_changes_nothing() {
+        let (_dir, mut app) = app_with_old_events(0).await;
+        handle_input(&mut app, press(KeyCode::Char('c')))
+            .await
+            .unwrap();
+        assert_eq!(compress_state(&app).preview.event_count(), 0);
+        handle_input(&mut app, press(KeyCode::Char('y')))
+            .await
+            .unwrap();
+        assert_eq!(app.mode, AppMode::List);
+        assert_eq!(app.db.get_all_events().await.unwrap().len(), 1);
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("nothing was changed")
+        );
+    }
+
+    /// Events that become eligible while the dialog is open are not
+    /// compressed unseen: the dialog refreshes and asks again.
+    #[tokio::test]
+    async fn events_added_while_confirming_compress_are_refused_then_confirmed() {
+        let (_dir, mut app) = app_with_old_events(1).await;
+        handle_input(&mut app, press(KeyCode::Char('c')))
+            .await
+            .unwrap();
+        let mut late = traz_core::Event::new(
+            "cli".into(),
+            "note".into(),
+            "Imported late".into(),
+            None,
+            None,
+            None,
+        );
+        late.timestamp = chrono::Utc::now() - chrono::Duration::days(30);
+        app.db.insert_event(&late).await.unwrap();
+
+        handle_input(&mut app, press(KeyCode::Char('y')))
+            .await
+            .unwrap();
+        let dialog = compress_state(&app);
+        assert_eq!(dialog.preview.event_count(), 2, "fresh preview");
+        assert!(
+            app.status_message
+                .as_deref()
+                .unwrap()
+                .contains("nothing was compressed")
+        );
+        assert_eq!(app.db.get_all_events().await.unwrap().len(), 3);
+
+        handle_input(&mut app, press(KeyCode::Char('y')))
+            .await
+            .unwrap();
+        assert_eq!(app.mode, AppMode::List);
+        assert_eq!(app.db.get_all_events().await.unwrap().len(), 2);
     }
 }
