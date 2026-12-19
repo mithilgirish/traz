@@ -170,7 +170,7 @@ impl Db {
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
 
-        let result = rollup_in_tx(&tx, scope, branch, summary, author, embedding).await;
+        let result = rollup_in_tx(self, &tx, scope, branch, summary, author, embedding).await;
         finish(tx, result, "rollup").await
     }
 
@@ -195,6 +195,7 @@ impl Db {
 }
 
 async fn rollup_in_tx(
+    db: &Db,
     tx: &libsql::Transaction,
     scope: RollupScope<'_>,
     branch: Option<&str>,
@@ -240,6 +241,7 @@ async fn rollup_in_tx(
         .into());
     }
 
+    db.backup_before_delete("rollup").await?;
     let (deleted, relinked_events) = relink_and_delete(tx, &doomed, ELIGIBLE, &params).await?;
 
     let parent_id: Option<i64> = {

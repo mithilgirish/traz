@@ -1,4 +1,5 @@
 use crate::database::Db;
+use crate::queries::dag::{finish, relink_and_delete, select_doomed};
 use crate::queries::helpers::{MAX_FIELD_LEN, MAX_FILES_COUNT, MAX_SUMMARY_LEN, validate_field};
 use anyhow::Result;
 use traz_core::Event;
@@ -168,13 +169,30 @@ impl Db {
         Ok(event_id)
     }
 
-    /// Delete an event by its ID. Returns true if a row was deleted.
+    /// Delete an event by its ID. Returns true if the event existed.
+    ///
+    /// The database is backed up first, and events whose parent was this one
+    /// are re-linked to its parent. Everything happens in one transaction: on
+    /// any error nothing changes.
     pub async fn delete_event(&self, id: i64) -> Result<bool> {
-        let affected = self
+        const THIS_EVENT: &str = "id = ?1";
+        let _write_guard = self.write_lock.lock().await;
+        let tx = self
             .conn
-            .execute("DELETE FROM events WHERE id = ?1", libsql::params![id])
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
-        Ok(affected > 0)
+        let result = async {
+            let params = [libsql::Value::from(id)];
+            let doomed = select_doomed(&tx, THIS_EVENT, &params).await?;
+            if doomed.is_empty() {
+                return Ok(false);
+            }
+            self.backup_before_delete("delete").await?;
+            relink_and_delete(&tx, &doomed, THIS_EVENT, &params).await?;
+            Ok(true)
+        }
+        .await;
+        finish(tx, result, "delete").await
     }
 
     /// Mark the current state as a checkpoint by inserting a new checkpoint event.
@@ -226,14 +244,31 @@ impl Db {
 
     /// Compress older events into a single "epoch" event to save context.
     /// Returns a tuple of (number of events compressed, new epoch event ID).
+    ///
+    /// The database is backed up first when anything will be compressed.
+    /// Everything happens in one transaction: on any error nothing changes.
     pub async fn compress_events(
         &self,
         older_than_days: u32,
         summary: String,
     ) -> Result<(usize, i64)> {
         let _write_guard = self.write_lock.lock().await;
-        let tx = self.conn.transaction().await?;
+        // IMMEDIATE so no other process can commit between the backup and
+        // the delete.
+        let tx = self
+            .conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
+            .await?;
+        let result = self.compress_in_tx(&tx, older_than_days, summary).await;
+        finish(tx, result, "compress").await
+    }
 
+    async fn compress_in_tx(
+        &self,
+        tx: &libsql::Transaction,
+        older_than_days: u32,
+        summary: String,
+    ) -> Result<(usize, i64)> {
         // 1. Find how many events we are compressing.
         let count = {
             let mut rows = tx.query(
@@ -250,6 +285,7 @@ impl Db {
         if count == 0 {
             return Ok((0, 0)); // Nothing to compress
         }
+        self.backup_before_delete("compress").await?;
 
         // 2. Delete the old events.
         tx.execute(
@@ -290,8 +326,6 @@ impl Db {
                 0
             }
         };
-
-        tx.commit().await?;
 
         Ok((count as usize, epoch_id))
     }

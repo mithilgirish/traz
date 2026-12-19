@@ -850,7 +850,7 @@ fn confirm_message(app: &App, action: &ConfirmAction, theme: &Theme) -> Vec<(Str
                         .fg(theme.yellow)
                         .add_modifier(Modifier::ITALIC),
                 ),
-                ("This cannot be undone.".to_string(), warning),
+                undo_note(app, theme),
             ]
         }
         ConfirmAction::Rewind(preview) => {
@@ -882,7 +882,7 @@ fn confirm_message(app: &App, action: &ConfirmAction, theme: &Theme) -> Vec<(Str
             if let Some(kept) = kept {
                 message.push((kept.to_string(), Style::default().fg(theme.green)));
             }
-            message.push(("This cannot be undone.".to_string(), warning));
+            message.push(undo_note(app, theme));
             message
         }
         ConfirmAction::Compress => vec![
@@ -892,7 +892,24 @@ fn confirm_message(app: &App, action: &ConfirmAction, theme: &Theme) -> Vec<(Str
                 Style::default().fg(theme.blue),
             ),
             ("Older entries will be collapsed.".to_string(), warning),
+            undo_note(app, theme),
         ],
+    }
+}
+
+/// The last line of a delete confirmation: whether the delete can be undone.
+/// Every delete backs up first unless automatic backups are off.
+fn undo_note(app: &App, theme: &Theme) -> (String, Style) {
+    if app.db.backup_dir().is_some() && app.db.config.backup_keep > 0 {
+        (
+            "A backup is taken first; `traz restore` undoes this.".to_string(),
+            Style::default().fg(theme.green),
+        )
+    } else {
+        (
+            "This cannot be undone.".to_string(),
+            Style::default().fg(theme.red),
+        )
     }
 }
 
@@ -1312,7 +1329,7 @@ mod tests {
             squash(branch),
             "Thisdeletes3laterevent(s)here.".to_string(),
             "Otherbranchesarekept.".to_string(),
-            "Thiscannotbeundone.".to_string(),
+            "Abackupistakenfirst;`trazrestore`undoesthis.".to_string(),
             "[y]confirm".to_string(),
             "[n/Esc]cancel".to_string(),
         ] {
@@ -1321,6 +1338,25 @@ mod tests {
                 "missing {needle:?} in:\n{}",
                 rows.join("\n")
             );
+        }
+    }
+
+    /// #35: the dialog only promises an undo when a backup will be taken.
+    #[tokio::test]
+    async fn delete_dialogs_say_whether_a_backup_is_taken() {
+        let (mut app, action, _dir) = app_with_preview("main").await;
+        let undo = ConfirmAction::Undo(1);
+        for action in [&action, &undo, &ConfirmAction::Compress] {
+            let text = squashed(&render(&app, action, 80, 24));
+            assert!(text.contains("Abackupistakenfirst;"), "{text}");
+            assert!(!text.contains("cannotbeundone"), "{text}");
+        }
+
+        app.db.config.backup_keep = 0;
+        for action in [&action, &undo, &ConfirmAction::Compress] {
+            let text = squashed(&render(&app, action, 80, 24));
+            assert!(text.contains("Thiscannotbeundone."), "{text}");
+            assert!(!text.contains("backup"), "{text}");
         }
     }
 

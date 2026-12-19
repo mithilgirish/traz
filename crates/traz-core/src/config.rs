@@ -14,6 +14,17 @@ pub struct TrazConfig {
     /// Path to a custom embedding model if provided.
     #[serde(default)]
     pub embeddings_model_path: Option<PathBuf>,
+    /// How many automatic backups (taken before every delete) to keep.
+    /// `0` turns automatic backups off. Manual backups are never removed.
+    #[serde(default = "default_backup_keep")]
+    pub backup_keep: usize,
+}
+
+/// Automatic backups kept when `backup_keep` is not set.
+pub const DEFAULT_BACKUP_KEEP: usize = 5;
+
+fn default_backup_keep() -> usize {
+    DEFAULT_BACKUP_KEEP
 }
 
 impl TrazConfig {
@@ -97,6 +108,7 @@ impl TrazConfig {
             api_port: 4000,
             embeddings_enabled: false,
             embeddings_model_path: None,
+            backup_keep: DEFAULT_BACKUP_KEEP,
         }
     }
 

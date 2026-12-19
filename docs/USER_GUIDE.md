@@ -37,6 +37,7 @@ When `traz` creates a database, it also creates a `config.toml` next to it (e.g.
 ```toml
 api_port = 4000
 embeddings_enabled = true
+backup_keep = 5   # automatic backups to keep; 0 turns them off
 ```
 
 ---
@@ -89,7 +90,22 @@ To delete later events on **every** branch (the behaviour before 0.1.1), say so 
 traz rewind 42 --all-branches
 ```
 
-Rewinding cannot be undone. To undo only one tool's work since its own checkpoint, use `traz rollback` instead (see [Rollbacks](MCP_INTEGRATION.md#rollbacks)).
+A backup is taken before the rewind deletes anything, so it can be undone with `traz restore` (see [Backups and Restoring](#backups-and-restoring)). To undo only one tool's work since its own checkpoint, use `traz rollback` instead (see [Rollbacks](MCP_INTEGRATION.md#rollbacks)).
+
+### Backups and Restoring
+traz backs up the database automatically before anything deletes events: `traz rollback`, `rewind`, `compress`, `delete` and `undo`, the MCP tools `traz_rollback` and `traz_rollup`, the REST `DELETE /events/:id`, the TUI's undo, rewind and compress, and `traz restore` itself. An operation that deletes nothing takes no backup. If the backup cannot be written (for example, the disk is full), the operation is refused and nothing is deleted.
+
+Backups are complete copies of the database, including embeddings, written to a `backups` folder next to it: `.traz/backups/` in a project (already ignored by git, like the rest of `.traz/`), or `backups/` beside the global database. traz keeps the newest 5 automatic backups. Change this with `backup_keep` in `config.toml`, where `0` turns automatic backups off.
+
+```bash
+traz backup            # take a manual backup now (never removed automatically)
+traz backup --list     # list backups, newest first, with what triggered each one
+traz restore auto-20261220T101530123Z-rollback.db   # a name from the list, or a path
+```
+
+`traz restore` shows how many events the backup holds and how many it will replace, then asks for confirmation (`--yes` skips the question; without a terminal, `--yes` is required). The current memory is backed up first, so a restore can itself be undone: the command prints the name to restore. A restore replaces all memory on every branch, and it is safe while other traz processes, such as `traz mcp`, have the database open: they see the restored memory straight away. Backups written by older traz versions can be restored; the columns they lack are left empty.
+
+`traz doctor` shows the backup folder, how many backups there are, and the latest one.
 
 ### Context Summaries
 To quickly generate a markdown summary of the project state to paste into ChatGPT or Claude:
@@ -115,7 +131,7 @@ traz tui
 - **`Enter`**: Open the Detail View to see the full reasoning, summary, and affected files for an event.
 - **`d`**: View the full source code `diff` (if the AI tool attached one).
 - **`s`**: Enter Semantic Search mode. Type a natural language query and hit enter to instantly filter the timeline.
-- **`u`**: Delete the selected event, after confirming.
+- **`u`**: Delete the selected event, after confirming. A backup is taken first (see [Backups and Restoring](#backups-and-restoring)).
 - **`r`**: Rewind the current git branch to the selected event, after confirming. The dialog names the branch and how many later events it will delete, and confirming deletes exactly those events. If anything on the branch changes while the dialog is open (for example an AI tool records a new event), nothing is deleted and the dialog shows the updated list to confirm again. Other branches are kept. The selected event must be on the current branch, and the rewind is refused if git cannot tell which branch that is. The TUI has no all-branches rewind; use `traz rewind <id> --all-branches`.
 
 ---

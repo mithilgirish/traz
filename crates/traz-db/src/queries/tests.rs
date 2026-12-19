@@ -20,6 +20,7 @@ mod tests {
                 api_port: 4000,
                 embeddings_enabled,
                 embeddings_model_path: None,
+                backup_keep: traz_core::config::DEFAULT_BACKUP_KEEP,
             },
             write_lock: tokio::sync::Mutex::new(()),
         };

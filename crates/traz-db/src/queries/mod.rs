@@ -1,4 +1,4 @@
-mod dag;
+pub(crate) mod dag;
 pub(crate) mod helpers;
 pub mod read;
 pub mod rewind;

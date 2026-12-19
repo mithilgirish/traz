@@ -120,12 +120,13 @@ impl Db {
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
 
-        let result = rollback_in_tx(&tx, owner, branch).await;
+        let result = rollback_in_tx(self, &tx, owner, branch).await;
         finish(tx, result, "rollback").await
     }
 }
 
 async fn rollback_in_tx(
+    db: &Db,
     tx: &libsql::Transaction,
     owner: &EventOwner,
     branch: Option<&str>,
@@ -173,6 +174,7 @@ async fn rollback_in_tx(
     let (deleted_events, relinked_events) = if doomed.is_empty() {
         (0, 0)
     } else {
+        db.backup_before_delete("rollback").await?;
         relink_and_delete(tx, &doomed, AFTER_CHECKPOINT, &params).await?
     };
 

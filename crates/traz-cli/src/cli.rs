@@ -216,6 +216,34 @@ pub enum Commands {
         all_branches: bool,
     },
 
+    /// Back up the memory database, or list its backups
+    ///
+    /// traz also backs up automatically before anything deletes events
+    /// (rollback, rewind, compress, rollup, delete, undo and restore) and keeps
+    /// the newest `backup_keep` automatic backups (default 5; set it in
+    /// config.toml, 0 turns them off). Manual backups are kept until you
+    /// delete them. Backups are stored in a `backups` folder next to the
+    /// database.
+    Backup {
+        /// List the backups, newest first, instead of taking one
+        #[arg(long)]
+        list: bool,
+    },
+
+    /// Replace all memory with the contents of a backup
+    ///
+    /// <BACKUP> is a file name from `traz backup --list`, or a path. The
+    /// current memory is backed up first, so a restore can itself be undone.
+    /// Asks for confirmation unless --yes is given.
+    Restore {
+        /// Backup file name or path
+        backup: String,
+
+        /// Restore without asking for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
+
     /// Mark the current state as a memory checkpoint
     Checkpoint {
         /// Optional message for the checkpoint
