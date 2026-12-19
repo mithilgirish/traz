@@ -6,6 +6,7 @@ pub mod app;
 pub mod cuby_tui;
 pub mod diff;
 pub mod input;
+pub mod timeline;
 pub mod ui;
 
 use app::App;
@@ -78,8 +79,8 @@ pub async fn run(db_path: PathBuf) -> Result<()> {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("theme.json");
 
-    // 3. Load last 100 events (all branches including NULL-branch hook events)
-    let events = db.get_recent_events(100).await?;
+    // 3. Load the newest page of events (all branches, hook events included)
+    let events = db.get_latest_events(timeline::PAGE_SIZE).await?;
     let total_count = db.count_events().await.unwrap_or(0);
     let mut app = App::new(db, events, total_count, custom_theme_path);
 
@@ -94,6 +95,9 @@ pub async fn run(db_path: PathBuf) -> Result<()> {
     loop {
         // Periodically clear transient status message
         app.check_status_message();
+        // Pick up events agents and hooks write while traz is open. A failed
+        // check is not worth interrupting the user for; the next one retries.
+        let _ = app.poll_for_changes().await;
 
         terminal.draw(|f| {
             draw(f, &mut app);

@@ -2912,3 +2912,68 @@ mod tests {
         }
     }
 }
+
+mod timeline_reads {
+    use crate::Db;
+
+    #[tokio::test]
+    async fn latest_events_has_no_cap_and_a_stable_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        let at = chrono::Utc::now() - chrono::Duration::hours(1);
+        for i in 0..1_005 {
+            let mut e = traz_core::Event::new(
+                "cli".into(),
+                "note".into(),
+                format!("e{i}"),
+                None,
+                None,
+                None,
+            );
+            // Many share a timestamp, so order must not depend on it alone.
+            e.timestamp = at + chrono::Duration::seconds(i / 10);
+            db.insert_event(&e).await.unwrap();
+        }
+        let all = db.get_latest_events(2_000).await.unwrap();
+        assert_eq!(
+            all.len(),
+            1_005,
+            "more than the 1000 cap of get_recent_events"
+        );
+        let first = db.get_latest_events(100).await.unwrap();
+        let ids = |v: &[traz_core::Event]| v.iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(&first),
+            ids(&all[..100]),
+            "a longer page starts with the shorter one"
+        );
+        assert_eq!(all[0].title, "e1004");
+        drop(db);
+    }
+
+    #[tokio::test]
+    async fn data_version_changes_when_another_connection_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("traz.db");
+        let viewer = Db::open(&path).await.unwrap();
+        let writer = Db::open(&path).await.unwrap();
+        let before = viewer.data_version().await.unwrap();
+        assert_eq!(
+            viewer.data_version().await.unwrap(),
+            before,
+            "stable while idle"
+        );
+
+        let e = traz_core::Event::new(
+            "cursor".into(),
+            "feature".into(),
+            "x".into(),
+            None,
+            None,
+            None,
+        );
+        writer.insert_event(&e).await.unwrap();
+        assert_ne!(viewer.data_version().await.unwrap(), before);
+        drop((viewer, writer));
+    }
+}

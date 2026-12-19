@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::app::{App, AppMode, ConfirmAction};
 use crate::diff::render_diff;
@@ -200,10 +200,19 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ),
         Span::styled("", Style::default().bg(theme.bg_dark).fg(theme.panel_bg)),
         Span::styled(
-            format!("  {} events captured ", total_count),
+            format!("  {} ", event_count_label(app, total_count)),
             Style::default().fg(theme.text_muted),
         ),
     ];
+    let mut title_spans = title_spans;
+    if let Some(n) = app.arrivals() {
+        title_spans.push(Span::styled(
+            format!(" +{n} new "),
+            Style::default()
+                .fg(theme.green)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
 
     let title_bar =
         Paragraph::new(Line::from(title_spans)).style(Style::default().bg(theme.bg_dark));
@@ -248,172 +257,17 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
     }
 
+    if app.show_help {
+        draw_help(f, app, &theme, main_area);
+    }
+
     // 3. Draw Vim-like Powerline statusline at bottom
     let status_area = chunks[2];
     draw_status_bar(f, app, &theme, status_area);
 }
 
-/// Draw list view table with Catppuccin styles and beautiful prefix icons
 fn draw_list_view(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
-    let bg_block = Block::default().style(Style::default().bg(theme.bg_dark));
-    f.render_widget(bg_block, area);
-
-    if app.events.is_empty() {
-        let empty_msg = if app.search_query.is_empty() {
-            "  No events recorded in this database. Run `traz add` or capture commits to start.  "
-        } else {
-            "  No events found matching your active filter. Press [Esc] to reset.  "
-        };
-        let p = Paragraph::new(empty_msg)
-            .alignment(Alignment::Center)
-            .style(
-                Style::default()
-                    .fg(theme.text_muted)
-                    .add_modifier(Modifier::ITALIC),
-            );
-        f.render_widget(p, area);
-        return;
-    }
-
-    let mut rows = Vec::new();
-    for (i, event) in app.events.iter().enumerate() {
-        let is_selected = i == app.selected;
-
-        let mut row_cells = Vec::new();
-
-        // Map icons and colors to event categories
-        let (icon, type_color) = match event.event_type.as_str() {
-            "git_commit" | "commit" => ("📝", theme.blue),
-            "build_failure" => ("❌", theme.red),
-            "branch_switch" => ("🌿", theme.yellow),
-            "decision" => ("📌", theme.text_main),
-            "test_run" | "test" => ("🧪", theme.green),
-            _ => ("• ", theme.text_muted),
-        };
-
-        // 1. Selection and Index Gutter Column
-        let select_sym = if is_selected { "▍" } else { " " };
-        let select_color = if is_selected {
-            theme.blue
-        } else {
-            theme.text_muted
-        };
-
-        let num_text = if app.show_gutters {
-            format!("{} {:02} ", select_sym, i + 1)
-        } else {
-            format!("{} ", select_sym)
-        };
-        let num_span = Span::styled(
-            num_text,
-            Style::default()
-                .fg(select_color)
-                .add_modifier(Modifier::BOLD),
-        );
-        row_cells.push(Line::from(num_span));
-
-        // 2. Timeline Tree Connection Column (Dynamic)
-        if app.show_timeline {
-            let (line_sym, bullet_sym) = if app.events.len() == 1 {
-                (" ──", "◆ ")
-            } else if i == 0 {
-                (" ┌─", "◆ ")
-            } else if i == app.events.len() - 1 {
-                (" └─", "◆ ")
-            } else {
-                (" ├─", "◆ ")
-            };
-            row_cells.push(Line::from(vec![
-                Span::styled(line_sym, Style::default().fg(theme.text_muted)),
-                Span::styled(
-                    bullet_sym,
-                    Style::default().fg(type_color).add_modifier(Modifier::BOLD),
-                ),
-            ]));
-        } else {
-            row_cells.push(Line::raw(""));
-        }
-
-        // 3. Event Title Column
-        let title_content = format!("{} {}", icon, event.title);
-        let title_span = Span::styled(
-            title_content,
-            Style::default().fg(type_color).add_modifier(Modifier::BOLD),
-        );
-        row_cells.push(Line::from(title_span));
-
-        // 4. Tool Column
-        let tool_span = Span::styled(
-            format!(" [{}] ", event.tool),
-            Style::default().fg(theme.text_muted),
-        );
-        row_cells.push(Line::from(tool_span));
-
-        // 5. Time Column (or Score if searching)
-        let relative = relative_time(&event.timestamp);
-        let time_span = Span::styled(relative, Style::default().fg(theme.text_muted));
-        row_cells.push(Line::from(time_span));
-
-        // 6. Score Column (if available)
-        if !app.search_scores.is_empty() {
-            let score = app.search_scores.get(i).copied().unwrap_or(0.0);
-            let score_pct = format!(" {:.0}% ", score * 100.0);
-            let score_color = if score > 0.8 {
-                theme.green
-            } else if score > 0.5 {
-                theme.yellow
-            } else {
-                theme.text_muted
-            };
-            row_cells.push(Line::from(Span::styled(
-                score_pct,
-                Style::default()
-                    .fg(score_color)
-                    .add_modifier(Modifier::BOLD),
-            )));
-        }
-
-        let row_style = if is_selected {
-            Style::default().bg(theme.sel_bg).fg(Color::White)
-        } else {
-            Style::default().bg(theme.bg_dark).fg(Color::Gray)
-        };
-
-        rows.push(Row::new(row_cells).style(row_style));
-    }
-
-    // Dynamic width constraints based on settings
-    let mut widths = if app.show_timeline {
-        vec![
-            Constraint::Length(if app.show_gutters { 6 } else { 2 }),
-            Constraint::Length(5),
-            Constraint::Percentage(if app.search_scores.is_empty() { 65 } else { 58 }),
-            Constraint::Percentage(12),
-            Constraint::Percentage(12),
-        ]
-    } else {
-        vec![
-            Constraint::Length(if app.show_gutters { 6 } else { 2 }),
-            Constraint::Length(0),
-            Constraint::Percentage(if app.search_scores.is_empty() { 70 } else { 63 }),
-            Constraint::Percentage(12),
-            Constraint::Percentage(12),
-        ]
-    };
-
-    if !app.search_scores.is_empty() {
-        widths.push(Constraint::Length(8));
-    }
-
-    let table = Table::new(rows, widths)
-        .block(Block::default().borders(Borders::NONE))
-        .row_highlight_style(Style::default())
-        .highlight_symbol("");
-
-    let mut state = TableState::default();
-    state.select(Some(app.selected));
-
-    f.render_stateful_widget(table, area, &mut state);
+    crate::timeline::draw_list(f, app, theme, area);
 }
 
 /// Draw the detailed view representing an interactive Vim buffer panel
@@ -1071,7 +925,7 @@ fn draw_settings_popup(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let settings_items = [
         ("Theme Palette", theme_val),
         (
-            "Timeline Connection Trees",
+            "Timeline Line",
             if app.show_timeline {
                 "✓ Connected"
             } else {
@@ -1079,7 +933,7 @@ fn draw_settings_popup(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             },
         ),
         (
-            "Line Numbering Gutters",
+            "Event IDs",
             if app.show_gutters {
                 "✓ Active"
             } else {
@@ -1141,6 +995,119 @@ fn draw_settings_popup(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 }
 
 /// Helper function to center a popup rectangle relative to parent layout
+/// The header's event count: how many there are, and how many are loaded
+/// when that is fewer.
+fn event_count_label(app: &App, total: i64) -> String {
+    let plural = |n: i64| if n == 1 { "" } else { "s" };
+    if !app.search_query.is_empty() {
+        let n = app.events.len() as i64;
+        return format!("{n} match{} of {total}", if n == 1 { "" } else { "es" });
+    }
+    let loaded = app.all_events.len() as i64;
+    if loaded < total {
+        format!("{loaded} of {total} events loaded")
+    } else {
+        format!("{total} event{}", plural(total))
+    }
+}
+
+/// Every key, grouped by what it is for.
+const HELP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Move around",
+        &[
+            ("j k  ↑ ↓", "Move, or scroll an open event"),
+            ("g G", "First or last event"),
+            ("PgUp PgDn", "A page up or down"),
+            ("Enter", "Open the event"),
+            ("d", "Show its diff"),
+            ("/", "Search by meaning and keywords"),
+            ("Esc", "Go back, or clear the search"),
+        ],
+    ),
+    (
+        "Change history",
+        &[
+            ("u", "Delete the event"),
+            ("r", "Rewind this branch to the event"),
+            ("c", "Compress old events into a summary"),
+        ],
+    ),
+    (
+        "Other",
+        &[
+            ("s ,", "Settings"),
+            ("?", "Show or hide this list"),
+            ("q", "Quit"),
+        ],
+    ),
+];
+
+/// The list of keys, over whatever is on screen.
+fn draw_help(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
+    let key_style = Style::default().fg(theme.blue).add_modifier(Modifier::BOLD);
+    let heading = Style::default()
+        .fg(theme.text_muted)
+        .add_modifier(Modifier::BOLD);
+    let text = Style::default().fg(theme.text_main);
+
+    let mut lines = Vec::new();
+    for (n, (section, keys)) in HELP.iter().enumerate() {
+        if n > 0 {
+            lines.push(Line::raw(""));
+        }
+        lines.push(Line::styled(format!(" {section}"), heading));
+        for (keys, what) in keys.iter() {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {keys:<11}"), key_style),
+                Span::styled(*what, text),
+            ]));
+        }
+    }
+    let (note, note_style) = if app.db.backup_dir().is_some() && app.db.config.backup_keep > 0 {
+        (
+            [
+                "Changes to history are backed up first;",
+                "`traz restore` undoes them.",
+            ],
+            Style::default().fg(theme.green),
+        )
+    } else {
+        (
+            [
+                "Automatic backups are off, so changes",
+                "to history cannot be undone.",
+            ],
+            Style::default().fg(theme.red),
+        )
+    };
+    lines.push(Line::raw(""));
+    lines.extend(note.map(|l| Line::styled(format!(" {l}"), note_style)));
+
+    let width = area.width.min(54);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    f.render_widget(Clear, popup);
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(theme.blue))
+                    .title(Span::styled(" Keys ", key_style))
+                    .title_bottom(Line::styled(" ? or Esc to close ", heading).right_aligned()),
+            )
+            .style(Style::default().bg(theme.panel_bg)),
+        popup,
+    );
+}
+
 fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -1163,9 +1130,12 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
 
 /// Draw a highly-customized, beautiful Vim-like Powerline lualine split status bar
 fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
+    // The right-hand panel (theme name) gives way to the key hints on
+    // terminals too narrow for both.
+    let right_width = if area.width >= 120 { 35 } else { 0 };
     let status_layout = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(0), Constraint::Length(35)])
+        .constraints([Constraint::Min(0), Constraint::Length(right_width)])
         .split(area);
 
     // Left status panel (Workspace context, modes, messages)
@@ -1242,11 +1212,10 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 
         // Mode hints on the left in small text
         let hints = match app.mode {
-            AppMode::List => {
-                "j/k Down/Up  •  Enter Detail  •  d Diff  •  s Settings  •  u Undo  •  r Rewind  •  c Compress"
-            }
-            AppMode::Detail(_) => "j/k Scroll  •  Esc List  •  d Diff  •  u Undo  •  r Rewind",
-            AppMode::Diff(_) => "j/k Scroll  •  Esc Detail",
+            _ if app.show_help => "Esc Close",
+            AppMode::List => "j/k Move  •  Enter Open  •  / Search  •  ? All keys",
+            AppMode::Detail(_) => "j/k Scroll  •  Esc Back  •  d Diff  •  ? All keys",
+            AppMode::Diff(_) => "j/k Scroll  •  Esc Back  •  ? All keys",
             AppMode::Confirm(ConfirmAction::Compress(ref d)) if d.editing_note => {
                 "Type your summary  •  Esc Done"
             }
@@ -1299,7 +1268,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 }
 
 /// Generate a human-friendly relative time string
-fn relative_time(then: &chrono::DateTime<chrono::Utc>) -> String {
+pub(crate) fn relative_time(then: &chrono::DateTime<chrono::Utc>) -> String {
     let delta = chrono::Utc::now().signed_duration_since(*then);
 
     if delta.num_seconds() < 60 {
@@ -1560,5 +1529,204 @@ mod tests {
         for (w, h) in [(10, 4), (1, 1), (0, 0)] {
             render(&app, &action, w, h);
         }
+    }
+
+    /// An app over a database holding `events` (tool, type, title, branch,
+    /// age in minutes), loaded the way `traz tui` loads them.
+    async fn app_with(
+        events: &[(&str, &str, &str, Option<&str>, i64)],
+    ) -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        for (tool, kind, title, branch, minutes) in events {
+            let mut e = traz_core::Event::new(
+                (*tool).into(),
+                (*kind).into(),
+                (*title).into(),
+                None,
+                None,
+                None,
+            )
+            .with_branch(branch.map(str::to_owned));
+            e.timestamp = chrono::Utc::now() - chrono::Duration::minutes(*minutes);
+            db.insert_event(&e).await.unwrap();
+        }
+        let loaded = db
+            .get_latest_events(crate::timeline::PAGE_SIZE)
+            .await
+            .unwrap();
+        let total = db.count_events().await.unwrap();
+        let app = App::new(db, loaded, total, dir.path().join("theme.json"));
+        (dir, app)
+    }
+
+    /// Draw the whole screen and return its rows.
+    fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    const SAMPLE: &[(&str, &str, &str, Option<&str>, i64)] = &[
+        (
+            "claude-code",
+            "bug_fix",
+            "Fix token refresh race",
+            Some("main"),
+            4,
+        ),
+        (
+            "cursor",
+            "feature",
+            "Add SSO login page",
+            Some("feat/sso"),
+            50,
+        ),
+        (
+            "cli",
+            "decision",
+            "Keep sessions in Redis",
+            Some("main"),
+            200,
+        ),
+        (
+            "claude-code",
+            "checkpoint",
+            "Before auth rewrite",
+            Some("main"),
+            60 * 26,
+        ),
+        ("codex", "revert", "Revert flaky retry", None, 60 * 24 * 9),
+    ];
+
+    fn has(rows: &[String], needle: &str) -> bool {
+        rows.iter().any(|r| r.contains(needle))
+    }
+
+    #[tokio::test]
+    async fn the_list_groups_events_by_day_and_shows_who_did_what_where() {
+        let (_dir, mut app) = app_with(SAMPLE).await;
+        let rows = screen(&mut app, 100, 16);
+        let text = rows.join("\n");
+        assert!(rows[1].starts_with(" Today  3 events"), "{text}");
+        assert!(has(&rows, " Yesterday  1 event "), "{text}");
+        for needle in [
+            "#1 ├● fix        Fix token refresh race",
+            "#3 └● decision",
+            "#4 └◆ checkpoint Before auth rewrite",
+            "claude-code main",
+            "cursor      feat/sso",
+            "4m ago",
+            "5 events",
+            "? All keys",
+        ] {
+            assert!(has(&rows, needle), "missing {needle:?} in:\n{text}");
+        }
+        // Emoji are gone from the list: they are double width in some
+        // terminals and pushed the columns out of line.
+        for emoji in ["📝", "❌", "🌿", "📌", "🧪"] {
+            assert!(!text.contains(emoji), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn narrow_terminals_keep_the_title_and_drop_side_columns() {
+        let (_dir, mut app) = app_with(SAMPLE).await;
+        let rows = screen(&mut app, 40, 12);
+        let text = rows.join("\n");
+        assert!(has(&rows, "Fix token refresh race"), "{text}");
+        assert!(has(&rows, "4m ago"), "{text}");
+        assert!(!has(&rows, "claude-code"), "agent column hidden:\n{text}");
+        assert!(!has(&rows, "feat/sso"), "branch column hidden:\n{text}");
+        // Tiny or empty screens do not panic.
+        for (w, h) in [(12, 4), (1, 1), (0, 0)] {
+            screen(&mut app, w, h);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_database_says_how_to_start_recording() {
+        let (_dir, mut app) = app_with(&[]).await;
+        let rows = screen(&mut app, 90, 18);
+        let text = rows.join("\n");
+        for needle in [
+            "No events yet",
+            "traz setup claude",
+            "traz init --hook",
+            "traz log \"message\"",
+            "New events appear here as they are recorded.",
+        ] {
+            assert!(has(&rows, needle), "missing {needle:?} in:\n{text}");
+        }
+        app.search_query = "redis".into();
+        let rows = screen(&mut app, 90, 18);
+        assert!(
+            has(&rows, "No events match \"redis\""),
+            "{}",
+            rows.join("\n")
+        );
+        assert!(has(&rows, "Esc clears the search."));
+    }
+
+    #[tokio::test]
+    async fn the_header_says_when_not_every_event_is_loaded() {
+        let many: Vec<_> = (0..105)
+            .map(|i| ("cli", "note", "e", None, i as i64))
+            .collect();
+        let (_dir, mut app) = app_with(&many).await;
+        let rows = screen(&mut app, 100, 10);
+        assert!(
+            has(&rows, "100 of 105 events loaded"),
+            "{}",
+            rows.join("\n")
+        );
+        // At the end of the loaded events, the list says more exist.
+        app.selected = app.events.len() - 1;
+        let rows = screen(&mut app, 100, 10);
+        assert!(has(&rows, "↓ 5 older events"), "{}", rows.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn the_key_list_shows_every_key_and_fits() {
+        let (_dir, mut app) = app_with(SAMPLE).await;
+        app.show_help = true;
+        let rows = screen(&mut app, 80, 30);
+        let text = rows.join("\n");
+        for needle in [
+            " Keys ",
+            "Move around",
+            "Open the event",
+            "Rewind this branch to the event",
+            "Compress old events into a summary",
+            "Show or hide this list",
+            "`traz restore` undoes them.",
+            "? or Esc to close",
+            "Esc Close",
+        ] {
+            assert!(has(&rows, needle), "missing {needle:?} in:\n{text}");
+        }
+        for (w, h) in [(40, 12), (10, 5), (0, 0)] {
+            screen(&mut app, w, h);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "prints the screen for a visual check"]
+    async fn print_screens() {
+        let (_dir, mut app) = app_with(SAMPLE).await;
+        for (w, h) in [(100, 16), (64, 14), (40, 12)] {
+            println!("{}", screen(&mut app, w, h).join("\n"));
+        }
+        app.show_help = true;
+        println!("{}", screen(&mut app, 80, 28).join("\n"));
+        let (_dir2, mut empty) = app_with(&[]).await;
+        println!("{}", screen(&mut empty, 90, 18).join("\n"));
     }
 }

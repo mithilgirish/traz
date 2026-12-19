@@ -44,6 +44,31 @@ impl Db {
         collect_events(rows).await
     }
 
+    /// The `limit` most recent events, newest first, for browsing the whole
+    /// timeline: unlike [`Db::get_recent_events`] there is no cap, and events
+    /// with the same timestamp come in a fixed order (newest ID first), so
+    /// loading a longer list keeps the shorter one as its start.
+    pub async fn get_latest_events(&self, limit: u32) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+             FROM events ORDER BY timestamp DESC, id DESC LIMIT ?1",
+        ).await?;
+        let rows = stmt.query(libsql::params![limit]).await?;
+        collect_events(rows).await
+    }
+
+    /// A number that changes whenever another connection or process commits
+    /// to this database (SQLite's `PRAGMA data_version`). It does not change
+    /// for this connection's own writes. Lets a viewer notice new events
+    /// without re-reading them.
+    pub async fn data_version(&self) -> Result<i64> {
+        let mut rows = self.conn.query("PRAGMA data_version", ()).await?;
+        match rows.next().await? {
+            Some(row) => Ok(row.get::<i64>(0)?),
+            None => anyhow::bail!("PRAGMA data_version returned no row"),
+        }
+    }
+
     /// Return the `limit` most recent events for a specific branch, newest first.
     pub async fn get_recent_events_for_branch(
         &self,
