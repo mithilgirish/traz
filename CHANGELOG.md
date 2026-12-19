@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `traz recap` command: Summarize recent events from a given timeframe for morning standups and AI context syncing.
 - Interactive guided onboarding: First-time users get a friendly setup wizard with `dialoguer` menus.
 - Antigravity (agy) MCP integration: `traz setup agy` and documented in `MCP_INTEGRATION.md`.
+- Automatic backups before every delete (rollback, rewind, compress, rollup, delete/undo, REST `DELETE`, TUI and restore), keeping the newest 5 (`backup_keep` in `config.toml`). New `traz backup [--list]` and `traz restore <backup>` commands; `traz doctor` reports backups (#35).
 
 ### Changed
 - `traz init` now automatically creates a `.traz/` local directory and adds it to `.gitignore` without needing the `--local` flag.
@@ -18,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - MCP server command simplified from `traz mcp serve` to `traz mcp` across all docs.
 
 ### Fixed
+- Deleting a single event now re-links its children to its parent instead of leaving them pointing at a deleted event (#35).
 - CI: Fixed `cargo fmt` formatting failures.
 - CI: Fixed flaky semantic search snapshot tests in CI environments where embedding generation fails.
 - Documentation: Corrected `traz mcp serve` → `traz mcp` references across `README.md` and `MCP_INTEGRATION.md`.

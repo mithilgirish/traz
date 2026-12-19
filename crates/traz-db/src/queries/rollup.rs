@@ -12,7 +12,7 @@ use anyhow::Result;
 use traz_core::EventOwner;
 
 use crate::database::Db;
-use crate::queries::dag::{count, finish, relink_and_delete, select_doomed};
+use crate::queries::dag::{count, relink_and_delete, select_doomed};
 use crate::queries::helpers::{MAX_FIELD_LEN, MAX_SUMMARY_LEN, validate_field};
 
 /// Matches the events a rollup removes, given `?1 = agent_id`,
@@ -170,8 +170,8 @@ impl Db {
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
 
-        let result = rollup_in_tx(&tx, scope, branch, summary, author, embedding).await;
-        finish(tx, result, "rollup").await
+        let result = rollup_in_tx(self, &tx, scope, branch, summary, author, embedding).await;
+        self.finish_delete(tx, result, "rollup", None).await
     }
 
     async fn rollup_embedding(&self, text: &str) -> Result<Option<Vec<u8>>> {
@@ -195,6 +195,7 @@ impl Db {
 }
 
 async fn rollup_in_tx(
+    db: &Db,
     tx: &libsql::Transaction,
     scope: RollupScope<'_>,
     branch: Option<&str>,
@@ -240,6 +241,7 @@ async fn rollup_in_tx(
         .into());
     }
 
+    db.backup_before_delete("rollup").await?;
     let (deleted, relinked_events) = relink_and_delete(tx, &doomed, ELIGIBLE, &params).await?;
 
     let parent_id: Option<i64> = {

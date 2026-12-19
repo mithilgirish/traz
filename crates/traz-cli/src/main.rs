@@ -1,3 +1,4 @@
+mod backup_cmd;
 mod banner;
 mod cli;
 mod cuby;
@@ -560,6 +561,22 @@ async fn run_command(
             };
             let outcome = db.rewind_to(id, scope).await?;
             print_rewind_outcome(&outcome, scope);
+        }
+
+        Commands::Backup { list } => {
+            backup_cmd::run_backup(&db, list).await?;
+        }
+
+        Commands::Restore { backup, yes } => {
+            let ask = |prompt: &str| confirm_default_no(prompt);
+            let confirmation = if yes {
+                backup_cmd::Confirmation::Given
+            } else if std::io::stdin().is_terminal() {
+                backup_cmd::Confirmation::Ask(&ask)
+            } else {
+                backup_cmd::Confirmation::Unavailable
+            };
+            backup_cmd::run_restore(&db, &backup, confirmation).await?;
         }
 
         Commands::Checkpoint {
@@ -1265,6 +1282,8 @@ async fn run_command(
                             "     - SQLite FTS5:      {MAGENTA}✗ Disabled/Missing{RESET}\n       {YELLOW}⚠️  [CRITICAL] Keyword search requires FTS5 support in your SQLite compilation.{RESET}"
                         );
                     }
+
+                    print_doctor_backups(&database);
                 }
                 Err(e) => {
                     println!(
@@ -1651,6 +1670,53 @@ fn safe_write(path: &std::path::Path, content: &str, append: bool) -> std::io::R
     } else {
         std::fs::write(path, content)
     }
+}
+
+/// The backup lines of `traz doctor`.
+fn print_doctor_backups(db: &Db) {
+    #[allow(non_snake_case, unused_variables)]
+    let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
+    let Some(dir) = db.backup_dir() else {
+        println!("     - Backups:          {DIM}None (in-memory database){RESET}");
+        return;
+    };
+    println!("     - Backup Folder:    {}", dir.display());
+    let keep = db.config.backup_keep;
+    let backups = match db.backups() {
+        Ok(backups) => backups,
+        Err(e) => {
+            println!("     - Backups:          {MAGENTA}✗ Could not list: {e:#}{RESET}");
+            return;
+        }
+    };
+    let automatic = backups
+        .iter()
+        .filter(|b| b.kind == traz_db::BackupKind::Automatic)
+        .count();
+    let policy = if keep == 0 {
+        format!("{YELLOW}automatic backups off (backup_keep = 0){RESET}")
+    } else {
+        format!("keeping the newest {keep} automatic")
+    };
+    println!(
+        "     - Backups:          {} automatic, {} manual ({policy})",
+        automatic,
+        backups.len() - automatic
+    );
+    match backups.first() {
+        Some(latest) => println!("     - Latest Backup:    {}", backup_cmd::describe(latest)),
+        None => println!("     - Latest Backup:    {DIM}None yet{RESET}"),
+    }
+}
+
+/// Ask a yes/no question that defaults to no, for destructive actions.
+fn confirm_default_no(prompt_msg: &str) -> bool {
+    use std::io::Write;
+    print!("{} [y/N] ", prompt_msg);
+    std::io::stdout().flush().ok();
+    let mut response = String::new();
+    std::io::stdin().read_line(&mut response).ok();
+    matches!(response.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
 /// Helper to prompt the user for a Yes/No confirmation interactively.

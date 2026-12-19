@@ -208,8 +208,8 @@ impl Db {
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
 
-        let result = rewind_in_tx(&tx, anchor_id, scope, None).await;
-        finish(tx, result, "rewind").await
+        let result = rewind_in_tx(self, &tx, anchor_id, scope, None).await;
+        self.finish_delete(tx, result, "rewind", None).await
     }
 
     /// Record exactly which events [`Db::rewind_to`] would delete right now,
@@ -267,8 +267,15 @@ impl Db {
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
 
-        let result = rewind_in_tx(&tx, preview.anchor_id, scope, Some(&preview.event_ids)).await;
-        finish(tx, result, "rewind").await
+        let result = rewind_in_tx(
+            self,
+            &tx,
+            preview.anchor_id,
+            scope,
+            Some(&preview.event_ids),
+        )
+        .await;
+        self.finish_delete(tx, result, "rewind", None).await
     }
 }
 
@@ -310,6 +317,7 @@ async fn check_anchor(
 /// The rewind itself. With `expected` (a preview's sorted IDs), refuses
 /// unless exactly those events are selected.
 async fn rewind_in_tx(
+    db: &Db,
     tx: &libsql::Transaction,
     anchor_id: i64,
     scope: RewindScope<'_>,
@@ -336,6 +344,7 @@ async fn rewind_in_tx(
     let (deleted_events, relinked_events) = if doomed.is_empty() {
         (0, 0)
     } else {
+        db.backup_before_delete("rewind").await?;
         relink_and_delete(tx, &doomed, predicate, &params).await?
     };
 

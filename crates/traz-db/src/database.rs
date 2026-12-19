@@ -12,6 +12,10 @@ pub struct Db {
     /// libSQL connection, so two concurrent `BEGIN`s (e.g. parallel REST
     /// requests) would otherwise fail with "transaction within a transaction".
     pub(crate) write_lock: tokio::sync::Mutex<()>,
+    /// The automatic backup taken by the destructive operation in progress,
+    /// removed again if that operation does not commit. Only touched while
+    /// `write_lock` is held.
+    pub(crate) pending_backup: std::sync::Mutex<Option<PathBuf>>,
 }
 
 /// A connection setting applied every time the database is opened.
@@ -140,6 +144,7 @@ impl Db {
             path: db_path.to_path_buf(),
             config,
             write_lock: tokio::sync::Mutex::new(()),
+            pending_backup: std::sync::Mutex::new(None),
         };
         db_instance
             .migrate()
