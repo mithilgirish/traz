@@ -25,9 +25,6 @@ publish-jobs = ["npm", "homebrew"]
 msvc-crt-static = false
 # Set the npm scope to bypass naming similarity checks on the registry
 npm-scope = "@traz-dev"
-# TEMPORARY (#34): build and upload every artifact on pull requests, so the
-# release can be tested without publishing. Remove before merging.
-pr-run-mode = "upload"
 
 [dist.github-custom-runners]
 aarch64-apple-darwin = "macos-15"
