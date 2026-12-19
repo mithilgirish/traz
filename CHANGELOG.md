@@ -15,12 +15,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - TUI timeline: events grouped under day headings with a count per day; each row shows the event ID, a short type label (`fix`, `feat`, …), the agent in its own colour (your own events plain), the branch and the time. New events recorded by agents, hooks or the CLI appear while the TUI is open, highlighted, with "+N new" in the header. `?` lists every key; `g`/`G`, `Home`/`End` and `PgUp`/`PgDn` move faster. An empty database shows how to start recording.
 
+- `traz init` sets everything up in one step: it finds the installed AI coding tools (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, OpenCode), asks once, and connects each one (MCP server, project rules, and for Claude Code the hooks below). `--yes`, `--tools`, `--no-tools`; running it again repairs instead of duplicating. `traz setup <tool>` uses the same steps for one tool.
+- Claude Code turns are recorded: each turn that edits files becomes one `task` event with the prompt, Claude's reply, the files and their diff.
+- A `post-merge` hook records the commits each `git pull` brings in, so PRs merged on GitHub are recorded. `traz capture --range <a..b>` and `--commit <rev>` record older commits; already-recorded commits are skipped.
+- `traz log --summary` and `--files`. `traz doctor` reports git hooks, the last hook error and Claude Code recording. The TUI detail view and `traz show` show the branch, diff size, commit and session.
+
 ### Changed
 - `traz init` now automatically creates a `.traz/` local directory and adds it to `.gitignore` without needing the `--local` flag.
 - Interactive REPL mode: Returning users see a clean prompt instead of a large ASCII banner.
 - MCP server command simplified from `traz mcp serve` to `traz mcp` across all docs.
 
 ### Fixed
+- Git hooks were installed only with `traz init --hook`, ran `traz` from the PATH, and threw errors away (`2>/dev/null`), so commits often went unrecorded with no sign of why. `traz init` now installs them by default, they run traz by its full path, and failures are logged to `.git/traz-hooks.log`. Older hooks are upgraded in place.
+- Commits with more than 100 files or very long messages were rejected by the database and silently dropped; they are now recorded trimmed. Merge commits list their first-parent changes, and a commit's event carries the commit's time.
+- `traz setup claude` and `traz setup codex` could not run `claude`/`codex` on Windows (npm installs them as `.cmd` files), and registered `traz` from the PATH; they now find the tool and register traz by its full path. Claude Code's file-edit hook read the file from the wrong field.
+- Post-checkout recorded file checkouts as branch switches; it now records only real branch switches.
 - The TUI showed only the newest 100 events, with no way to see older ones, while the header counted them all. It now loads 100 at a time as you scroll, and the header says how many are loaded.
 - TUI rows no longer use emoji icons, which take two columns in some terminals and pushed the columns out of line. On narrow terminals the list drops side columns instead of squeezing titles, and the status bar keeps the key hints.
 - The user guide said `s` searches in the TUI; `/` searches and `s` opens settings.

@@ -33,11 +33,35 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Initialize traz for this project (install git hooks, etc.)
+    /// Set up traz for this project, and connect your AI tools to it
+    ///
+    /// Creates the project's `.traz/` folder; in a git repository, installs
+    /// hooks that record every commit, the commits a pull brings in (such as
+    /// PRs merged on GitHub), branch switches and pushes; and connects the AI
+    /// coding tools it finds (Claude Code, Codex, Cursor, Antigravity, Gemini
+    /// CLI, OpenCode) to traz, asking first. Safe to run again: it repairs
+    /// what is missing and leaves the rest.
     Init {
-        /// Also install a git post-commit hook
-        #[arg(long, default_value_t = false)]
+        /// Install the git hooks (the default; kept for older scripts)
+        #[arg(long, default_value_t = false, hide = true)]
         hook: bool,
+
+        /// Do not install git hooks
+        #[arg(long, default_value_t = false, conflicts_with = "hook")]
+        no_hooks: bool,
+
+        /// Set up only these AI tools (comma-separated: claude, codex,
+        /// cursor, agy, gemini, opencode) instead of the ones found
+        #[arg(long, value_name = "LIST")]
+        tools: Option<String>,
+
+        /// Do not set up any AI tools
+        #[arg(long, default_value_t = false, conflicts_with = "tools")]
+        no_tools: bool,
+
+        /// Set up the AI tools without asking first
+        #[arg(short, long, default_value_t = false)]
+        yes: bool,
 
         /// Initialize with semantic search embeddings (fastembed model)
         #[arg(long, default_value_t = false)]
@@ -166,6 +190,15 @@ pub enum Commands {
     Log {
         /// Short descriptive title or message
         message: String,
+
+        /// What was done and why (shown as the event's summary)
+        #[arg(short, long)]
+        summary: Option<String>,
+
+        /// Comma-separated files the event is about (with --diff, the
+        /// changed files are used when this is not given)
+        #[arg(long)]
+        files: Option<String>,
 
         /// Event category (defaults to decision)
         #[arg(long = "type", default_value = "decision")]
@@ -368,8 +401,21 @@ pub enum Commands {
         port: u16,
     },
 
-    /// Capture the latest git commit as a traz event
-    Capture,
+    /// Record git commits as traz events
+    ///
+    /// Without options, records the latest commit (what the post-commit hook
+    /// runs). Commits already recorded are skipped, so running it again is
+    /// harmless.
+    Capture {
+        /// Record this commit (a hash, branch or tag) instead of HEAD
+        #[arg(long, conflicts_with = "range")]
+        commit: Option<String>,
+
+        /// Record every commit in this range, such as `ORIG_HEAD..HEAD` or
+        /// `main~20..main` (merge commits excepted; at most 200)
+        #[arg(long)]
+        range: Option<String>,
+    },
 
     /// Start the MCP (Model Context Protocol) stdio server
     Mcp,

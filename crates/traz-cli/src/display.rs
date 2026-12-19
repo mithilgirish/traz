@@ -170,6 +170,13 @@ pub fn print_event_detail(event: &Event) {
         ts, rel
     );
 
+    if let Some(ref branch) = event.branch_name {
+        println!(
+            "  {DIM}├──{RESET} {DIM}Branch:{RESET}    {GREEN}{}{RESET}",
+            branch
+        );
+    }
+
     if let Some(ref session) = event.session_id {
         println!(
             "  {DIM}├──{RESET} {DIM}Session:{RESET}   {YELLOW}{}{RESET}",

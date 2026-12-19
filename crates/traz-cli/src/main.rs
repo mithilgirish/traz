@@ -4,7 +4,7 @@ mod cli;
 mod cuby;
 mod display;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use cli::{Cli, Commands};
 use display::{
@@ -84,7 +84,11 @@ async fn run_command(
     match command {
         // ── Project setup ───────────────────────────────────────────
         Commands::Init {
-            hook,
+            hook: _,
+            no_hooks,
+            tools,
+            no_tools,
+            yes,
             with_embeddings,
         } => {
             #[allow(non_snake_case, unused_variables)]
@@ -100,69 +104,6 @@ async fn run_command(
             } else {
                 println!("  {GREEN}✓{RESET} {BOLD}Traz initialized{RESET}");
                 println!("    {DIM}DB:{RESET}   {}", config.db_path.display());
-
-                // Auto-inject rules into common files during init for easy use
-                let prompt = traz_integrations::adapters::active_sync_prompt();
-                let common_files = vec![".cursorrules", "CLAUDE.md", "AGENTS.md"];
-
-                let mut injected_count = 0;
-                let cwd = std::env::current_dir().unwrap_or_default();
-
-                if confirm_prompt(
-                    "  Auto-inject Active Sync rules into current project (.cursorrules, CLAUDE.md, etc)?",
-                ) {
-                    for filename in common_files {
-                        let path = cwd.join(filename);
-                        let existing = std::fs::read_to_string(&path).unwrap_or_default();
-                        if !existing.contains("traz_add") {
-                            let new_content = if existing.is_empty() {
-                                format!("{}\n", prompt)
-                            } else {
-                                format!("{}\n\n{}\n", existing, prompt)
-                            };
-                            if safe_write(&path, &new_content, false).is_ok() {
-                                injected_count += 1;
-                            }
-                        }
-                    }
-
-                    // Special case for Antigravity/Gemini which needs nested directory
-                    if std::fs::create_dir_all(".agents/rules").is_ok() {
-                        let path = cwd.join(".agents/rules/traz.md");
-                        let existing = std::fs::read_to_string(&path).unwrap_or_default();
-                        if !existing.contains("traz_add") {
-                            let new_content = if existing.is_empty() {
-                                format!("{}\n", prompt)
-                            } else {
-                                format!("{}\n\n{}\n", existing, prompt)
-                            };
-                            if safe_write(&path, &new_content, false).is_ok() {
-                                injected_count += 1;
-                            }
-                        }
-                    }
-
-                    // Install traz skill for Antigravity/Gemini
-                    if std::fs::create_dir_all(".agents/skills/traz-memory").is_ok() {
-                        let path = cwd.join(".agents/skills/traz-memory/SKILL.md");
-                        let skill_content = traz_integrations::adapters::active_sync_skill();
-                        if safe_write(&path, skill_content, false).is_ok() {
-                            injected_count += 1;
-                        }
-                    }
-                }
-
-                if injected_count > 0 {
-                    println!(
-                        "  {GREEN}✓{RESET} {BOLD}Auto-configured Active Sync rules for Cursor, Claude, OpenCode, and agy!{RESET}"
-                    );
-                }
-
-                println!(
-                    "    {BOLD}Next:{RESET} run {CYAN}`traz setup claude`{RESET} (or cursor/opencode/agy) to connect the MCP server"
-                );
-                println!("          run {CYAN}`traz init --hook`{RESET} to install git hooks");
-                println!("          run {CYAN}`traz serve`{RESET} to start the REST API on :4000");
             }
 
             if with_embeddings {
@@ -213,43 +154,76 @@ async fn run_command(
                 }
             }
 
-            if hook {
-                match traz_integrations::git::install_hooks(std::path::Path::new(".")) {
-                    Ok(_) => {
-                        let git_dir = std::process::Command::new("git")
-                            .args(["rev-parse", "--git-dir"])
-                            .output()
-                            .ok()
-                            .and_then(|out| {
-                                if out.status.success() {
-                                    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or_else(|| ".git".to_string());
-
-                        let git_dir_path = std::path::Path::new(&git_dir);
+            if !no_hooks {
+                let bin = std::env::current_exe().unwrap_or_else(|_| "traz".into());
+                match traz_integrations::git::install_hooks(std::path::Path::new("."), &bin) {
+                    Ok(paths) => {
+                        let dir = paths
+                            .first()
+                            .and_then(|p| p.parent())
+                            .map(|d| d.display().to_string())
+                            .unwrap_or_default();
                         print_success(&format!(
-                            "Installed post-commit hook: {}",
-                            git_dir_path.join("hooks/post-commit").display()
-                        ));
-                        print_success(&format!(
-                            "Installed post-checkout hook: {}",
-                            git_dir_path.join("hooks/post-checkout").display()
-                        ));
-                        print_success(&format!(
-                            "Installed pre-push hook: {}",
-                            git_dir_path.join("hooks/pre-push").display()
+                            "Git hooks installed in {dir}: commits, pulls (including PRs \
+                             merged on GitHub), branch switches and pushes are recorded."
                         ));
                     }
-                    Err(e) => print_empty(&format!("Failed to install hooks: {}", e)),
+                    Err(_) if traz_integrations::git::get_current_branch_normalized().is_none() => {
+                        println!(
+                            "    {DIM}Not a git repository, so no git hooks were installed.{RESET}"
+                        );
+                    }
+                    Err(e) => print_warning(&format!("Could not install git hooks: {e}")),
                 }
             }
 
-            if !db_existed && !hook {
-                println!();
+            if !no_tools {
+                let project = traz_integrations::git::repo_root_of_cwd()
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                let env = traz_integrations::setup::Env::new(project)?;
+                let chosen = match tools {
+                    Some(list) => list
+                        .split(',')
+                        .filter(|t| !t.trim().is_empty())
+                        .map(|t| {
+                            traz_integrations::setup::Tool::from_id(t).with_context(|| {
+                                format!(
+                                    "Unknown tool `{}`. traz sets up: {}",
+                                    t.trim(),
+                                    traz_integrations::setup::Tool::ALL
+                                        .iter()
+                                        .map(|t| t.id())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    None => env.detected(),
+                };
+                let names = chosen
+                    .iter()
+                    .map(|t| t.name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if chosen.is_empty() {
+                    println!(
+                        "\n    {DIM}No AI coding tools found. Install one, then run `traz init` again,\n    \
+                         or name it: `traz init --tools claude`.{RESET}"
+                    );
+                } else if yes
+                    || (std::io::IsTerminal::is_terminal(&std::io::stdin())
+                        && confirm_prompt(&format!("\n  Connect traz to {names}?")))
+                {
+                    setup_tools(&env, &chosen);
+                } else if !yes && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    println!(
+                        "\n    {DIM}Found {names}. Run `traz init --yes` to connect traz to {}.{RESET}",
+                        if chosen.len() == 1 { "it" } else { "them" }
+                    );
+                }
             }
+            println!();
         }
 
         // ── Read commands ───────────────────────────────────────────
@@ -469,6 +443,8 @@ async fn run_command(
 
         Commands::Log {
             message,
+            summary,
+            files,
             event_type,
             tool,
             diff,
@@ -479,12 +455,26 @@ async fn run_command(
             }
 
             let current_branch = traz_integrations::git::get_current_branch_normalized();
+            let summary = summary
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mut files: Option<Vec<String>> = files.map(|f| {
+                f.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+            if diff && files.is_none() {
+                files = traz_integrations::git::uncommitted_files()
+                    .ok()
+                    .filter(|f| !f.is_empty());
+            }
             let mut event = Event::new(
                 tool.clone(),
                 event_type.clone(),
                 message_trimmed.to_string(),
-                None,
-                None,
+                summary,
+                files.filter(|f| !f.is_empty()),
                 None,
             )
             .with_branch(current_branch);
@@ -750,10 +740,45 @@ async fn run_command(
             }
         }
 
-        Commands::Capture => {
-            let event = traz_integrations::git::capture_latest_commit()?;
-            let id = db.insert_event(&event).await?;
-            print_success(&format!("Captured git commit as event #{}.", id));
+        Commands::Capture { commit, range } => {
+            let revs = match (&commit, &range) {
+                (_, Some(range)) => traz_integrations::git::commits_in_range(range)?,
+                (Some(rev), None) => vec![rev.clone()],
+                (None, None) => vec!["HEAD".to_string()],
+            };
+            let (mut added, mut known) = (Vec::new(), Vec::new());
+            for rev in &revs {
+                let event = traz_integrations::git::capture_commit(rev)?;
+                let hash = |key: &str| {
+                    event
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m[key].as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let (full, short) = (hash("commit"), hash("commit_hash"));
+                match db.find_commit_event(&full, &short).await? {
+                    Some(id) => known.push((short, id)),
+                    None => added.push((short, db.insert_event(&event).await?)),
+                }
+            }
+            match (range, added.as_slice(), known.as_slice()) {
+                (Some(range), [], []) => print_empty(&format!("No new commits in {range}.")),
+                (Some(_), _, _) => print_success(&format!(
+                    "Captured {} commit{} ({} already recorded).",
+                    added.len(),
+                    if added.len() == 1 { "" } else { "s" },
+                    known.len()
+                )),
+                (None, [(hash, id)], _) => {
+                    print_success(&format!("Captured commit {hash} as event #{id}."))
+                }
+                (None, _, [(hash, id)]) => {
+                    print_empty(&format!("Commit {hash} is already recorded (event #{id})."))
+                }
+                (None, _, _) => {}
+            }
         }
 
         // ── Info commands ───────────────────────────────────────────
@@ -904,7 +929,12 @@ async fn run_command(
 
         Commands::Setup { tool } => {
             let tool_lower = tool.to_lowercase();
-            if tool_lower == "model" || tool_lower == "onnx" || tool_lower == "embeddings" {
+            if let Some(known) = traz_integrations::setup::Tool::from_id(&tool_lower) {
+                let project = traz_integrations::git::repo_root_of_cwd()
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                let env = traz_integrations::setup::Env::new(project)?;
+                setup_tools(&env, &[known]);
+            } else if tool_lower == "model" || tool_lower == "onnx" || tool_lower == "embeddings" {
                 #[allow(non_snake_case, unused_variables)]
                 let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
                 if traz_embeddings::is_embedding_model_downloaded() {
@@ -917,336 +947,38 @@ async fn run_command(
                     );
                 }
             } else {
+                // Tools traz cannot configure itself: show how, and add the
+                // project rules their agents read.
                 let instructions = traz_integrations::adapters::setup_instructions(&tool)?;
                 println!("\n{}\n", instructions);
-
-                #[allow(non_snake_case, unused_variables)]
-                let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
-
-                // Auto-configure if the tool's CLI is available
-                let auto_cmd: Option<(&str, Vec<&str>)> = match tool_lower.as_str() {
-                    "claude" | "claude-code" => {
-                        Some(("claude", vec!["mcp", "add", "traz", "--", "traz", "mcp"]))
-                    }
-                    "codex" | "openai-codex" => {
-                        Some(("codex", vec!["mcp", "add", "traz", "--", "traz", "mcp"]))
-                    }
-                    _ => None,
-                };
-
-                if let Some((cli, args)) = auto_cmd {
-                    let cli_available = std::process::Command::new(cli)
-                        .arg("--version")
-                        .output()
-                        .map(|o| o.status.success())
-                        .unwrap_or(false);
-
-                    if cli_available {
-                        let cmd_str = format!("{} {}", cli, args.join(" "));
-                        println!("  {GREEN}✓{RESET} {BOLD}{} CLI detected!{RESET}", cli);
-                        if confirm_prompt(&format!("  Run `{CYAN}{cmd_str}{RESET}` automatically?"))
-                        {
-                            match std::process::Command::new(cli).args(&args).status() {
-                                Ok(s) if s.success() => {
-                                    println!(
-                                        "  {GREEN}✓{RESET} {BOLD}traz successfully added to {}!{RESET} Restart {} to activate.",
-                                        cli, cli
-                                    );
-                                }
-                                Ok(_) => println!(
-                                    "  {YELLOW}⚠{RESET} Command ran but returned a non-zero exit code. Try manually."
-                                ),
-                                Err(e) => println!("  {MAGENTA}✗{RESET} Failed to run: {}", e),
-                            }
-                        }
-                        println!();
-                    }
-                }
-
-                // Inject token-optimized active sync rule into local project
-                let prompt = traz_integrations::adapters::active_sync_prompt();
                 let rule_file = match tool_lower.as_str() {
-                    "cursor" => Some(".cursorrules"),
-                    "claude" | "claude-code" => Some("CLAUDE.md"),
-                    "agy" | "antigravity" | "gemini" | "gemini-cli" => {
-                        if let Err(e) = std::fs::create_dir_all(".agents/rules") {
-                            eprintln!("Failed to create .agents/rules directory: {}", e);
-                        }
-
-                        // Install traz skill for Antigravity/Gemini
-                        if std::fs::create_dir_all(".agents/skills/traz-memory").is_ok() {
-                            let cwd = std::env::current_dir().unwrap_or_default();
-                            let path = cwd.join(".agents/skills/traz-memory/SKILL.md");
-                            let skill_content = traz_integrations::adapters::active_sync_skill();
-                            let _ = safe_write(&path, skill_content, false);
-                        }
-
-                        Some(".agents/rules/traz.md")
-                    }
+                    "git" | "shell" => None,
                     "aider" => Some("CONVENTIONS.md"),
                     "copilot" | "github-copilot" | "vscode" => {
-                        // GitHub Copilot uses this standard path for project-level instructions
-                        if let Err(e) = std::fs::create_dir_all(".github") {
-                            eprintln!("Failed to create .github directory: {}", e);
-                        }
                         Some(".github/copilot-instructions.md")
                     }
-                    "codex" | "openai-codex" | "opencode" => Some("AGENTS.md"),
                     "warp" => Some("Warp.md"),
-                    // Fallback for any other generic AI tool
                     _ => Some("AI_INSTRUCTIONS.md"),
                 };
-
                 if let Some(filename) = rule_file
                     && let Ok(cwd) = std::env::current_dir()
                 {
                     let path = cwd.join(filename);
                     let existing = std::fs::read_to_string(&path).unwrap_or_default();
                     if !existing.contains("traz_add") {
+                        let prompt = traz_integrations::adapters::active_sync_prompt();
                         let new_content = if existing.is_empty() {
                             format!("{}\n", prompt)
                         } else {
                             format!("{}\n\n{}\n", existing, prompt)
                         };
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
                         if safe_write(&path, &new_content, false).is_ok() {
-                            #[allow(non_snake_case, unused_variables)]
-                            let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) =
-                                display::get_colors();
-                            println!(
-                                "  {GREEN}✓{RESET} {BOLD}Active Sync Rule injected into {}!{RESET} (Token optimized)",
-                                filename
-                            );
+                            print_success(&format!("Added traz's rules to {filename}."));
                         }
                     }
-                }
-
-                // Special: Cursor doesn't have a CLI, write config file directly
-                if tool_lower == "cursor" {
-                    #[allow(non_snake_case, unused_variables)]
-                    let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) =
-                        display::get_colors();
-                    if let Some(home) = dirs::home_dir() {
-                        let cursor_dir = home.join(".cursor");
-                        let mcp_path = cursor_dir.join("mcp.json");
-
-                        // Read existing config or create new
-                        let existing: serde_json::Value = if mcp_path.exists() {
-                            std::fs::read_to_string(&mcp_path)
-                                .ok()
-                                .and_then(|s| serde_json::from_str(&s).ok())
-                                .unwrap_or_else(|| serde_json::json!({"mcpServers": {}}))
-                        } else {
-                            serde_json::json!({"mcpServers": {}})
-                        };
-
-                        let mut cursor_config = existing;
-                        cursor_config["mcpServers"]["traz"] = serde_json::json!({
-                            "command": "traz",
-                            "args": ["mcp"]
-                        });
-
-                        let json_str =
-                            serde_json::to_string_pretty(&cursor_config).unwrap_or_default();
-
-                        if confirm_prompt(&format!(
-                            "  Auto-configure Cursor by writing to {}?",
-                            mcp_path.display()
-                        )) {
-                            if let Err(e) = std::fs::create_dir_all(&cursor_dir) {
-                                println!("  {MAGENTA}✗{RESET} Could not create ~/.cursor/: {}", e);
-                            } else if let Err(e) = safe_write(&mcp_path, &json_str, false) {
-                                println!(
-                                    "  {MAGENTA}✗{RESET} Could not write {}: {}",
-                                    mcp_path.display(),
-                                    e
-                                );
-                            } else {
-                                println!(
-                                    "  {GREEN}✓{RESET} {BOLD}traz added to Cursor!{RESET} Restart Cursor to activate."
-                                );
-                            }
-                        }
-                        println!();
-                    }
-                }
-
-                // Special: OpenCode doesn't have a CLI, write config file directly
-                if tool_lower == "opencode" {
-                    #[allow(non_snake_case, unused_variables)]
-                    let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) =
-                        display::get_colors();
-                    if let Some(home) = dirs::home_dir() {
-                        let opencode_dir = if cfg!(windows) {
-                            std::env::var("APPDATA")
-                                .map(std::path::PathBuf::from)
-                                .unwrap_or_else(|_| home.join(".config").join("opencode"))
-                        } else {
-                            home.join(".config").join("opencode")
-                        };
-                        let mcp_path = opencode_dir.join("opencode.jsonc");
-
-                        // Helper: strip single-line // comments from JSONC before parsing
-                        // to avoid silently destroying user config that contains comments
-                        let strip_jsonc_comments = |s: &str| -> String {
-                            s.lines()
-                                .map(|line| {
-                                    // Simple comment stripping: remove // comments outside strings
-                                    // This handles the common case; full JSONC parsing would require a dedicated crate
-                                    let trimmed = line.trim_start();
-                                    if trimmed.starts_with("//") { "" } else { line }
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        };
-
-                        // Read existing config or create new
-                        let existing: serde_json::Value = if mcp_path.exists() {
-                            match std::fs::read_to_string(&mcp_path) {
-                                Ok(contents) => {
-                                    let stripped = strip_jsonc_comments(&contents);
-                                    match serde_json::from_str(&stripped) {
-                                        Ok(val) => val,
-                                        Err(e) => {
-                                            println!(
-                                                "  {YELLOW}⚠{RESET} Could not parse {}: {}. Will only add traz MCP config.",
-                                                mcp_path.display(),
-                                                e
-                                            );
-                                            serde_json::json!({"mcp": {}})
-                                        }
-                                    }
-                                }
-                                Err(_) => serde_json::json!({"mcp": {}}),
-                            }
-                        } else {
-                            let json_fallback = opencode_dir.join("opencode.json");
-                            if json_fallback.exists() {
-                                std::fs::read_to_string(&json_fallback)
-                                    .ok()
-                                    .and_then(|s| serde_json::from_str(&s).ok())
-                                    .unwrap_or_else(|| serde_json::json!({"mcp": {}}))
-                            } else {
-                                serde_json::json!({"mcp": {}})
-                            }
-                        };
-
-                        let mut opencode_config = existing;
-                        if !opencode_config.is_object() {
-                            opencode_config = serde_json::json!({"mcp": {}});
-                        } else if opencode_config.get("mcp").is_none() {
-                            opencode_config["mcp"] = serde_json::json!({});
-                        }
-                        opencode_config["mcp"]["traz"] = serde_json::json!({
-                            "type": "local",
-                            "command": ["traz", "mcp"],
-                            "enabled": true
-                        });
-
-                        let json_str =
-                            serde_json::to_string_pretty(&opencode_config).unwrap_or_default();
-
-                        if confirm_prompt(&format!(
-                            "  Auto-configure OpenCode by writing to {}?",
-                            mcp_path.display()
-                        )) {
-                            if let Err(e) = std::fs::create_dir_all(&opencode_dir) {
-                                println!(
-                                    "  {MAGENTA}✗{RESET} Could not create config directory: {}",
-                                    e
-                                );
-                            } else if let Err(e) = safe_write(&mcp_path, &json_str, false) {
-                                println!(
-                                    "  {MAGENTA}✗{RESET} Could not write {}: {}",
-                                    mcp_path.display(),
-                                    e
-                                );
-                            } else {
-                                println!(
-                                    "  {GREEN}✓{RESET} {BOLD}traz added to OpenCode!{RESET} Restart OpenCode to activate."
-                                );
-                            }
-                        }
-                        println!();
-                    }
-                }
-
-                // Special: Antigravity/Gemini workspace MCP configuration
-                if tool_lower == "agy"
-                    || tool_lower == "antigravity"
-                    || tool_lower == "gemini"
-                    || tool_lower == "gemini-cli"
-                {
-                    #[allow(non_snake_case, unused_variables)]
-                    let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) =
-                        display::get_colors();
-                    if let Ok(cwd) = std::env::current_dir() {
-                        let agents_dir = cwd.join(".agents");
-                        let mcp_path = agents_dir.join("mcp_config.json");
-
-                        // Read existing config or create new
-                        let existing: serde_json::Value = if mcp_path.exists() {
-                            std::fs::read_to_string(&mcp_path)
-                                .ok()
-                                .and_then(|s| serde_json::from_str(&s).ok())
-                                .unwrap_or_else(|| serde_json::json!({"mcpServers": {}}))
-                        } else {
-                            serde_json::json!({"mcpServers": {}})
-                        };
-
-                        let mut agy_config = existing;
-                        if !agy_config.is_object() {
-                            agy_config = serde_json::json!({"mcpServers": {}});
-                        } else if agy_config.get("mcpServers").is_none() {
-                            agy_config["mcpServers"] = serde_json::json!({});
-                        }
-
-                        agy_config["mcpServers"]["traz"] = serde_json::json!({
-                            "command": "traz",
-                            "args": ["mcp"]
-                        });
-
-                        let json_str =
-                            serde_json::to_string_pretty(&agy_config).unwrap_or_default();
-
-                        if confirm_prompt(&format!(
-                            "  Auto-configure Antigravity workspace by writing to {}?",
-                            mcp_path.display()
-                        )) {
-                            if let Err(e) = std::fs::create_dir_all(&agents_dir) {
-                                println!(
-                                    "  {MAGENTA}✗{RESET} Could not create .agents/ directory: {}",
-                                    e
-                                );
-                            } else if let Err(e) = safe_write(&mcp_path, &json_str, false) {
-                                println!(
-                                    "  {MAGENTA}✗{RESET} Could not write {}: {}",
-                                    mcp_path.display(),
-                                    e
-                                );
-                            } else {
-                                println!(
-                                    "  {GREEN}✓{RESET} {BOLD}traz added to Antigravity workspace config!{RESET} Restart your agy session to activate."
-                                );
-                            }
-                        }
-                        println!();
-                    }
-                }
-
-                if (tool_lower == "claude"
-                    || tool_lower == "claude-code"
-                    || tool_lower == "cursor"
-                    || tool_lower == "gemini"
-                    || tool_lower == "agy"
-                    || tool_lower == "antigravity"
-                    || tool_lower == "codex"
-                    || tool_lower == "openai-codex"
-                    || tool_lower == "opencode")
-                    && !traz_embeddings::is_embedding_model_downloaded()
-                {
-                    println!(
-                        "  {YELLOW}⚠️  [WARNING]{RESET} {BOLD}Embedding model is missing.{RESET} Semantic search will not work.\n   Run {CYAN}`traz init --with-embeddings`{RESET} to download the model.\n"
-                    );
                 }
             }
         }
@@ -1293,6 +1025,7 @@ async fn run_command(
                     }
 
                     print_doctor_backups(&database);
+                    print_doctor_capture();
                 }
                 Err(e) => {
                     println!(
@@ -1441,6 +1174,8 @@ async fn run_interactive() -> Result<()> {
                 run_command(
                     Commands::Log {
                         message,
+                        summary: None,
+                        files: None,
                         event_type: "decision".to_string(),
                         tool: "cli".to_string(),
                         diff: false,
@@ -1682,6 +1417,57 @@ fn safe_write(path: &std::path::Path, content: &str, append: bool) -> std::io::R
 }
 
 /// The backup lines of `traz doctor`.
+/// Report whether git commits and Claude Code turns are being recorded
+/// for the repository in the current directory.
+fn print_doctor_capture() {
+    #[allow(non_snake_case, unused_variables)]
+    let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
+    let Some(root) = traz_integrations::git::repo_root_of_cwd() else {
+        println!("     - Git Hooks:        {DIM}Not in a git repository{RESET}");
+        return;
+    };
+    let list = |items: &[(&str, bool)], on: bool| {
+        items
+            .iter()
+            .filter(|(_, i)| *i == on)
+            .map(|(n, _)| *n)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match traz_integrations::git::installed_hooks(&root) {
+        Ok(hooks) if hooks.iter().all(|(_, on)| *on) => {
+            println!(
+                "     - Git Hooks:        {GREEN}✓ {}{RESET}",
+                list(&hooks, true)
+            );
+        }
+        Ok(hooks) => println!(
+            "     - Git Hooks:        {YELLOW}⚠ Missing: {}{RESET}. Run `traz init` to install them.",
+            list(&hooks, false)
+        ),
+        Err(e) => println!("     - Git Hooks:        {MAGENTA}✗ {e:#}{RESET}"),
+    }
+    if let Some(err) = traz_integrations::git::last_hook_error(&root) {
+        println!("     - Last Hook Error:  {YELLOW}{err}{RESET} (see .git/traz-hooks.log)");
+    }
+    let claude = traz_integrations::claude_settings::installed_claude_hooks(&root);
+    if claude.iter().all(|(_, on)| *on) {
+        println!(
+            "     - Claude Code:      {GREEN}✓ Turns are recorded ({}){RESET}",
+            list(&claude, true)
+        );
+    } else if claude.iter().any(|(_, on)| *on) {
+        println!(
+            "     - Claude Code:      {YELLOW}⚠ Hooks missing: {}{RESET}. Run `traz setup claude`.",
+            list(&claude, false)
+        );
+    } else {
+        println!(
+            "     - Claude Code:      {DIM}Not recording turns. Run `traz setup claude` to add the hooks.{RESET}"
+        );
+    }
+}
+
 fn print_doctor_backups(db: &Db) {
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
@@ -1729,6 +1515,67 @@ fn confirm_default_no(prompt_msg: &str) -> bool {
 }
 
 /// Helper to prompt the user for a Yes/No confirmation interactively.
+/// Set up each of `tools` and print one line per tool saying what was
+/// done, with any step it could not do and what to do instead.
+fn setup_tools(env: &traz_integrations::setup::Env, tools: &[traz_integrations::setup::Tool]) {
+    use traz_integrations::setup::Outcome;
+    #[allow(non_snake_case, unused_variables)]
+    let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
+    println!();
+    let mut restart = Vec::new();
+    for &tool in tools {
+        let steps = traz_integrations::setup::setup(env, tool);
+        let mark = if steps
+            .iter()
+            .any(|s| matches!(s.outcome, Outcome::Failed(_)))
+        {
+            format!("{MAGENTA}✗{RESET}")
+        } else if steps
+            .iter()
+            .any(|s| matches!(s.outcome, Outcome::Manual(_)))
+        {
+            format!("{YELLOW}!{RESET}")
+        } else {
+            format!("{GREEN}✓{RESET}")
+        };
+        let parts: Vec<String> = steps
+            .iter()
+            .map(|s| match s.outcome {
+                Outcome::Done => format!("{} added", s.what),
+                Outcome::Unchanged => format!("{} {DIM}up to date{RESET}", s.what),
+                Outcome::Manual(_) => format!("{} {YELLOW}needs you{RESET}", s.what),
+                Outcome::Failed(_) => format!("{} {MAGENTA}failed{RESET}", s.what),
+            })
+            .collect();
+        println!(
+            "  {mark} {BOLD}{:<12}{RESET} {}",
+            tool.name(),
+            parts.join(", ")
+        );
+        for step in &steps {
+            if let Outcome::Manual(how) | Outcome::Failed(how) = &step.outcome {
+                for line in how.lines() {
+                    println!("      {DIM}{line}{RESET}");
+                }
+            }
+        }
+        if steps.iter().any(|s| s.outcome == Outcome::Done) {
+            restart.push(tool.name());
+        }
+    }
+    if !restart.is_empty() {
+        println!(
+            "\n    Restart {} so {} traz. Check everything any time with {CYAN}traz doctor{RESET}.",
+            restart.join(", "),
+            if restart.len() == 1 {
+                "it loads"
+            } else {
+                "they load"
+            }
+        );
+    }
+}
+
 fn confirm_prompt(prompt_msg: &str) -> bool {
     use std::io::Write;
     print!("{} [Y/n] ", prompt_msg);

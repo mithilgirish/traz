@@ -3,92 +3,235 @@ use std::path::Path;
 use std::process::Command;
 use traz_core::Event;
 
-/// Capture the latest git commit from the current working directory
-/// and return it as a traz `Event`.
-///
-/// Extracts the commit subject, body, author, branch, and list of modified files.
-pub fn capture_latest_commit() -> Result<Event> {
-    let log_output = Command::new("git")
-        .args(["log", "-1", "--pretty=format:%h|||%s|||%b|||%an"])
-        .output()
-        .context("Failed to execute `git log`. Is this a git repository?")?;
+/// Longest diff stored with a captured commit, in bytes. Bigger diffs are cut
+/// (with a note) so one generated file cannot bloat the database.
+pub const MAX_COMMIT_DIFF: usize = 200_000;
 
-    if !log_output.status.success() {
-        let stderr = String::from_utf8_lossy(&log_output.stderr);
-        anyhow::bail!("git log failed: {}", stderr.trim());
+/// Most commits one `traz capture --range` records (the newest ones).
+pub const MAX_RANGE_COMMITS: usize = 200;
+
+/// Most files stored with one event (the database's limit).
+const MAX_EVENT_FILES: usize = 100;
+
+/// Run git with `args` in `dir` (the current directory if `None`) and
+/// return its stdout.
+fn git_in(dir: Option<&Path>, args: &[&str]) -> Result<String> {
+    let mut cmd = Command::new("git");
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
     }
-
-    let log_str = String::from_utf8_lossy(&log_output.stdout);
-    let parts: Vec<&str> = log_str.splitn(4, "|||").collect();
-
-    let hash = parts.first().unwrap_or(&"").trim();
-    let subject = parts.get(1).unwrap_or(&"").trim().to_string();
-    let body = parts
-        .get(2)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let author = parts.get(3).map(|s| s.trim()).unwrap_or("unknown");
-
-    let title = if hash.is_empty() {
-        subject
-    } else {
-        format!("{} — {}", hash, subject)
-    };
-
-    // Get current branch
-    let branch = get_current_branch().unwrap_or_else(|_| "unknown".to_string());
-
-    // Build summary from body + author + branch
-    let summary = match body {
-        Some(b) => Some(format!("{}\n\nauthor: {}\nbranch: {}", b, author, branch)),
-        None => Some(format!("author: {}\nbranch: {}", author, branch)),
-    };
-
-    // Get modified files
-    let diff_output = Command::new("git")
-        .args(["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])
+    let out = cmd
+        .args(args)
         .output()
-        .context("Failed to execute `git diff-tree`")?;
+        .with_context(|| format!("Failed to run `git {}`. Is git installed?", args.join(" ")))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "`git {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
 
-    let files_str = String::from_utf8_lossy(&diff_output.stdout);
-    let files: Vec<String> = files_str
+/// Capture the latest git commit (`HEAD`) as a traz `Event`.
+pub fn capture_latest_commit() -> Result<Event> {
+    capture_commit("HEAD")
+}
+
+/// Capture commit `rev` as a traz `Event`: its subject and body, author,
+/// commit time, branch, changed files and diff (against its first parent,
+/// for merges).
+///
+/// Every field is fitted to the database's limits, so a large commit (many
+/// files, a long message, a huge diff) is recorded trimmed instead of being
+/// rejected.
+pub fn capture_commit(rev: &str) -> Result<Event> {
+    capture_commit_in(None, rev)
+}
+
+/// [`capture_commit`] in the repository at `dir`.
+pub fn capture_commit_in(dir: Option<&Path>, rev: &str) -> Result<Event> {
+    let git = |args: &[&str]| git_in(dir, args);
+    let rev_arg = format!("{rev}^{{commit}}");
+    let full = git(&["rev-parse", "--verify", "--quiet", &rev_arg])
+        .with_context(|| format!("No commit named `{rev}`"))?
+        .trim()
+        .to_string();
+    let info = git(&[
+        "log",
+        "-1",
+        "--no-color",
+        "--format=%h%x00%s%x00%an%x00%cI%x00%b",
+        &full,
+    ])?;
+    let mut parts = info.splitn(5, '\0');
+    let short = parts.next().unwrap_or_default().trim().to_string();
+    let subject = parts.next().unwrap_or_default().trim().to_string();
+    let author = parts.next().unwrap_or("unknown").trim().to_string();
+    let committed = parts.next().unwrap_or_default().trim().to_string();
+    let body = parts.next().unwrap_or_default().trim().to_string();
+
+    let branch = branch_scope_in(dir, "git")
+        .ok()
+        .and_then(|scope| scope.branch_name());
+    let co_authors: Vec<String> = body
         .lines()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter_map(|l| {
+            let (key, value) = l.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case("co-authored-by")
+                .then(|| value.trim().to_string())
+        })
         .collect();
 
-    let files_opt = if files.is_empty() { None } else { Some(files) };
+    // A merge's changes are what it brought into its first parent; any
+    // other commit is compared with its parent (or nothing, for the first).
+    let parents = git(&["rev-list", "--parents", "-n", "1", &full])?;
+    let first_parent = parents.split_whitespace().nth(1).map(str::to_owned);
+    let is_merge = parents.split_whitespace().count() > 2;
+    let changes = |extra: &[&str]| -> Result<String> {
+        match (&first_parent, is_merge) {
+            (Some(parent), true) => {
+                let mut args = vec!["diff", "--no-color"];
+                args.extend_from_slice(extra);
+                args.extend([parent.as_str(), full.as_str()]);
+                git(&args)
+            }
+            _ => {
+                let mut args = vec!["show", "--format=", "--no-color"];
+                args.extend_from_slice(extra);
+                args.push(&full);
+                git(&args)
+            }
+        }
+    };
 
-    // Get actual diff patch content
-    let patch_output = Command::new("git")
-        .args(["show", "--pretty=format:", "-U3", "HEAD"])
-        .output()
-        .ok();
-    let diff_patch = patch_output
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    let files: Vec<String> = changes(&["--name-only"])?
+        .lines()
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect();
 
+    let mut summary = String::new();
+    if !body.is_empty() {
+        summary.push_str(&body);
+        summary.push_str("\n\n");
+    }
+    summary.push_str(&format!("author: {author}"));
+    if let Some(ref b) = branch {
+        summary.push_str(&format!("\nbranch: {b}"));
+    }
+    let total_files = files.len();
+    let files: Vec<String> = files
+        .into_iter()
+        .take(MAX_EVENT_FILES)
+        .map(|f| crate::hooks::clamp_text(f, 480))
+        .collect();
+    if total_files > files.len() {
+        summary.push_str(&format!(
+            "\nfiles: {total_files} changed; the first {} are listed",
+            files.len()
+        ));
+    }
+
+    let title = if short.is_empty() {
+        subject
+    } else {
+        format!("{short} — {subject}")
+    };
     let mut event = Event::new(
         "git".to_string(),
         "commit".to_string(),
-        title,
-        summary,
-        files_opt,
+        crate::hooks::clamp_text(title, 480),
+        Some(crate::hooks::clamp_text(summary, 9_500)),
+        (!files.is_empty()).then_some(files),
         None,
     )
-    .with_branch(Some(branch.clone()))
+    .with_branch(branch.clone())
     .with_metadata(serde_json::json!({
-        "commit_hash": hash,
+        "commit": full,
+        "commit_hash": short,
         "branch": branch,
         "author": author,
+        "co_authors": co_authors,
     }));
-
-    if let Some(patch) = diff_patch {
-        event = event.with_diff(patch);
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(&committed) {
+        event.timestamp = at.with_timezone(&chrono::Utc);
     }
 
+    let patch = changes(&["-U3"]).unwrap_or_default();
+    let patch = patch.trim();
+    if !patch.is_empty() {
+        event = event.with_diff(crate::hooks::clamp_text(patch.to_string(), MAX_COMMIT_DIFF));
+    }
     Ok(event)
+}
+
+/// The commits in `range` (anything `git rev-list` accepts, such as
+/// `ORIG_HEAD..HEAD`), oldest first, without merge commits (their changes are
+/// in the commits they merge), at most [`MAX_RANGE_COMMITS`] (the newest).
+pub fn commits_in_range(range: &str) -> Result<Vec<String>> {
+    commits_in_range_in(None, range)
+}
+
+/// [`commits_in_range`] in the repository at `dir`.
+pub fn commits_in_range_in(dir: Option<&Path>, range: &str) -> Result<Vec<String>> {
+    let max = format!("--max-count={MAX_RANGE_COMMITS}");
+    let mut commits: Vec<String> = git_in(dir, &["rev-list", "--no-merges", &max, range, "--"])?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    commits.reverse();
+    Ok(commits)
+}
+
+/// The root of the git repository containing the current directory.
+pub fn repo_root_of_cwd() -> Option<std::path::PathBuf> {
+    git_in(None, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(|p| std::path::PathBuf::from(p.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// The branch checked out in the repository at `dir`, as stored in events.
+pub fn branch_name_in(dir: &Path) -> Option<String> {
+    branch_scope_in(Some(dir), "git")
+        .ok()
+        .and_then(|scope| scope.branch_name())
+}
+
+/// The uncommitted changes to `files` (relative to `root`) against `HEAD`,
+/// at most [`MAX_COMMIT_DIFF`] bytes, or `None` if there are none.
+pub fn diff_of_files(root: &Path, files: &[String]) -> Option<String> {
+    let mut args = vec!["diff", "HEAD", "--no-color", "--"];
+    args.extend(files.iter().map(String::as_str));
+    let diff = git_in(Some(root), &args).ok()?;
+    let diff = diff.trim();
+    (!diff.is_empty()).then(|| crate::hooks::clamp_text(diff.to_string(), MAX_COMMIT_DIFF))
+}
+
+/// Files with uncommitted changes (staged, unstaged or untracked), relative
+/// to the repository root.
+pub fn uncommitted_files() -> Result<Vec<String>> {
+    Ok(
+        git_in(None, &["status", "--porcelain", "--untracked-files=all"])?
+            .lines()
+            .filter_map(|l| l.get(3..))
+            .map(|p| {
+                p.rsplit(" -> ")
+                    .next()
+                    .unwrap_or(p)
+                    .trim_matches('"')
+                    .to_string()
+            })
+            .filter(|p| !p.is_empty())
+            .take(100)
+            .collect(),
+    )
 }
 
 /// Get uncommitted changes (staged and unstaged) in the repository as a diff patch.
@@ -298,92 +441,117 @@ fn inside_repository(start: &Path) -> std::result::Result<bool, BranchDetectionE
     Ok(false)
 }
 
-/// Generate a post-commit hook script that auto-captures commits.
-pub fn generate_post_commit_hook() -> String {
-    r#"#!/bin/sh
-# traz: auto-capture git commits as engineering events
-traz capture 2>/dev/null || true
-"#
-    .to_string()
-}
+/// The git hooks traz installs, in the order they are installed.
+pub const HOOK_NAMES: [&str; 4] = ["post-commit", "post-merge", "post-checkout", "pre-push"];
 
-/// Generate a post-checkout hook script that auto-captures branch switches.
-pub fn generate_post_checkout_hook() -> String {
-    r#"#!/bin/sh
-# traz: auto-capture branch switches as engineering events
-prev_ref="$1"
-new_ref="$2"
-flag="$3"
+/// The hook scripts earlier versions installed, recognised so an upgrade
+/// replaces them instead of adding a second copy.
+const LEGACY_HOOKS: [(&str, &str); 3] = [
+    ("post-commit", "traz capture 2>/dev/null || true"),
+    (
+        "post-checkout",
+        "traz: auto-capture branch switches as engineering events",
+    ),
+    (
+        "pre-push",
+        "traz: auto-capture git pushes as engineering events",
+    ),
+];
 
-current_branch=$(git branch --show-current)
-
-# Use jq to safely serialize JSON strings, preventing JSON injection via branch names
-if command -v jq >/dev/null 2>&1; then
-  metadata=$(jq -n --arg prev "$prev_ref" --arg new "$new_ref" --arg type "$flag" '{prev_ref: $prev, new_ref: $new, checkout_type: $type}')
-else
-  # Unsafe fallback
-  metadata="{\"prev_ref\":\"$prev_ref\",\"new_ref\":\"$new_ref\",\"checkout_type\":\"$flag\"}"
-fi
-
-traz add --tool git --event-type branch_switch \
-  --title "Switched to $current_branch" \
-  --summary "From $prev_ref to $new_ref" \
-  --metadata "$metadata" 2>/dev/null || true
-"#
-    .to_string()
-}
-
-/// Generate a pre-push hook script that auto-captures push events.
-pub fn generate_pre_push_hook() -> String {
-    r#"#!/bin/sh
-# traz: auto-capture git pushes as engineering events
-current_branch=$(git branch --show-current)
-# Strip any credentials embedded in the remote URL (https://user:token@host/...)
-# before it is stored in the traz database.
-remote_url=$(git remote get-url origin 2>/dev/null | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]*@#\1#' || echo "unknown")
-commits=$(git log "origin/$current_branch..HEAD" --oneline 2>/dev/null | head -10)
-
-traz add --tool git --event-type pre_push \
-  --title "Pre-push: $current_branch → ${remote_url:-unknown}" \
-  --summary "${commits:-No upstream branch or no new commits.}" 2>/dev/null || true
-"#
-    .to_string()
-}
-
-/// Helper function to safely write or append a git hook, ensuring it's executable.
-fn write_or_append_hook(hook_path: &Path, content: &str, marker: &str) -> Result<()> {
-    if hook_path.exists() {
-        let existing = std::fs::read_to_string(hook_path)?;
-        if existing.contains(marker) {
-            return Ok(()); // Already installed
-        }
-
-        let mut new_content = existing;
-        if !new_content.ends_with('\n') {
-            new_content.push('\n');
-        }
-
-        // Remove the shebang if appending to an existing hook
-        let lines: Vec<&str> = content.lines().collect();
-        let content_to_append = if lines.first().map(|l| l.starts_with("#!")).unwrap_or(false) {
-            lines[1..].join("\n")
-        } else {
-            content.to_string()
-        };
-
-        new_content.push_str(&content_to_append);
-        if !new_content.ends_with('\n') {
-            new_content.push('\n');
-        }
-        std::fs::write(hook_path, new_content)?;
+/// `path` quoted for a POSIX shell. On Windows the path uses forward
+/// slashes, which Git's shell understands.
+fn shell_quote(path: &Path) -> String {
+    let text = path.display().to_string();
+    let text = if cfg!(windows) {
+        text.replace('\\', "/")
     } else {
-        if let Some(parent) = hook_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(hook_path, content)?;
-    }
+        text
+    };
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
 
-    // Make executable on Unix
+/// The traz part of hook `name`, between markers so it can be found and
+/// replaced. It runs `traz_bin` (falling back to `traz` on the PATH, for
+/// when the binary moves), logs failures to `.git/traz-hooks.log`, and
+/// never fails the git command.
+pub fn hook_block(name: &str, traz_bin: &Path) -> String {
+    let action = match name {
+        "post-commit" => "run capture",
+        // After a pull or merge: record the commits it brought in (for
+        // example PRs merged on GitHub). Commits already recorded are skipped.
+        "post-merge" => {
+            "if git rev-parse -q --verify ORIG_HEAD >/dev/null; then\n  run capture --range ORIG_HEAD..HEAD\nfi"
+        }
+        // Only branch switches ($3 = 1) to a different commit or branch, not
+        // file checkouts.
+        "post-checkout" => {
+            "if [ \"$3\" = 1 ] && [ \"$1\" != \"$2\" ]; then\n  \
+             branch=$(git branch --show-current)\n  \
+             run add --tool git --event-type branch_switch \\\n    \
+             --title \"Switched to ${branch:-a detached HEAD}\" \\\n    \
+             --summary \"From $1 to $2\"\nfi"
+        }
+        "pre-push" => {
+            "branch=$(git branch --show-current)\n\
+             # Strip credentials embedded in the remote URL (https://user:token@host/...).\n\
+             remote=$(printf '%s' \"$2\" | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]*@#\\1#')\n\
+             commits=$(git log \"origin/$branch..HEAD\" --oneline 2>/dev/null | head -10)\n\
+             run add --tool git --event-type pre_push \\\n  \
+             --title \"Pushed $branch to ${remote:-$1}\" \\\n  \
+             --summary \"${commits:-No new commits, or no upstream branch.}\""
+        }
+        other => panic!("traz does not install a {other} hook"),
+    };
+    format!(
+        "# >>> traz {name} >>>\n\
+         # traz records this in your engineering timeline. Failures are logged\n\
+         # to .git/traz-hooks.log and never stop git.\n\
+         TRAZ={bin}; [ -x \"$TRAZ\" ] || TRAZ=traz\n\
+         run() {{\n  \
+           if ! out=$(\"$TRAZ\" \"$@\" 2>&1 >/dev/null); then\n    \
+             printf '%s {name}: %s\\n' \"$(date '+%Y-%m-%d %H:%M:%S')\" \"$out\" \\\n      \
+               >>\"$(git rev-parse --git-dir)/traz-hooks.log\"\n  \
+           fi\n\
+         }}\n\
+         {action}\n\
+         # <<< traz {name} <<<\n",
+        bin = shell_quote(traz_bin),
+    )
+}
+
+/// Write traz's block into hook file `hook_path`: replace an earlier traz
+/// block, replace a whole hook an older traz wrote, or else append to the
+/// existing hook (keeping what is there) or create it.
+fn write_hook(hook_path: &Path, name: &str, block: &str) -> Result<()> {
+    let begin = format!("# >>> traz {name} >>>");
+    let end = format!("# <<< traz {name} <<<");
+    let existing = std::fs::read_to_string(hook_path).unwrap_or_default();
+    let legacy = LEGACY_HOOKS
+        .iter()
+        .any(|(n, marker)| *n == name && existing.contains(marker))
+        && existing.lines().filter(|l| l.starts_with("#!")).count() <= 1
+        && existing.len() < 2_000
+        && !existing.contains(&begin);
+
+    let content = if let (Some(b), Some(e)) = (existing.find(&begin), existing.find(&end)) {
+        let after = e + end.len();
+        let after = after + usize::from(existing[after..].starts_with('\n'));
+        format!("{}{}{}", &existing[..b], block, &existing[after..])
+    } else if existing.trim().is_empty() || legacy {
+        format!("#!/bin/sh\n{block}")
+    } else {
+        let mut content = existing.clone();
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(block);
+        content
+    };
+
+    if let Some(parent) = hook_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(hook_path, content)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -391,93 +559,74 @@ fn write_or_append_hook(hook_path: &Path, content: &str, marker: &str) -> Result
         perms.set_mode(0o755);
         std::fs::set_permissions(hook_path, perms)?;
     }
-
     Ok(())
 }
 
-/// Install the post-commit hook in the current git repo.
-pub fn install_post_commit_hook(repo_path: &Path) -> Result<()> {
+/// The hooks directory of the repository at `repo_path` (respecting
+/// `core.hooksPath` and worktrees).
+pub fn hooks_dir(repo_path: &Path) -> Result<std::path::PathBuf> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--git-path", "hooks"])
+        .current_dir(repo_path)
+        .output()
+        .context("Failed to run `git rev-parse --git-path hooks`")?;
+    if !output.status.success() {
+        anyhow::bail!("Not a git repository: {}", repo_path.display());
+    }
+    let dir = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    Ok(if dir.is_absolute() {
+        dir
+    } else {
+        repo_path.join(dir)
+    })
+}
+
+/// Install hook `name` in the repository at `repo_path`, running `traz_bin`.
+pub fn install_hook(repo_path: &Path, name: &str, traz_bin: &Path) -> Result<std::path::PathBuf> {
+    let path = hooks_dir(repo_path)?.join(name);
+    write_hook(&path, name, &hook_block(name, traz_bin))?;
+    Ok(path)
+}
+
+/// Install every hook in [`HOOK_NAMES`]; returns their paths.
+pub fn install_hooks(repo_path: &Path, traz_bin: &Path) -> Result<Vec<std::path::PathBuf>> {
+    HOOK_NAMES
+        .iter()
+        .map(|name| install_hook(repo_path, name, traz_bin))
+        .collect()
+}
+
+/// Which of [`HOOK_NAMES`] are installed in the repository at `repo_path`.
+pub fn installed_hooks(repo_path: &Path) -> Result<Vec<(&'static str, bool)>> {
+    let dir = hooks_dir(repo_path)?;
+    Ok(HOOK_NAMES
+        .iter()
+        .map(|name| {
+            let text = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+            (*name, text.contains(&format!("# >>> traz {name} >>>")))
+        })
+        .collect())
+}
+
+/// The last line of the hook error log, if any hook has failed.
+pub fn last_hook_error(repo_path: &Path) -> Option<String> {
     let output = Command::new("git")
         .args(["rev-parse", "--git-dir"])
         .current_dir(repo_path)
         .output()
-        .context("Failed to run `git rev-parse --git-dir`")?;
-    if !output.status.success() {
-        anyhow::bail!("Not a git repository: {}", repo_path.display());
-    }
-
-    let git_dir_raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let git_dir = Path::new(&git_dir_raw);
-    let git_dir = if git_dir.is_absolute() {
-        git_dir.to_path_buf()
+        .ok()?;
+    let dir = std::path::PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let dir = if dir.is_absolute() {
+        dir
     } else {
-        repo_path.join(git_dir)
+        repo_path.join(dir)
     };
-
-    let hook_path = git_dir.join("hooks").join("post-commit");
-    write_or_append_hook(&hook_path, &generate_post_commit_hook(), "traz capture")
-}
-
-/// Install the post-checkout hook in the current git repo.
-pub fn install_post_checkout_hook(repo_path: &Path) -> Result<()> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .current_dir(repo_path)
-        .output()
-        .context("Failed to run `git rev-parse --git-dir`")?;
-    if !output.status.success() {
-        anyhow::bail!("Not a git repository: {}", repo_path.display());
-    }
-
-    let git_dir_raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let git_dir = Path::new(&git_dir_raw);
-    let git_dir = if git_dir.is_absolute() {
-        git_dir.to_path_buf()
-    } else {
-        repo_path.join(git_dir)
-    };
-
-    let hook_path = git_dir.join("hooks").join("post-checkout");
-    write_or_append_hook(
-        &hook_path,
-        &generate_post_checkout_hook(),
-        "traz add --tool git --event-type branch_switch",
-    )
-}
-
-/// Install the pre-push hook in the current git repo.
-pub fn install_pre_push_hook(repo_path: &Path) -> Result<()> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--git-dir"])
-        .current_dir(repo_path)
-        .output()
-        .context("Failed to run `git rev-parse --git-dir`")?;
-    if !output.status.success() {
-        anyhow::bail!("Not a git repository: {}", repo_path.display());
-    }
-
-    let git_dir_raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let git_dir = Path::new(&git_dir_raw);
-    let git_dir = if git_dir.is_absolute() {
-        git_dir.to_path_buf()
-    } else {
-        repo_path.join(git_dir)
-    };
-
-    let hook_path = git_dir.join("hooks").join("pre-push");
-    write_or_append_hook(
-        &hook_path,
-        &generate_pre_push_hook(),
-        "traz add --tool git --event-type pre_push",
-    )
-}
-
-/// Install all three hooks in the current git repo.
-pub fn install_hooks(repo_path: &Path) -> Result<()> {
-    install_post_commit_hook(repo_path)?;
-    install_post_checkout_hook(repo_path)?;
-    install_pre_push_hook(repo_path)?;
-    Ok(())
+    std::fs::read_to_string(dir.join("traz-hooks.log"))
+        .ok()?
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -487,20 +636,41 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn test_generate_hook_scripts() {
-        let post_commit = generate_post_commit_hook();
-        assert!(post_commit.contains("#!/bin/sh"));
-        assert!(post_commit.contains("traz capture"));
-
-        let post_checkout = generate_post_checkout_hook();
-        assert!(post_checkout.contains("#!/bin/sh"));
-        assert!(post_checkout.contains("traz add --tool git --event-type branch_switch"));
-
-        let pre_push = generate_pre_push_hook();
-        assert!(pre_push.contains("#!/bin/sh"));
-        assert!(pre_push.contains("traz add --tool git --event-type pre_push"));
+    fn hook_blocks_run_traz_by_path_log_failures_and_never_fail() {
+        let bin = Path::new("/opt/my tools/it's/traz");
+        for name in HOOK_NAMES {
+            let block = hook_block(name, bin);
+            assert!(
+                block.starts_with(&format!("# >>> traz {name} >>>\n")),
+                "{block}"
+            );
+            assert!(
+                block.ends_with(&format!("# <<< traz {name} <<<\n")),
+                "{block}"
+            );
+            assert!(
+                block.contains(r"TRAZ='/opt/my tools/it'\''s/traz'"),
+                "{block}"
+            );
+            assert!(block.contains("|| TRAZ=traz"), "falls back to the PATH");
+            assert!(block.contains("traz-hooks.log"), "failures are logged");
+            assert!(
+                !block.contains("2>/dev/null ||"),
+                "errors are not discarded"
+            );
+            assert!(!block.contains("exit 1"));
+        }
+        assert!(hook_block("post-commit", bin).contains("run capture\n"));
+        assert!(
+            hook_block("post-merge", bin).contains("run capture --range ORIG_HEAD..HEAD"),
+            "a pull records the commits it brings in"
+        );
+        assert!(
+            hook_block("post-checkout", bin).contains(r#"[ "$3" = 1 ]"#),
+            "file checkouts are not recorded"
+        );
         // Credentials embedded in remote URLs must be stripped before logging.
-        assert!(pre_push.contains("sed -E"));
+        assert!(hook_block("pre-push", bin).contains("sed -E"));
     }
 
     /// A fresh directory under the system temp dir, removed on drop.
@@ -659,67 +829,156 @@ mod tests {
 
     #[test]
     fn test_hook_installation_outside_git_repo_fails() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("traz_nogit_test_{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&temp_dir).unwrap();
-        let res = install_post_commit_hook(&temp_dir);
-        assert!(res.is_err());
-        assert!(!temp_dir.join("hooks").exists());
-        fs::remove_dir_all(&temp_dir).unwrap();
+        let dir = TempDir::new("nogit");
+        assert!(install_hook(&dir.0, "post-commit", Path::new("traz")).is_err());
+        assert!(!dir.0.join("hooks").exists());
+    }
+
+    /// A new git repository in a temp folder, with a committer identity.
+    fn repo() -> TempDir {
+        let dir = TempDir::new("git_repo");
+        run_git(&dir.0, &["init", "-q", "-b", "main"]);
+        run_git(&dir.0, &["config", "user.email", "dev@example.com"]);
+        run_git(&dir.0, &["config", "user.name", "Dev"]);
+        run_git(&dir.0, &["config", "commit.gpgsign", "false"]);
+        dir
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit(dir: &Path, file: &str, text: &str, message: &str) -> String {
+        fs::write(dir.join(file), text).unwrap();
+        run_git(dir, &["add", "-A"]);
+        run_git(dir, &["commit", "-q", "-m", message]);
+        run_git(dir, &["rev-parse", "HEAD"])
     }
 
     #[test]
-    fn test_hook_installation_in_temp_git_repo() {
-        // Create unique temp directory
-        let rand_id = uuid::Uuid::new_v4().to_string();
-        let temp_dir = std::env::temp_dir().join(format!("traz_git_test_{}", rand_id));
-        fs::create_dir_all(&temp_dir).unwrap();
+    fn installing_hooks_is_idempotent_keeps_other_hooks_and_upgrades_old_ones() {
+        let dir = repo();
+        let bin = Path::new("/usr/local/bin/traz");
+        let paths = install_hooks(&dir.0, bin).unwrap();
+        assert_eq!(paths.len(), HOOK_NAMES.len());
+        assert!(installed_hooks(&dir.0).unwrap().iter().all(|(_, on)| *on));
 
-        // Initialize git repository
-        let init_status = Command::new("git")
-            .arg("init")
-            .current_dir(&temp_dir)
-            .status()
-            .unwrap();
-        assert!(init_status.success());
+        let post_commit = dir.0.join(".git/hooks/post-commit");
+        let first = fs::read_to_string(&post_commit).unwrap();
+        assert!(first.starts_with("#!/bin/sh\n# >>> traz post-commit >>>"));
+        install_hooks(&dir.0, bin).unwrap();
+        assert_eq!(
+            fs::read_to_string(&post_commit).unwrap(),
+            first,
+            "no duplicate"
+        );
 
-        // Install hooks
-        let res = install_hooks(&temp_dir);
-        assert!(res.is_ok());
+        // A new binary path replaces the block rather than adding another.
+        install_hook(&dir.0, "post-commit", Path::new("/new/traz")).unwrap();
+        let moved = fs::read_to_string(&post_commit).unwrap();
+        assert_eq!(moved.matches("# >>> traz post-commit >>>").count(), 1);
+        assert!(moved.contains("TRAZ='/new/traz'"));
 
-        let hooks_dir = temp_dir.join(".git").join("hooks");
-        let post_commit_path = hooks_dir.join("post-commit");
-        let post_checkout_path = hooks_dir.join("post-checkout");
-        let pre_push_path = hooks_dir.join("pre-push");
+        // Someone else's hook is kept, with traz's block added after it.
+        fs::write(&post_commit, "#!/bin/sh\necho 'hello'\n").unwrap();
+        install_hook(&dir.0, "post-commit", bin).unwrap();
+        let appended = fs::read_to_string(&post_commit).unwrap();
+        assert!(appended.starts_with("#!/bin/sh\necho 'hello'\n# >>> traz post-commit >>>"));
 
-        assert!(post_commit_path.exists());
-        assert!(post_checkout_path.exists());
-        assert!(pre_push_path.exists());
+        // The hook an older traz wrote is replaced, not run twice.
+        fs::write(
+            &post_commit,
+            "#!/bin/sh\n# traz: auto-capture git commits as engineering events\ntraz capture 2>/dev/null || true\n",
+        )
+        .unwrap();
+        install_hook(&dir.0, "post-commit", bin).unwrap();
+        let upgraded = fs::read_to_string(&post_commit).unwrap();
+        assert!(!upgraded.contains("2>/dev/null || true"), "{upgraded}");
+        assert!(upgraded.contains("# >>> traz post-commit >>>"));
+    }
 
-        // Verify content
-        let post_commit_content = fs::read_to_string(&post_commit_path).unwrap();
-        assert!(post_commit_content.contains("traz capture"));
+    #[test]
+    fn a_captured_commit_has_its_files_diff_author_time_and_co_authors() {
+        let dir = repo();
+        commit(&dir.0, "a.txt", "one\n", "first");
+        let full = commit(
+            &dir.0,
+            "b.rs",
+            "fn main() {}\n",
+            "feat: add b\n\nWhy it was needed.\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+        );
+        let event = capture_commit_in(Some(&dir.0), "HEAD").unwrap();
+        assert_eq!(event.tool, "git");
+        assert_eq!(event.event_type, "commit");
+        assert!(event.title.ends_with(" — feat: add b"), "{}", event.title);
+        assert_eq!(event.files.as_deref(), Some(&["b.rs".to_string()][..]));
+        let summary = event.summary.unwrap();
+        assert!(summary.starts_with("Why it was needed."), "{summary}");
+        assert!(summary.contains("author: Dev"));
+        assert!(summary.contains("branch: main"));
+        assert!(event.diff.unwrap().contains("+fn main() {}"));
+        assert_eq!(event.branch_name.as_deref(), Some("main"));
+        let meta = event.metadata.unwrap();
+        assert_eq!(meta["commit"], full.as_str());
+        assert_eq!(meta["co_authors"][0], "Claude <noreply@anthropic.com>");
+        let committed = run_git(&dir.0, &["log", "-1", "--format=%cI"]);
+        assert_eq!(
+            event.timestamp,
+            chrono::DateTime::parse_from_rfc3339(&committed).unwrap()
+        );
+    }
 
-        // Test idempotency: installing again shouldn't duplicate or fail
-        let res_double = install_hooks(&temp_dir);
-        assert!(res_double.is_ok());
+    #[test]
+    fn large_commits_are_trimmed_to_fit_instead_of_rejected() {
+        let dir = repo();
+        for i in 0..130 {
+            fs::write(dir.0.join(format!("f{i}.txt")), "x\n").unwrap();
+        }
+        let long_subject = "s".repeat(700);
+        run_git(&dir.0, &["add", "-A"]);
+        run_git(&dir.0, &["commit", "-q", "-m", &long_subject]);
+        let event = capture_commit_in(Some(&dir.0), "HEAD").unwrap();
+        assert_eq!(event.files.as_ref().unwrap().len(), 100);
+        assert!(event.title.len() <= 480);
+        assert!(
+            event
+                .summary
+                .unwrap()
+                .contains("130 changed; the first 100 are listed")
+        );
+    }
 
-        // Verify the file content didn't duplicate the hook body
-        let post_commit_content_2 = fs::read_to_string(&post_commit_path).unwrap();
-        assert_eq!(post_commit_content, post_commit_content_2);
+    #[test]
+    fn a_range_lists_new_commits_oldest_first_without_merges() {
+        let dir = repo();
+        let base = commit(&dir.0, "a.txt", "1\n", "base");
+        run_git(&dir.0, &["checkout", "-q", "-b", "topic"]);
+        let t1 = commit(&dir.0, "t.txt", "1\n", "topic 1");
+        let t2 = commit(&dir.0, "t.txt", "2\n", "topic 2");
+        run_git(&dir.0, &["checkout", "-q", "main"]);
+        let m1 = commit(&dir.0, "m.txt", "1\n", "main 1");
+        run_git(&dir.0, &["merge", "-q", "--no-edit", "topic"]);
 
-        // Test appending: if a hook already exists with other commands, we should append
-        fs::remove_file(&post_commit_path).unwrap();
-        fs::write(&post_commit_path, "#!/bin/sh\necho 'hello'\n").unwrap();
-
-        let res_append = install_post_commit_hook(&temp_dir);
-        assert!(res_append.is_ok());
-
-        let appended_content = fs::read_to_string(&post_commit_path).unwrap();
-        assert!(appended_content.contains("echo 'hello'"));
-        assert!(appended_content.contains("traz capture"));
-
-        // Clean up
-        fs::remove_dir_all(&temp_dir).unwrap();
+        let range = format!("{base}..HEAD");
+        let mut got = commits_in_range_in(Some(&dir.0), &range).unwrap();
+        got.sort();
+        let mut want = vec![t1.clone(), t2.clone(), m1];
+        want.sort();
+        assert_eq!(got, want, "the merge commit itself is left out");
+        let ordered = commits_in_range_in(Some(&dir.0), &format!("{base}..topic")).unwrap();
+        assert_eq!(ordered, vec![t1, t2]);
+        // A merge commit captured on its own shows its first-parent diff.
+        let merge = capture_commit_in(Some(&dir.0), "HEAD").unwrap();
+        assert_eq!(merge.files.as_deref(), Some(&["t.txt".to_string()][..]));
     }
 }

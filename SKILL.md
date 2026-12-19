@@ -146,7 +146,7 @@ Run `traz help` for the full command list.
 
 ```bash
 traz init                    # Initialize traz in the current project
-traz init --hook             # Install git hooks for automatic capture
+traz init                    # Set up the project, git hooks and your AI tools
 traz init --with-embeddings  # Download the semantic search model
 traz setup <tool>            # Configure traz for a specific AI agent
 traz recent                  # Show recent events

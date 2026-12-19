@@ -2952,6 +2952,50 @@ mod timeline_reads {
     }
 
     #[tokio::test]
+    async fn commits_are_found_by_full_or_legacy_short_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        let commit = |meta: serde_json::Value| {
+            traz_core::Event::new("git".into(), "commit".into(), "c".into(), None, None, None)
+                .with_metadata(meta)
+        };
+        let new = db
+            .insert_event(&commit(
+                serde_json::json!({"commit": "abc123full", "commit_hash": "abc123f"}),
+            ))
+            .await
+            .unwrap();
+        let old = db
+            .insert_event(&commit(serde_json::json!({"commit_hash": "def4567"})))
+            .await
+            .unwrap();
+        // A non-commit event that mentions a hash is not a match.
+        let mut note =
+            traz_core::Event::new("cli".into(), "note".into(), "n".into(), None, None, None);
+        note = note.with_metadata(serde_json::json!({"commit_hash": "9999999"}));
+        db.insert_event(&note).await.unwrap();
+
+        assert_eq!(
+            db.find_commit_event("abc123full", "abc123f").await.unwrap(),
+            Some(new)
+        );
+        assert_eq!(
+            db.find_commit_event("def4567fullhash", "def4567")
+                .await
+                .unwrap(),
+            Some(old)
+        );
+        assert_eq!(
+            db.find_commit_event("9999999full", "9999999")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(db.find_commit_event("nope", "").await.unwrap(), None);
+        drop(db);
+    }
+
+    #[tokio::test]
     async fn data_version_changes_when_another_connection_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("traz.db");

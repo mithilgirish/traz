@@ -13,9 +13,12 @@ pub fn active_sync_prompt() -> &'static str {
     - Before touching core/architectural code: call `traz_context` for a project overview.\n\
     \n\
     ### WRITE (Do this after significant work)\n\
-    - After completing a feature, bug fix, refactor, or key decision: call `traz_add` ONCE.\n\
-    - Use the appropriate `event_type`: bug_fix | feature | decision | refactor | investigation | performance | security | config | note\n\
-    - Keep summaries concise (1–3 sentences). Include what changed and why. Do NOT log chitchat.\n\
+    - After completing a feature, bug fix, refactor, or key decision: call `traz_add` ONCE with:\n\
+      - `title`: one line under 100 characters saying what was done (\"Fix token refresh race\").\n\
+      - `summary`: 1–3 sentences on what changed and why, and anything the next person should know.\n\
+      - `files`: the files you changed.\n\
+    - Use the appropriate `type`: bug_fix | feature | decision | refactor | investigation | performance | security | config | note\n\
+    - Do NOT log chitchat, questions or routine steps.\n\
     \n\
     ### CHECKPOINT (Do this before risky operations)\n\
     - Before major refactors: call `traz_checkpoint` to mark a safe restore point.\n\
@@ -126,24 +129,20 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
         .to_string()),
 
         "git" => {
-            let post_commit = crate::git::generate_post_commit_hook();
-            let post_checkout = crate::git::generate_post_checkout_hook();
-            let pre_push = crate::git::generate_pre_push_hook();
+            let bin = std::env::current_exe().unwrap_or_else(|_| "traz".into());
+            let blocks: String = crate::git::HOOK_NAMES
+                .iter()
+                .map(|name| format!("{name}:\n{}\n", crate::git::hook_block(name, &bin)))
+                .collect();
             Ok(format!(
                 "Git Hooks Integration\n\
                  ─────────────────────\n\
-                 Run: traz init --hook\n\n\
-                 This installs three git hooks that automatically capture events.\n\n\
-                 1. Post-Commit Hook:\n\
-                 ───────────────────\n\
-                 {}\n\
-                 2. Post-Checkout Hook:\n\
-                 ─────────────────────\n\
-                 {}\n\
-                 3. Pre-Push Hook:\n\
-                 ────────────────\n\
-                 {}\n",
-                post_commit, post_checkout, pre_push
+                 `traz init` installs these hooks in a git repository (`traz init\n\
+                 --no-hooks` skips them). They record every commit, the commits a\n\
+                 pull brings in (for example PRs merged on GitHub), branch switches\n\
+                 and pushes. A failure never stops git; it is logged to\n\
+                 .git/traz-hooks.log and shown by `traz doctor`.\n\n\
+                 {blocks}"
             ))
         }
 

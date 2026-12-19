@@ -49,35 +49,30 @@ cd your-project
 traz init
 ```
 
-This creates a `.traz/` directory (already git-ignored) that stores your local timeline.
+This one command:
+
+1. Creates a `.traz/` directory (git-ignored) that stores your local timeline.
+2. Installs git hooks that record every commit, the commits a `git pull` brings in (PRs merged on GitHub included), branch switches and pushes.
+3. Finds your AI coding tools (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, OpenCode), asks once, and connects each to traz: the MCP server, the project rules its agent reads, and for Claude Code hooks that record every turn that edits files.
+
+```
+  ✓ Claude Code  MCP server added, work recording hooks added, CLAUDE.md added
+  ✓ Codex        MCP server added, AGENTS.md added
+  ✓ Cursor       MCP server added, .cursorrules added
+    Restart Claude Code, Codex, Cursor so they load traz.
+```
 
 ---
 
-## Step 3: Connect your AI tool
+## Step 3: Restart your AI tools
 
-Run the setup wizard for your AI coding tool:
+Restart them so they load traz, then check with:
 
 ```bash
-# For Claude Code
-traz setup claude
-
-# For Cursor
-traz setup cursor
-
-# For OpenCode
-traz setup opencode
-
-# For Gemini CLI
-traz setup gemini
-
-# For Antigravity (agy)
-traz setup agy
-
-# For OpenAI Codex CLI
-traz setup codex
+traz doctor
 ```
 
-This prints the exact config snippet and commands to connect `traz` as an MCP server.
+Running `traz init` again is safe: it repairs what is missing and changes nothing else. To set up one tool later, run `traz setup <tool>` (`claude`, `codex`, `cursor`, `agy`, `gemini` or `opencode`).
 
 ---
 

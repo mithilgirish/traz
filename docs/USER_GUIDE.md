@@ -19,6 +19,27 @@ Every event contains:
 
 ---
 
+## What Gets Recorded
+
+After `traz init`, these are recorded without you doing anything:
+
+| Source | Recorded as | What it holds |
+|---|---|---|
+| A commit (`git commit`) | `commit` by `git` | The commit message, author, branch, changed files and diff, at the commit's time |
+| A pull or merge (`git pull`) | One `commit` per new commit | The same, for every commit it brought in: PRs merged on GitHub appear after your next pull. A commit already recorded is skipped |
+| A Claude Code turn that edits files | `task` by `claude-code` | Your prompt as the title, Claude's final reply as the summary, the edited files and their diff. Turns that only answer questions are not recorded |
+| An agent calling `traz_add` | What the agent chose | The title, summary and files it passed (the project rules ask for all three) |
+| Branch switches and pushes | `branch_switch`, `pre_push` | Where you switched from and to; what was pushed |
+
+The git hooks never slow down or stop git: if traz fails, the error goes to `.git/traz-hooks.log` and `traz doctor` shows the last one. To record older commits (say, everything merged this week), run:
+
+```bash
+traz capture --range main~30..main   # commits already recorded are skipped
+traz capture --commit a1b2c3d        # one commit
+```
+
+---
+
 ## Configuration & Timelines
 
 By default, `traz` stores your global engineering timeline at `~/.local/share/traz/traz.db`.
@@ -75,8 +96,11 @@ traz backfill-embeddings
 ### Logging Context Manually
 While AI tools log events automatically via the MCP integration, you can also leave breadcrumbs for your future self (or your AI):
 ```bash
-traz log "I chose to use Redis for the caching layer instead of Memcached because we need data persistence."
+traz log "Use Redis for the cache" \
+  --summary "Memcached loses data on restart; we need persistence for sessions." \
+  --files src/cache.rs,config/redis.toml
 ```
+`--diff` attaches your uncommitted changes (and, without `--files`, lists the changed files).
 
 ### Rewinding a Branch
 To throw away everything recorded after an event on the branch you are on:
