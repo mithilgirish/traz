@@ -28,6 +28,9 @@ use crate::queries::helpers::MAX_SUMMARY_LEN;
 pub const DEFAULT_COMPRESS_DAYS: u32 = 14;
 /// Upper bound on the window, so the cutoff stays a valid date.
 pub const MAX_COMPRESS_DAYS: u32 = 36_500;
+/// Longest summary (or TUI note) a compress accepts, in bytes. The rest of
+/// the epoch's summary is kept for the digest of what it replaced.
+pub const MAX_COMPRESS_SUMMARY: usize = MAX_SUMMARY_LEN / 2;
 
 /// Events older than the cutoff (`?1`), except earlier epochs.
 const OLDER_THAN_CUTOFF: &str = "datetime(timestamp) < datetime(?1) AND type != 'epoch'";
@@ -57,7 +60,8 @@ impl CompressPreview {
         &self.event_ids
     }
 
-    /// Timestamps of the oldest and newest event that will be removed.
+    /// Times of the oldest and newest event that will be removed, in UTC
+    /// (`YYYY-MM-DD HH:MM:SS`).
     pub fn time_range(&self) -> Option<(&str, &str)> {
         Some((self.oldest.as_deref()?, self.newest.as_deref()?))
     }
@@ -69,12 +73,18 @@ pub struct CompressOutcome {
     pub compressed_events: u64,
     /// The new epoch event, or `None` if nothing was old enough.
     pub epoch_event_id: Option<i64>,
+    /// The backup taken first, or `None` if nothing was compressed or
+    /// automatic backups are off.
+    pub backup: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompressError {
     /// The summary is empty or only whitespace.
     EmptySummary,
+    SummaryTooLong {
+        len: usize,
+    },
     InvalidWindow {
         days: u32,
     },
@@ -93,6 +103,12 @@ impl fmt::Display for CompressError {
                 "The compress summary is empty; nothing was compressed. Describe the work \
                  being compressed: it replaces those events"
             ),
+            Self::SummaryTooLong { len } => write!(
+                f,
+                "The compress summary is {len} bytes; at most {MAX_COMPRESS_SUMMARY} are \
+                 allowed, so the epoch has room to list the events it replaces. Nothing was \
+                 compressed"
+            ),
             Self::InvalidWindow { days } => write!(
                 f,
                 "Cannot compress events older than {days} days: the window must be at most \
@@ -100,9 +116,9 @@ impl fmt::Display for CompressError {
             ),
             Self::SelectionChanged { previewed, now } => write!(
                 f,
-                "Memory changed while the compress was waiting for confirmation ({previewed} \
-                 event(s) to compress then, {now} now); nothing was compressed. Review the new \
-                 count and confirm again"
+                "Memory changed while the compress was waiting for confirmation, so it would \
+                 no longer compress the events shown ({previewed} then, {now} now, not all the \
+                 same ones); nothing was compressed. Review and confirm again"
             ),
         }
     }
@@ -135,8 +151,9 @@ impl Db {
         let mut rows = self
             .conn
             .query(
+                // datetime() reports in UTC whatever offset was stored.
                 &format!(
-                    "SELECT id, timestamp FROM events WHERE {OLDER_THAN_CUTOFF} \
+                    "SELECT id, datetime(timestamp) FROM events WHERE {OLDER_THAN_CUTOFF} \
                      ORDER BY datetime(timestamp), id"
                 ),
                 [cutoff.as_str()],
@@ -171,7 +188,10 @@ impl Db {
         preview: &CompressPreview,
         note: Option<&str>,
     ) -> Result<CompressOutcome> {
-        let note = note.map(str::trim).filter(|n| !n.is_empty());
+        let note = match note.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(note) => Some(checked_summary(note)?),
+            None => None,
+        };
         self.compress(
             preview.older_than_days,
             &preview.cutoff,
@@ -227,17 +247,18 @@ impl Db {
             return Ok(CompressOutcome {
                 compressed_events: 0,
                 epoch_event_id: None,
+                backup: None,
             });
         }
 
-        let digest = digest(tx, cutoff, doomed.len()).await?;
-        let summary = match note {
-            Some(note) => format!("{note}\n\n{digest}"),
-            None => digest,
-        };
-        let summary = truncate(&summary, MAX_SUMMARY_LEN);
+        // The note is capped at MAX_COMPRESS_SUMMARY, so the digest always
+        // has room for at least its header and "and N more" line.
+        let prefix = note.map(|n| format!("{n}\n\n")).unwrap_or_default();
+        let digest = digest(tx, cutoff, doomed.len(), MAX_SUMMARY_LEN - prefix.len()).await?;
+        // A safety net only: the budget above already fits.
+        let summary = truncate(&format!("{prefix}{digest}"), MAX_SUMMARY_LEN);
 
-        self.backup_before_delete("compress").await?;
+        let backup = self.backup_before_delete("compress").await?.map(|b| b.path);
         let (deleted, _relinked) =
             relink_and_delete(tx, &doomed, OLDER_THAN_CUTOFF, &params).await?;
 
@@ -263,6 +284,7 @@ impl Db {
         Ok(CompressOutcome {
             compressed_events: deleted,
             epoch_event_id: Some(tx.last_insert_rowid()),
+            backup,
         })
     }
 }
@@ -281,47 +303,59 @@ fn checked_summary(summary: &str) -> Result<&str> {
     if summary.is_empty() {
         return Err(CompressError::EmptySummary.into());
     }
+    if summary.len() > MAX_COMPRESS_SUMMARY {
+        return Err(CompressError::SummaryTooLong { len: summary.len() }.into());
+    }
     Ok(summary)
 }
 
-/// A list of the events being compressed, oldest first: one line each, up
-/// to what fits in a summary, then how many more there were.
-async fn digest(tx: &libsql::Transaction, cutoff: &str, total: usize) -> Result<String> {
+/// Room kept for the "… and N more" line at the end of a digest.
+const MORE_LINE_RESERVE: usize = 128;
+
+/// A list of the events being compressed, oldest first: one line each, as
+/// many as fit in `budget` bytes, then how many more there were.
+///
+/// Dates are UTC (`date()` normalises any stored offset), and line breaks in
+/// titles become spaces so each event stays on one line. Rows past the
+/// budget are not read.
+async fn digest(
+    tx: &libsql::Transaction,
+    cutoff: &str,
+    total: usize,
+    budget: usize,
+) -> Result<String> {
     let mut rows = tx
         .query(
             &format!(
-                "SELECT timestamp, type, title, tool, branch_name FROM events \
+                "SELECT date(timestamp), type, title, tool, branch_name FROM events \
                  WHERE {OLDER_THAN_CUTOFF} ORDER BY datetime(timestamp), id"
             ),
             [cutoff],
         )
         .await?;
-    let mut lines = Vec::new();
+    let one_line = |s: String| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
+    let budget = budget.saturating_sub(MORE_LINE_RESERVE);
+    let mut digest = format!("Compressed {total} event(s):");
+    let mut listed = 0;
     while let Some(row) = rows.next().await? {
-        let timestamp: String = row.get(0)?;
-        let event_type: String = row.get(1)?;
-        let title: String = row.get(2)?;
-        let tool: String = row.get(3)?;
-        let branch: Option<String> = row.get(4)?;
-        let date = timestamp.get(..10).unwrap_or(&timestamp);
-        let place = match branch {
-            Some(branch) => format!("{tool}, {branch}"),
+        let date: String = row.get(0)?;
+        let event_type = one_line(row.get(1)?);
+        let title = one_line(row.get(2)?);
+        let tool = one_line(row.get(3)?);
+        let place = match row.get::<Option<String>>(4)? {
+            Some(branch) => format!("{tool}, {}", one_line(branch)),
             None => tool,
         };
-        lines.push(format!("- {date} [{event_type}] {title} ({place})"));
-    }
-
-    let header = format!("Compressed {total} event(s):");
-    // Room for the header, the caller's note and the "more" line.
-    let budget = MAX_SUMMARY_LEN / 2;
-    let mut digest = header;
-    let mut listed = 0;
-    for line in &lines {
-        if digest.len() + line.len() + 1 > budget {
+        let line = format!("- {date} [{event_type}] {title} ({place})");
+        if digest.len() + 1 + line.len() > budget {
             break;
         }
         digest.push('\n');
-        digest.push_str(line);
+        digest.push_str(&line);
         listed += 1;
     }
     if listed < total {

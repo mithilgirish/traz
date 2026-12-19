@@ -937,7 +937,7 @@ fn compress_message(
     message.push((summary, Style::default().fg(theme.blue)));
     if dialog.editing_note {
         message.push((
-            "Type your summary; it goes above the list. [Enter] done".to_string(),
+            "Type your summary; it goes above the list. [Esc] done".to_string(),
             muted,
         ));
     } else {
@@ -1248,7 +1248,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             AppMode::Detail(_) => "j/k Scroll  •  Esc List  •  d Diff  •  u Undo  •  r Rewind",
             AppMode::Diff(_) => "j/k Scroll  •  Esc Detail",
             AppMode::Confirm(ConfirmAction::Compress(ref d)) if d.editing_note => {
-                "Type your summary  •  Enter Done"
+                "Type your summary  •  Esc Done"
             }
             AppMode::Confirm(ConfirmAction::Compress(_)) => {
                 "y Confirm  •  ←/→ Age  •  e Summary  •  n/Esc Cancel"
@@ -1481,7 +1481,7 @@ mod tests {
             24,
         ));
         assert!(text.contains("Yoursummary:mynote▏"), "{text}");
-        assert!(text.contains("[Enter]done"), "{text}");
+        assert!(text.contains("[Esc]done"), "{text}");
         assert!(!text.contains("[y]confirm"), "{text}");
     }
 

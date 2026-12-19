@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::cmp::min;
 
 use traz_db::RewindScope;
@@ -104,8 +104,43 @@ async fn request_compress(app: &mut App, days: u32, note: String, return_to: App
     }
 }
 
+/// Append `text` to a compress note, as one line and within
+/// [`MAX_COMPRESS_NOTE`] characters.
+fn push_note(note: &mut String, text: &str) {
+    for c in text.chars() {
+        if note.chars().count() >= MAX_COMPRESS_NOTE {
+            break;
+        }
+        // Line breaks (a pasted paragraph) become spaces; other control
+        // characters are dropped.
+        match c {
+            '\n' | '\r' | '\t' => {
+                if !note.ends_with(' ') && !note.is_empty() {
+                    note.push(' ');
+                }
+            }
+            c if c.is_control() => {}
+            c => note.push(c),
+        }
+    }
+}
+
+/// Pasted text (terminals with bracketed paste deliver it in one piece).
+/// Only the compress note takes it; elsewhere a paste is ignored rather than
+/// being read as a burst of commands.
+pub fn handle_paste(app: &mut App, text: &str) {
+    if let AppMode::Confirm(ConfirmAction::Compress(dialog)) = &mut app.mode
+        && dialog.editing_note
+    {
+        push_note(&mut dialog.note, text);
+    }
+}
+
 /// Keys in the compress dialog. While the note is being edited, typing goes
-/// into it (so `y` and `n` are letters, not answers).
+/// into it (so `y` and `n` are letters, not answers), and only Esc finishes
+/// it: where a terminal sends a paste as keystrokes, a pasted newline arrives
+/// as Enter, and treating that as "done" would let the rest of the paste
+/// (say "yes") confirm the compress.
 async fn handle_compress_key(
     app: &mut App,
     key: KeyEvent,
@@ -113,12 +148,18 @@ async fn handle_compress_key(
 ) -> anyhow::Result<()> {
     if dialog.editing_note {
         match key.code {
-            KeyCode::Enter | KeyCode::Esc => dialog.editing_note = false,
+            KeyCode::Esc => dialog.editing_note = false,
+            KeyCode::Enter => push_note(&mut dialog.note, "\n"),
             KeyCode::Backspace => {
                 dialog.note.pop();
             }
-            KeyCode::Char(c) if dialog.note.chars().count() < MAX_COMPRESS_NOTE => {
-                dialog.note.push(c);
+            // Ctrl/Alt chords are shortcuts, not text.
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                push_note(&mut dialog.note, &c.to_string());
             }
             _ => {}
         }
@@ -139,7 +180,8 @@ async fn handle_compress_key(
         KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
             app.mode = app.previous_mode.clone().unwrap_or(AppMode::List);
         }
-        KeyCode::Char('e') => {
+        // With nothing to compress there is no summary to write.
+        KeyCode::Char('e') if dialog.preview.event_count() > 0 => {
             dialog.editing_note = true;
             app.mode = AppMode::Confirm(ConfirmAction::Compress(dialog));
         }
@@ -975,7 +1017,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(compress_state(&app).note, "Login yak shaving, now don");
-        handle_input(&mut app, press(KeyCode::Enter)).await.unwrap();
+        handle_input(&mut app, press(KeyCode::Esc)).await.unwrap();
         assert!(!compress_state(&app).editing_note);
 
         handle_input(&mut app, press(KeyCode::Char('y')))
@@ -1038,7 +1080,7 @@ mod tests {
             .await
             .unwrap();
         type_text(&mut app, "kept").await;
-        handle_input(&mut app, press(KeyCode::Enter)).await.unwrap();
+        handle_input(&mut app, press(KeyCode::Esc)).await.unwrap();
 
         // 14 -> 30 -> 60: the 30-day-old events are no longer old enough.
         handle_input(&mut app, press(KeyCode::Right)).await.unwrap();
@@ -1123,5 +1165,80 @@ mod tests {
             .unwrap();
         assert_eq!(app.mode, AppMode::List);
         assert_eq!(app.db.get_all_events().await.unwrap().len(), 2);
+    }
+
+    /// Review of #55, P2: a paste that a terminal delivers as keystrokes
+    /// (newline = Enter) must not end the note and let "yes" confirm.
+    #[tokio::test]
+    async fn pasted_keystrokes_cannot_confirm_the_compress() {
+        let (_dir, mut app) = app_with_old_events(2).await;
+        handle_input(&mut app, press(KeyCode::Char('c')))
+            .await
+            .unwrap();
+        handle_input(&mut app, press(KeyCode::Char('e')))
+            .await
+            .unwrap();
+        type_text(&mut app, "Auth work").await;
+        handle_input(&mut app, press(KeyCode::Enter)).await.unwrap();
+        type_text(&mut app, "fixed tokens, yes").await;
+
+        let dialog = compress_state(&app);
+        assert!(dialog.editing_note, "still typing");
+        assert_eq!(dialog.note, "Auth work fixed tokens, yes");
+        assert_eq!(
+            app.db.get_all_events().await.unwrap().len(),
+            3,
+            "nothing compressed"
+        );
+    }
+
+    /// Bracketed paste arrives in one piece; line breaks become spaces, and
+    /// outside the note a paste does nothing.
+    #[tokio::test]
+    async fn pastes_go_into_the_note_only() {
+        let (_dir, mut app) = app_with_old_events(1).await;
+        handle_paste(&mut app, "y");
+        assert_eq!(app.mode, AppMode::List, "a paste is not a command");
+
+        handle_input(&mut app, press(KeyCode::Char('c')))
+            .await
+            .unwrap();
+        handle_paste(&mut app, "ignored while not typing");
+        assert_eq!(compress_state(&app).note, "");
+        handle_input(&mut app, press(KeyCode::Char('e')))
+            .await
+            .unwrap();
+        handle_paste(&mut app, "line one\r\nline two\n\nyes\u{7}");
+        assert_eq!(compress_state(&app).note, "line one line two yes");
+
+        handle_paste(&mut app, &"x".repeat(2 * MAX_COMPRESS_NOTE));
+        assert_eq!(compress_state(&app).note.chars().count(), MAX_COMPRESS_NOTE);
+    }
+
+    #[tokio::test]
+    async fn control_chords_are_not_typed_into_the_note() {
+        let (_dir, mut app) = app_with_old_events(1).await;
+        handle_input(&mut app, press(KeyCode::Char('c')))
+            .await
+            .unwrap();
+        handle_input(&mut app, press(KeyCode::Char('e')))
+            .await
+            .unwrap();
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        handle_input(&mut app, ctrl_y).await.unwrap();
+        type_text(&mut app, "ok").await;
+        assert_eq!(compress_state(&app).note, "ok");
+    }
+
+    #[tokio::test]
+    async fn nothing_to_compress_means_no_note_to_write() {
+        let (_dir, mut app) = app_with_old_events(0).await;
+        handle_input(&mut app, press(KeyCode::Char('c')))
+            .await
+            .unwrap();
+        handle_input(&mut app, press(KeyCode::Char('e')))
+            .await
+            .unwrap();
+        assert!(!compress_state(&app).editing_note);
     }
 }

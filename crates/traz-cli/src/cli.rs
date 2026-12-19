@@ -194,13 +194,14 @@ pub enum Commands {
     /// Replaces every event older than --days, on every branch and from every
     /// tool (earlier epochs excepted), with one epoch event. Its summary is
     /// --summary followed by a list of the events it replaced. A backup is
-    /// taken first; `traz restore` brings the events back.
+    /// taken first; restoring it with `traz restore` brings the events back
+    /// (a restore replaces the whole database).
     Compress {
         /// Number of days old an event must be to be compressed (at most 36500)
         #[arg(short, long, default_value_t = 14)]
         days: u32,
 
-        /// What the compressed work was (must not be empty)
+        /// What the compressed work was (not empty, at most 5000 bytes)
         #[arg(short, long)]
         summary: String,
     },

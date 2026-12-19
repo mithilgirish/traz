@@ -273,7 +273,8 @@ async fn every_delete_path_backs_up_first() {
         Some(chrono::Utc::now() - chrono::Duration::days(30)),
     );
     db.insert_event(&old).await.unwrap();
-    db.compress_events(14, "old work").await.unwrap();
+    let compressed = db.compress_events(14, "old work").await.unwrap();
+    assert!(compressed.backup.as_ref().is_some_and(|p| p.exists()));
 
     // Six backups were taken; retention (5) has removed the first, from
     // the single delete.

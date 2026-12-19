@@ -25,12 +25,17 @@ impl RawModeGuard {
 
         let mut stdout = std::io::stdout();
         crossterm::execute!(stdout, crossterm::terminal::EnterAlternateScreen)?;
+        // Pasted text then arrives as one Event::Paste instead of keystrokes,
+        // so a pasted newline or "y" cannot answer a dialog. Not every
+        // terminal supports it (the input handlers cope either way).
+        let _ = crossterm::execute!(stdout, crossterm::event::EnableBracketedPaste);
         Ok(RawModeGuard)
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
         let _ = crossterm::terminal::disable_raw_mode();
         let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen);
     }
@@ -94,12 +99,17 @@ pub async fn run(db_path: PathBuf) -> Result<()> {
             draw(f, &mut app);
         })?;
 
-        if crossterm::event::poll(std::time::Duration::from_millis(50))?
-            && let crossterm::event::Event::Key(key) = crossterm::event::read()?
-            && key.kind != crossterm::event::KeyEventKind::Release
-            && handle_input(&mut app, key).await?
-        {
-            break;
+        if crossterm::event::poll(std::time::Duration::from_millis(50))? {
+            match crossterm::event::read()? {
+                crossterm::event::Event::Key(key)
+                    if key.kind != crossterm::event::KeyEventKind::Release
+                        && handle_input(&mut app, key).await? =>
+                {
+                    break;
+                }
+                crossterm::event::Event::Paste(text) => input::handle_paste(&mut app, &text),
+                _ => {}
+            }
         }
     }
 

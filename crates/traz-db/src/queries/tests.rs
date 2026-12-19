@@ -2604,7 +2604,7 @@ mod tests {
     mod compress {
         use super::*;
         use crate::queries::helpers::MAX_SUMMARY_LEN;
-        use crate::{CompressError, MAX_COMPRESS_DAYS};
+        use crate::{CompressError, MAX_COMPRESS_DAYS, MAX_COMPRESS_SUMMARY};
 
         async fn old(db: &Db, title: &str, days: i64, branch: Option<&str>) -> i64 {
             let mut event = sample_event("claude-code", "bug_fix", title)
@@ -2799,40 +2799,116 @@ mod tests {
             assert_eq!(child.parent_event_id, None, "no dangling parent");
         }
 
-        #[tokio::test]
-        async fn a_huge_compress_keeps_the_summary_within_the_limit() {
-            let db = test_db().await;
-            let long_title = "x".repeat(400);
-            for i in 0..60 {
-                old(&db, &format!("{i} {long_title}"), 30, None).await;
-            }
-            let note = "n".repeat(MAX_SUMMARY_LEN);
-            let outcome = db.compress_events(14, &note).await.unwrap();
-            assert_eq!(outcome.compressed_events, 60);
-            let summary = db
-                .get_event(outcome.epoch_event_id.unwrap())
+        async fn epoch_summary(db: &Db, outcome: &crate::CompressOutcome) -> String {
+            db.get_event(outcome.epoch_event_id.unwrap())
                 .await
                 .unwrap()
                 .unwrap()
                 .summary
-                .unwrap();
-            assert!(summary.len() <= MAX_SUMMARY_LEN, "{}", summary.len());
+                .unwrap()
+        }
 
-            // Without a huge note, the digest says how many it could not list.
-            let db = test_db().await;
-            for i in 0..60 {
-                old(&db, &format!("{i} {long_title}"), 30, None).await;
+        /// Review of #55, P2: a long summary used to be cut mid-line, losing
+        /// the digest (or, past the limit, the caller's own text).
+        #[tokio::test]
+        async fn long_summaries_keep_the_digest_and_its_more_line() {
+            let long_title = "x".repeat(400);
+            for note_len in [0, 2_000, MAX_COMPRESS_SUMMARY] {
+                let db = test_db().await;
+                for i in 0..60 {
+                    old(&db, &format!("{i} {long_title}"), 30, None).await;
+                }
+                let note = "n".repeat(note_len);
+                let outcome = if note.is_empty() {
+                    let preview = db.preview_compress(14).await.unwrap();
+                    db.compress_previewed(&preview, None).await.unwrap()
+                } else {
+                    db.compress_events(14, &note).await.unwrap()
+                };
+                assert_eq!(outcome.compressed_events, 60);
+                let summary = epoch_summary(&db, &outcome).await;
+                assert!(
+                    summary.len() <= MAX_SUMMARY_LEN,
+                    "{note_len}: {}",
+                    summary.len()
+                );
+                assert!(summary.starts_with(&note), "the caller's text is whole");
+                assert!(
+                    summary.contains("Compressed 60 event(s):\n- "),
+                    "{note_len}"
+                );
+                assert!(
+                    summary.ends_with("more (the backup taken before compressing has them all)"),
+                    "{note_len}: ...{}",
+                    &summary[summary.len().saturating_sub(80)..]
+                );
+                // No line is cut in half.
+                for line in summary.lines().filter(|l| l.starts_with("- ")) {
+                    assert!(line.ends_with("(claude-code)"), "{line}");
+                }
             }
-            let outcome = db.compress_events(14, "many").await.unwrap();
-            let summary = db
-                .get_event(outcome.epoch_event_id.unwrap())
-                .await
-                .unwrap()
-                .unwrap()
-                .summary
+        }
+
+        #[tokio::test]
+        async fn summaries_over_the_cap_are_refused() {
+            let db = test_db().await;
+            let a = old(&db, "a", 30, None).await;
+            let too_long = "n".repeat(MAX_COMPRESS_SUMMARY + 1);
+            let err = db.compress_events(14, &too_long).await.unwrap_err();
+            assert!(matches!(
+                err.downcast_ref(),
+                Some(CompressError::SummaryTooLong { .. })
+            ));
+            let preview = db.preview_compress(14).await.unwrap();
+            assert!(
+                db.compress_previewed(&preview, Some(&too_long))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(ids(&db).await, vec![a]);
+        }
+
+        /// Dates are UTC whatever offset an event was stored with, and a
+        /// title with line breaks stays on one line.
+        #[tokio::test]
+        async fn digest_dates_are_utc_and_one_line_per_event() {
+            let db = test_db().await;
+            let id = old(&db, "Line one\nline two", 30, None).await;
+            // 20:40 UTC, stored as 01:40 the next day at +05:00.
+            let utc = (chrono::Utc::now() - chrono::Duration::days(30))
+                .date_naive()
+                .and_hms_opt(20, 40, 0)
                 .unwrap();
-            assert!(summary.contains("more (the backup taken before compressing has them all)"));
-            assert!(summary.len() <= MAX_SUMMARY_LEN);
+            let local = (utc + chrono::Duration::hours(5)).format("%Y-%m-%dT%H:%M:%S+05:00");
+            db.conn
+                .execute(
+                    "UPDATE events SET timestamp = ?1 WHERE id = ?2",
+                    libsql::params![local.to_string(), id],
+                )
+                .await
+                .unwrap();
+
+            let preview = db.preview_compress(14).await.unwrap();
+            let day = utc.format("%Y-%m-%d").to_string();
+            assert_eq!(preview.time_range().unwrap().0, format!("{day} 20:40:00"));
+            let outcome = db.compress_previewed(&preview, None).await.unwrap();
+            let summary = epoch_summary(&db, &outcome).await;
+            assert!(
+                summary.contains(&format!(
+                    "- {day} [bug_fix] Line one line two (claude-code)"
+                )),
+                "{summary}"
+            );
+        }
+
+        /// In-memory databases have no backups, and the outcome says so,
+        /// so callers do not claim one was taken.
+        #[tokio::test]
+        async fn the_outcome_says_whether_a_backup_was_taken() {
+            let db = test_db().await;
+            old(&db, "a", 30, None).await;
+            let outcome = db.compress_events(14, "s").await.unwrap();
+            assert_eq!(outcome.backup, None);
         }
     }
 }
