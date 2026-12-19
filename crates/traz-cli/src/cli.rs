@@ -200,10 +200,20 @@ pub enum Commands {
         summary: String,
     },
 
-    /// Rewind the timeline to a specific event ID (deletes all events after it)
+    /// Rewind the current branch to an event (deletes later events on this branch)
+    ///
+    /// Deletes every event recorded after <ID> on the current git branch, from
+    /// every tool and agent, checkpoints included. Events on other branches are
+    /// kept. <ID> must be on the current branch. Outside a git repository only
+    /// events recorded outside git are affected. Refuses, deleting nothing, if
+    /// git cannot tell which branch is checked out.
     Rewind {
-        /// The event ID to use as a checkpoint (this event is kept)
+        /// The event to rewind to (this event is kept)
         id: i64,
+
+        /// Delete later events on every branch, not just the current one
+        #[arg(long)]
+        all_branches: bool,
     },
 
     /// Mark the current state as a memory checkpoint

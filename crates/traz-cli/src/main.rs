@@ -545,20 +545,21 @@ async fn run_command(
             }
         }
 
-        Commands::Rewind { id } => {
-            if db.get_event(id).await?.is_none() {
-                print_empty(&format!("Checkpoint event #{} not found.", id));
+        Commands::Rewind { id, all_branches } => {
+            // Detect the branch only when the rewind is limited to it, so
+            // `--all-branches` still works where git is broken.
+            let branch = if all_branches {
+                None
             } else {
-                let deleted = db.delete_events_after(id).await?;
-                if deleted > 0 {
-                    print_success(&format!(
-                        "Rewound to event #{}. Deleted {} subsequent events.",
-                        id, deleted
-                    ));
-                } else {
-                    print_info(&format!("Already at event #{}. No events to delete.", id));
-                }
-            }
+                traz_integrations::git::branch_for_deletion()?
+            };
+            let scope = if all_branches {
+                traz_db::RewindScope::AllBranches
+            } else {
+                traz_db::RewindScope::Branch(branch.as_deref())
+            };
+            let outcome = db.rewind_to(id, scope).await?;
+            print_rewind_outcome(&outcome, scope);
         }
 
         Commands::Checkpoint {
@@ -1699,6 +1700,33 @@ fn cli_owner(tool: &str, agent_id: Option<String>) -> Result<traz_core::EventOwn
     Ok(traz_core::EventOwner::new(tool).with_agent(agent_id))
 }
 
+/// Where a rewind applied: a branch label, or every branch.
+fn rewind_scope_label(scope: traz_db::RewindScope<'_>) -> String {
+    match scope {
+        traz_db::RewindScope::Branch(branch) => branch_label(branch),
+        traz_db::RewindScope::AllBranches => "on every branch".to_string(),
+    }
+}
+
+fn print_rewind_outcome(outcome: &traz_db::RewindOutcome, scope: traz_db::RewindScope<'_>) {
+    let label = rewind_scope_label(scope);
+    let kept = match scope {
+        traz_db::RewindScope::Branch(_) => " Events on other branches were kept.",
+        traz_db::RewindScope::AllBranches => "",
+    };
+    if outcome.deleted_events > 0 {
+        print_success(&format!(
+            "Rewound to event #{} {}. Deleted {} later event(s).{}",
+            outcome.anchor_id, label, outcome.deleted_events, kept
+        ));
+    } else {
+        print_info(&format!(
+            "Already at event #{} {}. Nothing was deleted.",
+            outcome.anchor_id, label
+        ));
+    }
+}
+
 /// "on branch 'x'", or a note that there is no git branch.
 fn branch_label(branch: Option<&str>) -> String {
     match branch {
@@ -1866,6 +1894,44 @@ mod tests {
             .collect();
         assert!(titles.contains(&"cursor after".to_string()), "{titles:?}");
         assert!(!titles.contains(&"cli after".to_string()), "{titles:?}");
+    }
+
+    #[test]
+    fn test_rewind_is_limited_to_the_current_branch_unless_asked() {
+        match Cli::try_parse_from(["traz", "rewind", "7"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Rewind { id, all_branches }) => {
+                assert_eq!(id, 7);
+                assert!(!all_branches);
+            }
+            other => panic!("expected rewind command, got {:?}", other.is_some()),
+        }
+        match Cli::try_parse_from(["traz", "rewind", "7", "--all-branches"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Rewind { all_branches, .. }) => assert!(all_branches),
+            other => panic!("expected rewind command, got {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn test_rewind_scope_labels() {
+        use traz_db::RewindScope;
+        assert_eq!(
+            rewind_scope_label(RewindScope::Branch(Some("feature-a"))),
+            "on branch 'feature-a'"
+        );
+        assert_eq!(
+            rewind_scope_label(RewindScope::Branch(None)),
+            branch_label(None)
+        );
+        assert_eq!(
+            rewind_scope_label(RewindScope::AllBranches),
+            "on every branch"
+        );
     }
 
     async fn rollup_db() -> (tempfile::TempDir, Db) {

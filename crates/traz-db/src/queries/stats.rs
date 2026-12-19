@@ -52,20 +52,4 @@ impl Db {
         }
         Ok(out)
     }
-
-    /// Return the number of events that occurred strictly after the given event ID.
-    pub async fn count_events_after(&self, id: i64) -> Result<usize> {
-        let mut rows = self
-            .conn
-            .query(
-                "SELECT COUNT(*) FROM events WHERE id > ?1",
-                libsql::params![id],
-            )
-            .await?;
-        if let Some(row) = rows.next().await? {
-            Ok(row.get::<i64>(0)? as usize)
-        } else {
-            Ok(0)
-        }
-    }
 }

@@ -143,14 +143,14 @@ Lifecycle hooks (`traz hook <platform> ...`) record the platform name.
 
 ### Branches
 
-Every tool (`traz_add`, `traz_checkpoint`, `traz_rollback`, `traz_rollup` and their CLI commands) records and matches the branch the same way:
+Every tool (`traz_add`, `traz_checkpoint`, `traz_rollback`, `traz_rollup`, their CLI commands, and `traz rewind` and the TUI's rewind) records and matches the branch the same way:
 
 | Situation | Branch recorded |
 |---|---|
 | Inside a repository, on a branch | the branch name, including on a new branch with no commits yet |
 | Detached HEAD | `(detached at <full commit ID>)`. It contains spaces, which git forbids in branch names, so it can never be mistaken for a real branch. Separate detached checkouts don't share memory. A commit made while detached starts a new scope. |
 | Outside a git repository | no branch |
-| Inside a repository, but git is missing or fails (for example an unreadable config file) | Writes (`traz_add`, `traz_checkpoint`, hooks) record no branch, as before. `traz_rollback`, `traz_rollup`, `traz rollback` and `traz rollup` **refuse** and delete nothing. Otherwise they would act on events that have no branch. |
+| Inside a repository, but git is missing or fails (for example an unreadable config file) | Writes (`traz_add`, `traz_checkpoint`, hooks) record no branch, as before. `traz_rollback`, `traz_rollup`, `traz rollback`, `traz rollup` and `traz rewind` (without `--all-branches`) **refuse** and delete nothing. Otherwise they would act on events that have no branch. |
 
 "Outside a git repository" is decided without running git. There must be no `.git` in the current directory or any parent, and `GIT_DIR` must be unset. A missing or broken git therefore can't make a repository look like no repository.
 

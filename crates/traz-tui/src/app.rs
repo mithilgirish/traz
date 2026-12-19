@@ -5,7 +5,10 @@ use traz_db::Db;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfirmAction {
     Undo(i64),
-    Rewind(i64),
+    /// Rewind as previewed. The preview fixes the branch (the one checked
+    /// out when `r` was pressed) and the exact events to delete, so confirming
+    /// deletes what the dialog described and nothing written since.
+    Rewind(traz_db::RewindPreview),
     Compress,
 }
 
@@ -39,7 +42,9 @@ pub struct App {
     pub scroll_offset: usize,
     pub db: Db,
     pub total_count: i64,
-    pub rewind_count: usize,
+    /// Finds the branch a rewind is limited to. Fails if git cannot tell,
+    /// in which case the rewind is refused.
+    pub branch_probe: fn() -> anyhow::Result<Option<String>>,
 
     // Aesthetic Preference Switches
     pub is_dark_mode: bool,
@@ -70,7 +75,7 @@ impl App {
             scroll_offset: 0,
             db,
             total_count,
-            rewind_count: 0,
+            branch_probe: traz_integrations::git::branch_for_deletion,
             is_dark_mode: true,
             theme_option: ThemeOption::Dark,
             custom_theme_path,

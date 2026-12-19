@@ -1,6 +1,6 @@
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Table, TableState, Wrap};
 
@@ -790,20 +790,50 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: Re
     }
 }
 
-/// Draw the centered confirm popup dialog box
-fn draw_confirm_popup(f: &mut Frame, app: &App, action: &ConfirmAction, theme: &Theme, area: Rect) {
-    let popup_rect = centered_rect(45, 8, area);
-    f.render_widget(Clear, popup_rect);
+/// Narrowest and widest the confirm popup gets, borders included. It is
+/// never wider than the screen.
+const CONFIRM_MIN_WIDTH: u16 = 40;
+const CONFIRM_MAX_WIDTH: u16 = 72;
 
-    let popup_block = Block::default()
-        .title(" ⚠️  Confirm Action ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.red).add_modifier(Modifier::BOLD))
-        .style(Style::default().bg(theme.panel_bg));
+/// Word-wrap `text` to `width` columns, breaking words longer than a line.
+/// The popup wraps its own text so it can size itself to fit exactly.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    for word in text.split(' ') {
+        let mut word: Vec<char> = word.chars().collect();
+        loop {
+            let used = row.chars().count();
+            let gap = usize::from(used > 0);
+            if used + gap + word.len() <= width {
+                if gap == 1 {
+                    row.push(' ');
+                }
+                row.extend(word.iter());
+                break;
+            }
+            if used > 0 {
+                rows.push(std::mem::take(&mut row));
+                continue;
+            }
+            // A word longer than a whole row: hard-break it.
+            let rest = word.split_off(width);
+            rows.push(word.into_iter().collect());
+            word = rest;
+        }
+    }
+    rows.push(row);
+    rows
+}
 
-    let mut lines = Vec::new();
-    lines.push(Line::raw(""));
-
+/// The confirm popup's message: each entry is one paragraph and its style.
+fn confirm_message(app: &App, action: &ConfirmAction, theme: &Theme) -> Vec<(String, Style)> {
+    let question = Style::default()
+        .fg(Color::White)
+        .add_modifier(Modifier::BOLD);
+    let warning = Style::default().fg(theme.red);
+    let strong_warning = warning.add_modifier(Modifier::BOLD);
     match action {
         ConfirmAction::Undo(id) => {
             let title = app
@@ -812,60 +842,132 @@ fn draw_confirm_popup(f: &mut Frame, app: &App, action: &ConfirmAction, theme: &
                 .find(|e| e.id == Some(*id))
                 .map(|e| e.title.as_str())
                 .unwrap_or("Unknown event");
-            lines.push(Line::from(
-                format!("   Delete event #{}?", id).white().bold(),
-            ));
-            lines.push(Line::from(
-                format!("   \"{}\"", title).fg(theme.yellow).italic(),
-            ));
-            lines.push(Line::from(
-                "   This deletion is irreversible.".fg(theme.red),
-            ));
+            vec![
+                (format!("Delete event #{id}?"), question),
+                (
+                    format!("\"{title}\""),
+                    Style::default()
+                        .fg(theme.yellow)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+                ("This cannot be undone.".to_string(), warning),
+            ]
         }
-        ConfirmAction::Rewind(id) => {
-            let count = app.rewind_count;
-            lines.push(Line::from(
-                format!("   Rewind history to event #{}?", id)
-                    .white()
-                    .bold(),
-            ));
-            lines.push(Line::from(
-                format!("   This will delete {} future events.", count)
-                    .fg(theme.red)
-                    .bold(),
-            ));
-            lines.push(Line::from(
-                "   This modification is irreversible.".fg(theme.red),
-            ));
+        ConfirmAction::Rewind(preview) => {
+            let (scope, kept) = match preview.scope() {
+                traz_db::RewindScope::Branch(Some(branch)) => (
+                    format!("Branch: {branch}"),
+                    Some("Other branches are kept."),
+                ),
+                traz_db::RewindScope::Branch(None) => (
+                    "Scope: events recorded outside git".to_string(),
+                    Some("Events on branches are kept."),
+                ),
+                traz_db::RewindScope::AllBranches => ("Scope: every branch".to_string(), None),
+            };
+            let mut message = vec![
+                (
+                    format!("Rewind to event #{}?", preview.anchor_id()),
+                    question,
+                ),
+                (scope, Style::default().fg(theme.blue)),
+                (
+                    format!(
+                        "This deletes {} later event(s) here.",
+                        preview.event_count()
+                    ),
+                    strong_warning,
+                ),
+            ];
+            if let Some(kept) = kept {
+                message.push((kept.to_string(), Style::default().fg(theme.green)));
+            }
+            message.push(("This cannot be undone.".to_string(), warning));
+            message
         }
-        ConfirmAction::Compress => {
-            lines.push(Line::from(
-                "   Compress events older than 14 days?".white().bold(),
-            ));
-            lines.push(Line::from(
-                "   Creates an epoch checkpoint summary.".fg(theme.blue),
-            ));
-            lines.push(Line::from(
-                "   Older entries will be collapsed.".fg(theme.red),
-            ));
-        }
+        ConfirmAction::Compress => vec![
+            ("Compress events older than 14 days?".to_string(), question),
+            (
+                "Creates an epoch checkpoint summary.".to_string(),
+                Style::default().fg(theme.blue),
+            ),
+            ("Older entries will be collapsed.".to_string(), warning),
+        ],
     }
+}
 
-    lines.push(Line::raw(""));
-    lines.push(Line::from(vec![
+/// Draw the centered confirm popup dialog box. It grows to fit its message
+/// (up to [`CONFIRM_MAX_WIDTH`]) and wraps long lines, such as branch names,
+/// rather than cutting them off.
+fn draw_confirm_popup(f: &mut Frame, app: &App, action: &ConfirmAction, theme: &Theme, area: Rect) {
+    let message = confirm_message(app, action, theme);
+    let confirm = [
         Span::styled(
-            "     [y] ",
+            "[y] ",
             Style::default()
                 .fg(theme.green)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("confirm         "),
+        Span::raw("confirm"),
+    ];
+    let cancel = [
         Span::styled(
             "[n / Esc] ",
             Style::default().fg(theme.red).add_modifier(Modifier::BOLD),
         ),
         Span::raw("cancel"),
-    ]));
+    ];
+    let keys = Line::from(
+        confirm
+            .iter()
+            .cloned()
+            .chain([Span::raw("   ")])
+            .chain(cancel.iter().cloned())
+            .collect::<Vec<_>>(),
+    );
+
+    // Borders (2) plus one column of padding on each side (2).
+    const FRAME: u16 = 4;
+    let longest = message
+        .iter()
+        .map(|(text, _)| text.chars().count())
+        .chain([keys.width()])
+        .max()
+        .unwrap_or(0) as u16;
+    let max_width = area.width.min(CONFIRM_MAX_WIDTH);
+    let width = (longest + FRAME).clamp(CONFIRM_MIN_WIDTH.min(max_width), max_width);
+    let text_width = usize::from(width.saturating_sub(FRAME).max(1));
+
+    let mut lines = vec![Line::raw("")];
+    for (text, style) in &message {
+        for row in wrap_text(text, text_width) {
+            lines.push(Line::from(Span::styled(row, *style)));
+        }
+    }
+    lines.push(Line::raw(""));
+    if keys.width() <= text_width {
+        lines.push(keys);
+    } else {
+        // Too narrow for both on one row: one per row.
+        lines.push(Line::from(confirm.to_vec()));
+        lines.push(Line::from(cancel.to_vec()));
+    }
+
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup_rect = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    f.render_widget(Clear, popup_rect);
+
+    let popup_block = Block::default()
+        .title(" ⚠️  Confirm Action ")
+        .borders(Borders::ALL)
+        .padding(ratatui::widgets::Padding::horizontal(1))
+        .border_style(Style::default().fg(theme.red).add_modifier(Modifier::BOLD))
+        .style(Style::default().bg(theme.panel_bg));
 
     let p = Paragraph::new(lines).block(popup_block);
     f.render_widget(p, popup_rect);
@@ -1127,5 +1229,138 @@ fn relative_time(then: &chrono::DateTime<chrono::Utc>) -> String {
         format!("{}h ago", delta.num_hours())
     } else {
         format!("{}d ago", delta.num_days())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use traz_db::{Db, RewindScope};
+
+    #[test]
+    fn wrap_text_breaks_at_words_and_splits_long_words() {
+        assert_eq!(wrap_text("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap_text("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(
+            wrap_text("Branch: abcdefghij", 8),
+            ["Branch:", "abcdefgh", "ij"]
+        );
+        assert_eq!(wrap_text("", 5), [""]);
+        for rows in [
+            wrap_text("a b c d e f g", 3),
+            wrap_text("x".repeat(50).as_str(), 7),
+        ] {
+            assert!(rows.iter().all(|r| r.chars().count() <= 7));
+        }
+    }
+
+    /// An app with `anchor`, three later events on `branch`, and a preview of
+    /// rewinding `branch` to the anchor.
+    async fn app_with_preview(branch: &str) -> (App, ConfirmAction, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        let event = |title: &str| {
+            traz_core::Event::new("cli".into(), "note".into(), title.into(), None, None, None)
+                .with_branch(Some(branch.to_string()))
+        };
+        let anchor = db.insert_event(&event("anchor")).await.unwrap();
+        for i in 0..3 {
+            db.insert_event(&event(&format!("after {i}")))
+                .await
+                .unwrap();
+        }
+        let preview = db
+            .preview_rewind(anchor, RewindScope::Branch(Some(branch)))
+            .await
+            .unwrap();
+        let app = App::new(db, vec![], 0, dir.path().join("theme.json"));
+        (app, ConfirmAction::Rewind(preview), dir)
+    }
+
+    /// Render the popup on a `width` x `height` screen and return its rows.
+    fn render(app: &App, action: &ConfirmAction, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| draw_confirm_popup(f, app, action, &Theme::dark(), f.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// The popup's text with borders and whitespace removed, so text wrapped
+    /// across rows can be searched for as a whole.
+    fn squashed(rows: &[String]) -> String {
+        rows.iter()
+            .flat_map(|r| r.chars())
+            .filter(|c| !c.is_whitespace() && !"│─┌┐└┘".contains(*c))
+            .collect()
+    }
+
+    fn assert_complete(rows: &[String], anchor: i64, branch: &str) {
+        let text = squashed(rows);
+        let squash = |s: &str| s.split_whitespace().collect::<String>();
+        for needle in [
+            format!("Rewindtoevent#{anchor}?"),
+            squash(branch),
+            "Thisdeletes3laterevent(s)here.".to_string(),
+            "Otherbranchesarekept.".to_string(),
+            "Thiscannotbeundone.".to_string(),
+            "[y]confirm".to_string(),
+            "[n/Esc]cancel".to_string(),
+        ] {
+            assert!(
+                text.contains(&needle),
+                "missing {needle:?} in:\n{}",
+                rows.join("\n")
+            );
+        }
+    }
+
+    // Review of #51, P2: on an 80-column terminal the old fixed 45% popup cut
+    // off the branch, the event ID and the warning.
+    #[tokio::test]
+    async fn rewind_popup_shows_everything_on_an_80_column_terminal() {
+        for branch in [
+            "fix/safe-rewind-33",
+            "feature/a-very-long-branch-name-that-cannot-fit-on-one-popup-line",
+            "(detached at 0123456789abcdef0123456789abcdef01234567)",
+        ] {
+            let (app, action, _dir) = app_with_preview(branch).await;
+            let ConfirmAction::Rewind(preview) = &action else {
+                unreachable!()
+            };
+            let rows = render(&app, &action, 80, 24);
+            assert_complete(&rows, preview.anchor_id(), branch);
+        }
+    }
+
+    #[tokio::test]
+    async fn rewind_popup_fits_a_narrow_terminal() {
+        let branch = "feature/a-very-long-branch-name-that-cannot-fit-on-one-popup-line";
+        let (app, action, _dir) = app_with_preview(branch).await;
+        let ConfirmAction::Rewind(preview) = &action else {
+            unreachable!()
+        };
+        for width in [30, 40] {
+            let rows = render(&app, &action, width, 30);
+            assert_complete(&rows, preview.anchor_id(), branch);
+        }
+    }
+
+    #[tokio::test]
+    async fn rewind_popup_stays_inside_a_tiny_screen() {
+        let (app, action, _dir) = app_with_preview("main").await;
+        // Must not panic, even when the message cannot fit.
+        for (w, h) in [(10, 4), (1, 1), (0, 0)] {
+            render(&app, &action, w, h);
+        }
     }
 }

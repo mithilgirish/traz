@@ -113,7 +113,9 @@ pub fn print_interactive_help() {
         println!("  {g}capture{r}                          {s} Capture latest git commit");
         println!("  {g}undo{r}                             {s} Delete the most recent event");
         println!("  {g}delete{r} {d}<id>{r}                      {s} Delete an event by ID");
-        println!("  {g}rewind{r} {d}<id>{r}                      {s} Delete all events after ID");
+        println!(
+            "  {g}rewind{r} {d}<id>{r}                      {s} Delete later events on this branch"
+        );
         println!("  {g}compress{r} {d}--summary <text>{r}        {s} Compress old events");
 
         println!("  {line}");
