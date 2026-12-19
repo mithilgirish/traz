@@ -822,20 +822,24 @@ fn draw_confirm_popup(f: &mut Frame, app: &App, action: &ConfirmAction, theme: &
                 "   This deletion is irreversible.".fg(theme.red),
             ));
         }
-        ConfirmAction::Rewind(id) => {
+        ConfirmAction::Rewind { anchor, branch } => {
             let count = app.rewind_count;
             lines.push(Line::from(
-                format!("   Rewind history to event #{}?", id)
-                    .white()
-                    .bold(),
+                format!(
+                    "   Rewind {} to event #{}?",
+                    crate::input::branch_label(branch.as_deref()),
+                    anchor
+                )
+                .white()
+                .bold(),
             ));
             lines.push(Line::from(
-                format!("   This will delete {} future events.", count)
+                format!("   This will delete {} later events here.", count)
                     .fg(theme.red)
                     .bold(),
             ));
             lines.push(Line::from(
-                "   This modification is irreversible.".fg(theme.red),
+                "   Other branches are kept. This is irreversible.".fg(theme.red),
             ));
         }
         ConfirmAction::Compress => {

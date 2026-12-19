@@ -4604,6 +4604,7 @@ dependencies = [
  "tokio",
  "traz-core",
  "traz-db",
+ "traz-integrations",
 ]
 
 [[package]]

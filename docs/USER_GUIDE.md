@@ -77,6 +77,20 @@ While AI tools log events automatically via the MCP integration, you can also le
 traz log "I chose to use Redis for the caching layer instead of Memcached because we need data persistence."
 ```
 
+### Rewinding a Branch
+To throw away everything recorded after an event on the branch you are on:
+```bash
+traz rewind 42
+```
+This deletes every later event on the current git branch, from every tool and agent, checkpoints included. Event `#42` is kept, and so is everything on other branches. Event `#42` must be on the current branch; otherwise nothing is deleted. Outside a git repository, only events recorded outside git are affected. If git cannot tell which branch is checked out, the rewind refuses and deletes nothing.
+
+To delete later events on **every** branch (the behaviour before 0.1.1), say so explicitly:
+```bash
+traz rewind 42 --all-branches
+```
+
+Rewinding cannot be undone. To undo only one tool's work since its own checkpoint, use `traz rollback` instead (see [Rollbacks](MCP_INTEGRATION.md#rollbacks)).
+
 ### Context Summaries
 To quickly generate a markdown summary of the project state to paste into ChatGPT or Claude:
 ```bash
@@ -101,7 +115,8 @@ traz tui
 - **`Enter`**: Open the Detail View to see the full reasoning, summary, and affected files for an event.
 - **`d`**: View the full source code `diff` (if the AI tool attached one).
 - **`s`**: Enter Semantic Search mode. Type a natural language query and hit enter to instantly filter the timeline.
-- **`r` / `u`**: (Experimental) Undo or Rewind workflows if the integrations support it.
+- **`u`**: Delete the selected event, after confirming.
+- **`r`**: Rewind the current git branch to the selected event, after confirming. The dialog names the branch and how many later events it will delete. Other branches are kept. The selected event must be on the current branch, and the rewind is refused if git cannot tell which branch that is. The TUI has no all-branches rewind; use `traz rewind <id> --all-branches`.
 
 ---
 

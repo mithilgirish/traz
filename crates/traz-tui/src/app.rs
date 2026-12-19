@@ -5,7 +5,13 @@ use traz_db::Db;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfirmAction {
     Undo(i64),
-    Rewind(i64),
+    /// Rewind `branch` (`None`: events outside git) to `anchor`. The branch
+    /// is the one checked out when the rewind was requested, so the rewind
+    /// deletes exactly what the confirmation dialog described.
+    Rewind {
+        anchor: i64,
+        branch: Option<String>,
+    },
     Compress,
 }
 
@@ -39,7 +45,10 @@ pub struct App {
     pub scroll_offset: usize,
     pub db: Db,
     pub total_count: i64,
-    pub rewind_count: usize,
+    pub rewind_count: u64,
+    /// Finds the branch a rewind is limited to. Fails if git cannot tell,
+    /// in which case the rewind is refused.
+    pub branch_probe: fn() -> anyhow::Result<Option<String>>,
 
     // Aesthetic Preference Switches
     pub is_dark_mode: bool,
@@ -71,6 +80,7 @@ impl App {
             db,
             total_count,
             rewind_count: 0,
+            branch_probe: traz_integrations::git::branch_for_deletion,
             is_dark_mode: true,
             theme_option: ThemeOption::Dark,
             custom_theme_path,

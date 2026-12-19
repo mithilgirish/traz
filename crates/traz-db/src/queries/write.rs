@@ -177,16 +177,6 @@ impl Db {
         Ok(affected > 0)
     }
 
-    /// Delete all events that occurred strictly after the given event ID.
-    /// Returns the number of events deleted.
-    pub async fn delete_events_after(&self, id: i64) -> Result<usize> {
-        let affected = self
-            .conn
-            .execute("DELETE FROM events WHERE id > ?1", libsql::params![id])
-            .await?;
-        Ok(affected as usize)
-    }
-
     /// Mark the current state as a checkpoint by inserting a new checkpoint event.
     ///
     /// The checkpoint is recorded as written by `owner`, so later operations

@@ -378,18 +378,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_count_events_after() {
-        let db = test_db().await;
-        let id1 = db.insert_event(&sample_event("t", "f", "1")).await.unwrap();
-        let id2 = db.insert_event(&sample_event("t", "f", "2")).await.unwrap();
-        let id3 = db.insert_event(&sample_event("t", "f", "3")).await.unwrap();
-
-        assert_eq!(db.count_events_after(id1).await.unwrap(), 2);
-        assert_eq!(db.count_events_after(id2).await.unwrap(), 1);
-        assert_eq!(db.count_events_after(id3).await.unwrap(), 0);
-    }
-
-    #[tokio::test]
     #[ignore = "Requires downloading embedding model"]
     async fn test_semantic_search() {
         let db = test_db_with_embeddings(true).await;
@@ -528,31 +516,6 @@ mod tests {
         assert_eq!(count, 20);
 
         let _ = std::fs::remove_dir_all(unique_dir);
-    }
-
-    #[tokio::test]
-    async fn test_delete_events_after() {
-        let db = test_db().await;
-        let id1 = db
-            .insert_event(&sample_event("cursor", "feature", "First event"))
-            .await
-            .unwrap();
-        let id2 = db
-            .insert_event(&sample_event("cursor", "feature", "Second event"))
-            .await
-            .unwrap();
-        let id3 = db
-            .insert_event(&sample_event("cursor", "feature", "Third event"))
-            .await
-            .unwrap();
-
-        let affected = db.delete_events_after(id1).await.unwrap();
-        assert_eq!(affected, 2);
-
-        // Verify id1 still exists but id2 and id3 are gone
-        assert!(db.get_event(id1).await.unwrap().is_some());
-        assert!(db.get_event(id2).await.unwrap().is_none());
-        assert!(db.get_event(id3).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2031,6 +1994,432 @@ mod tests {
                     .await
                     .is_err()
             );
+            assert_eq!(db.get_all_events().await.unwrap().len(), 2);
+        }
+    }
+
+    mod rewind {
+        use super::test_db;
+        use crate::database::Db;
+        use crate::{RewindError, RewindOutcome, RewindScope};
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+        use traz_core::{Event, EventOwner};
+
+        const MAIN: Option<&str> = Some("main");
+        const FEATURE_A: Option<&str> = Some("feature-a");
+        const FEATURE_B: Option<&str> = Some("feature-b");
+
+        fn on(branch: Option<&str>) -> RewindScope<'_> {
+            RewindScope::Branch(branch)
+        }
+
+        /// Insert a note on `branch` and return its ID. The parent is assigned
+        /// automatically, as for every real write.
+        async fn note(db: &Db, tool: &str, branch: Option<&str>, title: &str) -> i64 {
+            let e = Event::new(tool.into(), "note".into(), title.into(), None, None, None)
+                .with_branch(branch.map(str::to_owned));
+            db.insert_event(&e).await.unwrap()
+        }
+
+        async fn rewind(
+            db: &Db,
+            anchor: i64,
+            scope: RewindScope<'_>,
+        ) -> anyhow::Result<RewindOutcome> {
+            db.rewind_to(anchor, scope).await
+        }
+
+        fn rewind_error(e: anyhow::Error) -> RewindError {
+            e.downcast_ref::<RewindError>()
+                .unwrap_or_else(|| panic!("expected RewindError, got: {e:#}"))
+                .clone()
+        }
+
+        async fn titles(db: &Db) -> HashSet<String> {
+            db.get_all_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.title)
+                .collect()
+        }
+
+        fn set(items: &[&str]) -> HashSet<String> {
+            items.iter().map(|s| s.to_string()).collect()
+        }
+
+        async fn snapshot(db: &Db) -> HashMap<i64, Option<i64>> {
+            db.get_all_events()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.id.unwrap(), e.parent_event_id))
+                .collect()
+        }
+
+        async fn assert_no_dangling_parents(db: &Db) {
+            let events = snapshot(db).await;
+            for (id, parent) in &events {
+                if let Some(p) = parent {
+                    assert!(
+                        events.contains_key(p),
+                        "#{id} points at missing parent #{p}"
+                    );
+                }
+            }
+        }
+
+        async fn scalar(db: &Db, sql: &str) -> i64 {
+            let mut rows = db.conn.query(sql, ()).await.unwrap();
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
+        }
+
+        // Issue #33 acceptance: rewinding `feature-a` leaves `main` and
+        // `feature-b` untouched.
+        #[tokio::test]
+        async fn rewinding_one_branch_leaves_other_branches_untouched() {
+            let db = test_db().await;
+            note(&db, "cli", MAIN, "main before").await;
+            let anchor = note(&db, "cli", FEATURE_A, "a anchor").await;
+            note(&db, "cli", MAIN, "main after").await;
+            note(&db, "cli", FEATURE_A, "a after 1").await;
+            note(&db, "cli", FEATURE_B, "b after").await;
+            note(&db, "cli", None, "no branch after").await;
+            note(&db, "cli", FEATURE_A, "a after 2").await;
+
+            let out = rewind(&db, anchor, on(FEATURE_A)).await.unwrap();
+            assert_eq!(out.anchor_id, anchor);
+            assert_eq!(out.deleted_events, 2);
+            assert_eq!(
+                titles(&db).await,
+                set(&[
+                    "main before",
+                    "a anchor",
+                    "main after",
+                    "b after",
+                    "no branch after"
+                ])
+            );
+            assert_no_dangling_parents(&db).await;
+        }
+
+        // Issue #33 acceptance: `--all-branches` reproduces the old behaviour,
+        // deleting every later event on every branch (and outside git).
+        #[tokio::test]
+        async fn all_branches_deletes_every_later_event() {
+            let db = test_db().await;
+            note(&db, "cli", MAIN, "main before").await;
+            let anchor = note(&db, "cli", FEATURE_A, "a anchor").await;
+            note(&db, "cli", MAIN, "main after").await;
+            note(&db, "cli", FEATURE_B, "b after").await;
+            note(&db, "cli", None, "no branch after").await;
+            note(&db, "cli", FEATURE_A, "a after").await;
+
+            let out = rewind(&db, anchor, RewindScope::AllBranches).await.unwrap();
+            assert_eq!(out.deleted_events, 4);
+            assert_eq!(titles(&db).await, set(&["main before", "a anchor"]));
+            let remaining: Vec<i64> = snapshot(&db).await.into_keys().collect();
+            assert!(remaining.iter().all(|id| *id <= anchor));
+        }
+
+        #[tokio::test]
+        async fn all_branches_accepts_an_anchor_on_any_branch() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", None, "outside git").await;
+            note(&db, "cli", MAIN, "main after").await;
+
+            let out = rewind(&db, anchor, RewindScope::AllBranches).await.unwrap();
+            assert_eq!(out.deleted_events, 1);
+            assert_eq!(titles(&db).await, set(&["outside git"]));
+        }
+
+        // A rewind is a reset of the branch, not of one client: every tool's
+        // and agent's later events go, checkpoints included. The anchor stays.
+        #[tokio::test]
+        async fn branch_rewind_removes_all_writers_and_checkpoints_after_the_anchor() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            note(&db, "cursor", MAIN, "cursor after").await;
+            let sub = Event::new(
+                "claude-code".into(),
+                "note".into(),
+                "subagent after".into(),
+                None,
+                None,
+                None,
+            )
+            .with_branch(Some("main".into()))
+            .with_agent("explorer".into());
+            db.insert_event(&sub).await.unwrap();
+            db.mark_checkpoint(MAIN, Some("cp after".into()), &EventOwner::new("cursor"))
+                .await
+                .unwrap();
+
+            let out = rewind(&db, anchor, on(MAIN)).await.unwrap();
+            assert_eq!(out.deleted_events, 3);
+            assert_eq!(titles(&db).await, set(&["anchor"]));
+        }
+
+        #[tokio::test]
+        async fn no_branch_scope_matches_only_events_outside_git() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", None, "outside anchor").await;
+            note(&db, "cli", MAIN, "main after").await;
+            note(&db, "cli", None, "outside after").await;
+
+            let out = rewind(&db, anchor, on(None)).await.unwrap();
+            assert_eq!(out.deleted_events, 1);
+            assert_eq!(titles(&db).await, set(&["outside anchor", "main after"]));
+        }
+
+        #[tokio::test]
+        async fn anchor_on_another_branch_is_refused_and_nothing_is_deleted() {
+            let db = test_db().await;
+            let on_main = note(&db, "cli", MAIN, "main anchor").await;
+            let outside = note(&db, "cli", None, "outside anchor").await;
+            note(&db, "cli", FEATURE_A, "a after").await;
+            note(&db, "cli", MAIN, "main after").await;
+            let before = snapshot(&db).await;
+
+            for (anchor, anchor_branch, scope_branch) in [
+                (on_main, MAIN, FEATURE_A),
+                (outside, None, FEATURE_A),
+                (on_main, MAIN, None),
+            ] {
+                let err = rewind(&db, anchor, on(scope_branch)).await.unwrap_err();
+                assert!(format!("{err}").contains("nothing was deleted"), "{err}");
+                assert_eq!(
+                    rewind_error(err),
+                    RewindError::AnchorOnOtherBranch {
+                        anchor_id: anchor,
+                        anchor_branch: anchor_branch.map(str::to_owned),
+                        branch: scope_branch.map(str::to_owned),
+                    }
+                );
+                assert!(db.count_rewind(anchor, on(scope_branch)).await.is_err());
+            }
+            assert_eq!(snapshot(&db).await, before);
+            assert!(db.conn.is_autocommit(), "transaction left open");
+        }
+
+        #[tokio::test]
+        async fn missing_anchor_is_refused_in_every_scope() {
+            let db = test_db().await;
+            let id = note(&db, "cli", MAIN, "only").await;
+            let missing = id + 100;
+
+            for scope in [on(MAIN), on(None), RewindScope::AllBranches] {
+                let err = rewind(&db, missing, scope).await.unwrap_err();
+                assert_eq!(
+                    rewind_error(err),
+                    RewindError::AnchorNotFound { anchor_id: missing }
+                );
+                assert!(db.count_rewind(missing, scope).await.is_err());
+            }
+            assert_eq!(titles(&db).await, set(&["only"]));
+        }
+
+        #[tokio::test]
+        async fn nothing_after_the_anchor_is_a_successful_no_op() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            note(&db, "cli", FEATURE_A, "a after").await;
+
+            let out = rewind(&db, anchor, on(MAIN)).await.unwrap();
+            assert_eq!(
+                out,
+                RewindOutcome {
+                    anchor_id: anchor,
+                    deleted_events: 0,
+                    relinked_events: 0
+                }
+            );
+            assert_eq!(titles(&db).await, set(&["anchor", "a after"]));
+        }
+
+        #[tokio::test]
+        async fn count_matches_what_the_rewind_deletes() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            for i in 0..3 {
+                note(&db, "cli", MAIN, &format!("main {i}")).await;
+                note(&db, "cli", FEATURE_A, &format!("a {i}")).await;
+            }
+
+            assert_eq!(db.count_rewind(anchor, on(MAIN)).await.unwrap(), 3);
+            assert_eq!(
+                db.count_rewind(anchor, RewindScope::AllBranches)
+                    .await
+                    .unwrap(),
+                6
+            );
+            // Counting deletes nothing.
+            assert_eq!(db.get_all_events().await.unwrap().len(), 7);
+            let out = rewind(&db, anchor, on(MAIN)).await.unwrap();
+            assert_eq!(out.deleted_events, 3);
+        }
+
+        // A new branch's first event is parented to the latest `main` event,
+        // so rewinding `main` can delete a parent that another branch still
+        // points at. That branch's events are re-linked, never left dangling.
+        #[tokio::test]
+        async fn survivors_on_other_branches_are_relinked_past_deleted_events() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            let doomed = note(&db, "cli", MAIN, "main after").await;
+            let fork = note(&db, "cli", FEATURE_A, "a first").await;
+            assert_eq!(
+                db.get_event(fork).await.unwrap().unwrap().parent_event_id,
+                Some(doomed),
+                "precondition: the feature branch forks from the doomed event"
+            );
+
+            let out = rewind(&db, anchor, on(MAIN)).await.unwrap();
+            assert_eq!(out.deleted_events, 1);
+            assert_eq!(out.relinked_events, 1);
+            assert_eq!(
+                db.get_event(fork).await.unwrap().unwrap().parent_event_id,
+                Some(anchor)
+            );
+            assert_no_dangling_parents(&db).await;
+        }
+
+        #[tokio::test]
+        async fn embeddings_and_search_index_go_with_deleted_events() {
+            let db = test_db().await;
+            // Embeddings must go even on a connection where `ON DELETE
+            // CASCADE` does not run.
+            db.conn
+                .execute("PRAGMA foreign_keys = OFF", ())
+                .await
+                .unwrap();
+            assert_eq!(scalar(&db, "PRAGMA foreign_keys").await, 0);
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            let doomed = note(&db, "cli", MAIN, "zebra doomed").await;
+            let kept = note(&db, "cli", FEATURE_A, "zebra kept").await;
+            for id in [doomed, kept] {
+                db.conn
+                    .execute(
+                        "INSERT INTO event_embeddings (event_id, vector, model_version, created_at)
+                         VALUES (?1, x'00000000', 'test', '2026-01-01T00:00:00Z')",
+                        libsql::params![id],
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            rewind(&db, anchor, on(MAIN)).await.unwrap();
+
+            assert_eq!(
+                scalar(
+                    &db,
+                    &format!("SELECT COUNT(*) FROM event_embeddings WHERE event_id = {doomed}")
+                )
+                .await,
+                0
+            );
+            assert_eq!(
+                scalar(
+                    &db,
+                    &format!("SELECT COUNT(*) FROM event_embeddings WHERE event_id = {kept}")
+                )
+                .await,
+                1
+            );
+            let found: Vec<i64> = db
+                .search_events("zebra", &Default::default(), 10)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|e| e.id)
+                .collect();
+            assert_eq!(found, vec![kept]);
+        }
+
+        #[tokio::test]
+        async fn failure_part_way_leaves_everything_unchanged() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            let first = note(&db, "cli", MAIN, "first").await;
+            note(&db, "cli", FEATURE_A, "a child").await;
+            note(&db, "cli", MAIN, "boom").await;
+            db.conn
+                .execute(
+                    "INSERT INTO event_embeddings (event_id, vector, model_version, created_at)
+                     VALUES (?1, x'00000000', 'test', '2026-01-01T00:00:00Z')",
+                    libsql::params![first],
+                )
+                .await
+                .unwrap();
+            let before = snapshot(&db).await;
+
+            for trigger in [
+                // The re-link and the embedding delete have run by now.
+                "CREATE TRIGGER fail_rewind BEFORE DELETE ON events WHEN OLD.title = 'boom'
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+                "CREATE TRIGGER fail_rewind BEFORE UPDATE OF parent_event_id ON events
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+            ] {
+                db.conn.execute(trigger, ()).await.unwrap();
+                let err = rewind(&db, anchor, on(MAIN)).await.unwrap_err();
+                assert!(format!("{err:#}").contains("injected failure"), "{err:#}");
+                assert!(db.conn.is_autocommit(), "transaction left open");
+                db.conn
+                    .execute("DROP TRIGGER fail_rewind", ())
+                    .await
+                    .unwrap();
+
+                assert_eq!(snapshot(&db).await, before, "events and parents unchanged");
+                assert_eq!(
+                    scalar(&db, "SELECT COUNT(*) FROM event_embeddings").await,
+                    1
+                );
+                let found = db
+                    .search_events("first", &Default::default(), 10)
+                    .await
+                    .unwrap();
+                assert_eq!(found.len(), 1, "search index unchanged");
+            }
+
+            let out = rewind(&db, anchor, on(MAIN)).await.unwrap();
+            assert_eq!(out.deleted_events, 2);
+            assert_eq!(out.relinked_events, 1);
+            assert_no_dangling_parents(&db).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn concurrent_rewinds_delete_each_event_once() {
+            let db = Arc::new(test_db().await);
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            for i in 0..10 {
+                note(&db, "cli", MAIN, &format!("after {i}")).await;
+            }
+
+            let tasks: Vec<_> = (0..4)
+                .map(|_| {
+                    let db = Arc::clone(&db);
+                    tokio::spawn(async move { rewind(&db, anchor, on(MAIN)).await })
+                })
+                .collect();
+            let mut deleted = Vec::new();
+            for t in tasks {
+                deleted.push(t.await.unwrap().unwrap().deleted_events);
+            }
+            deleted.sort();
+            assert_eq!(deleted, vec![0, 0, 0, 10]);
+            assert_eq!(titles(&db).await, set(&["anchor"]));
+        }
+
+        #[tokio::test]
+        async fn invalid_branch_is_rejected_before_any_change() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            note(&db, "cli", MAIN, "after").await;
+
+            let long = "b".repeat(crate::MAX_FIELD_LEN + 1);
+            assert!(rewind(&db, anchor, on(Some(&long))).await.is_err());
+            assert!(db.count_rewind(anchor, on(Some(&long))).await.is_err());
             assert_eq!(db.get_all_events().await.unwrap().len(), 2);
         }
     }
