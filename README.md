@@ -105,10 +105,12 @@ brew install traz
   ```
 
 ### 4. Via Cargo (Build from source)
-Requires the Rust toolchain (v1.75.0 or higher):
+Requires a recent stable Rust toolchain (the crates use the 2024 edition, so Rust 1.85 or newer):
 ```bash
 cargo install --git https://github.com/mithilgirish/traz.git traz
 ```
+
+> **Windows:** the bundled SQLite (`libsql-ffi`) build script runs `cp`, so Git for Windows' `usr\bin` folder must be on `PATH` while building (for example `C:\Program Files\Git\usr\bin`).
 
 ### Build from Source manually
 For contributors or users requiring specific branch deployments:
