@@ -21,7 +21,7 @@ use libsql::Value;
 use traz_core::EventOwner;
 
 use crate::database::Db;
-use crate::queries::dag::{count, finish, relink_and_delete, select_doomed, text};
+use crate::queries::dag::{count, relink_and_delete, select_doomed, text};
 use crate::queries::helpers::{MAX_FIELD_LEN, validate_field};
 
 /// The owner's events after its checkpoint, given `?1 = tool`,
@@ -121,7 +121,7 @@ impl Db {
             .await?;
 
         let result = rollback_in_tx(self, &tx, owner, branch).await;
-        finish(tx, result, "rollback").await
+        self.finish_delete(tx, result, "rollback", None).await
     }
 }
 

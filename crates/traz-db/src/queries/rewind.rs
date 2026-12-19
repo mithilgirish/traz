@@ -209,7 +209,7 @@ impl Db {
             .await?;
 
         let result = rewind_in_tx(self, &tx, anchor_id, scope, None).await;
-        finish(tx, result, "rewind").await
+        self.finish_delete(tx, result, "rewind", None).await
     }
 
     /// Record exactly which events [`Db::rewind_to`] would delete right now,
@@ -275,7 +275,7 @@ impl Db {
             Some(&preview.event_ids),
         )
         .await;
-        finish(tx, result, "rewind").await
+        self.finish_delete(tx, result, "rewind", None).await
     }
 }
 

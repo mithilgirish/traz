@@ -67,6 +67,13 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
     print_info(&format!(
         "Current memory: {current} event(s). Restoring replaces all of it."
     ));
+    let backups_off = db.config.backup_keep == 0;
+    if backups_off && current > 0 {
+        print_warning(
+            "Automatic backups are off (backup_keep = 0), so the current memory will not be \
+             backed up first. Run `traz backup` before restoring to keep a copy.",
+        );
+    }
 
     let confirmed = match confirmation {
         Confirmation::Given => true,
@@ -99,9 +106,8 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
             outcome.replaced_events,
             safety.file_name()
         )),
-        None => print_warning(
-            "Automatic backups are off (backup_keep = 0), so the replaced memory was not backed up.",
-        ),
+        None if outcome.replaced_events == 0 => {}
+        None => print_warning("The replaced memory was not backed up (backup_keep = 0)."),
     }
     Ok(true)
 }

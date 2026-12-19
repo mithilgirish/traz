@@ -59,6 +59,8 @@ Pin the name with `TRAZ_CLIENT_NAME`, for example behind an MCP proxy or to matc
 - **`traz_checkpoint`:** recorded under the client's name. It accepts an optional `agent_id` to mark the checkpoint as a subagent's.
 - **`traz_rollback`** and **`traz_rollup`:** see below.
 
+Every tool that deletes memory (`traz_rollback`, `traz_rollup`, `traz_delete` and `traz_compress`) first takes an automatic backup of the database, so a mistaken delete by an agent can be undone with `traz restore`. See [Backups and Restoring](USER_GUIDE.md#backups-and-restoring).
+
 ### Rollbacks
 
 `traz_rollback` returns one owner's memory to its own latest checkpoint. The owner is the **calling client**, plus `agent_id` if given. Without `agent_id` it is the client's main agent, not every agent of the client.

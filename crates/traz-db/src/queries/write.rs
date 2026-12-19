@@ -1,5 +1,5 @@
 use crate::database::Db;
-use crate::queries::dag::{finish, relink_and_delete, select_doomed};
+use crate::queries::dag::{relink_and_delete, select_doomed};
 use crate::queries::helpers::{MAX_FIELD_LEN, MAX_FILES_COUNT, MAX_SUMMARY_LEN, validate_field};
 use anyhow::Result;
 use traz_core::Event;
@@ -192,7 +192,7 @@ impl Db {
             Ok(true)
         }
         .await;
-        finish(tx, result, "delete").await
+        self.finish_delete(tx, result, "delete", None).await
     }
 
     /// Mark the current state as a checkpoint by inserting a new checkpoint event.
@@ -260,7 +260,7 @@ impl Db {
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
         let result = self.compress_in_tx(&tx, older_than_days, summary).await;
-        finish(tx, result, "compress").await
+        self.finish_delete(tx, result, "compress", None).await
     }
 
     async fn compress_in_tx(

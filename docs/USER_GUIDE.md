@@ -93,7 +93,7 @@ traz rewind 42 --all-branches
 A backup is taken before the rewind deletes anything, so it can be undone with `traz restore` (see [Backups and Restoring](#backups-and-restoring)). To undo only one tool's work since its own checkpoint, use `traz rollback` instead (see [Rollbacks](MCP_INTEGRATION.md#rollbacks)).
 
 ### Backups and Restoring
-traz backs up the database automatically before anything deletes events: `traz rollback`, `rewind`, `compress`, `delete` and `undo`, the MCP tools `traz_rollback` and `traz_rollup`, the REST `DELETE /events/:id`, the TUI's undo, rewind and compress, and `traz restore` itself. An operation that deletes nothing takes no backup. If the backup cannot be written (for example, the disk is full), the operation is refused and nothing is deleted.
+traz backs up the database automatically before anything deletes events: `traz rollback`, `rewind`, `compress`, `delete` and `undo`; the MCP tools `traz_rollback`, `traz_rollup`, `traz_delete` and `traz_compress`; the REST `DELETE /events/:id`; the TUI's undo, rewind and compress; and `traz restore` itself. An operation that deletes nothing takes no backup. If the backup cannot be written (for example, the disk is full), the operation is refused and nothing is deleted.
 
 Backups are complete copies of the database, including embeddings, written to a `backups` folder next to it: `.traz/backups/` in a project (already ignored by git, like the rest of `.traz/`), or `backups/` beside the global database. traz keeps the newest 5 automatic backups. Change this with `backup_keep` in `config.toml`, where `0` turns automatic backups off.
 
@@ -103,7 +103,7 @@ traz backup --list     # list backups, newest first, with what triggered each on
 traz restore auto-20261220T101530123Z-rollback.db   # a name from the list, or a path
 ```
 
-`traz restore` shows how many events the backup holds and how many it will replace, then asks for confirmation (`--yes` skips the question; without a terminal, `--yes` is required). The current memory is backed up first, so a restore can itself be undone: the command prints the name to restore. A restore replaces all memory on every branch, and it is safe while other traz processes, such as `traz mcp`, have the database open: they see the restored memory straight away. Backups written by older traz versions can be restored; the columns they lack are left empty.
+`traz restore` shows how many events the backup holds and how many it will replace, then asks for confirmation (`--yes` skips the question; without a terminal, `--yes` is required). The current memory is backed up first, so a restore can itself be undone: the command prints the name to restore. The backup you restore from is never removed by that restore, and a restore that fails changes nothing and removes no backup. Old backups are only cleaned up after an operation succeeds. A restore replaces all memory on every branch, and it is safe while other traz processes, such as `traz mcp`, have the database open: they see the restored memory straight away. Backups written by older traz versions can be restored; the columns they lack are left empty. You can also restore another traz database file, but it should not be in use while you do: copy it from a project where no traz process is running. Backing up and restoring hold the database's write lock while they copy, so on a very large database other traz processes may briefly wait or report it busy.
 
 `traz doctor` shows the backup folder, how many backups there are, and the latest one.
 

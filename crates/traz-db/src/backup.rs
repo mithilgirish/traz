@@ -256,12 +256,54 @@ impl Db {
                     dir.display()
                 )
             })?;
-        // Retention failing leaves an extra file; it is not worth failing the
-        // operation over.
-        if let Err(e) = prune(&dir, keep, &backup.path) {
+        *self
+            .pending_backup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(backup.path.clone());
+        Ok(Some(backup))
+    }
+
+    /// Commit (or roll back) a destructive operation's transaction, then
+    /// apply retention.
+    ///
+    /// Retention runs only after a successful commit: pruning inside the
+    /// transaction would delete an old backup even when the operation then
+    /// fails, and a restore could delete the very backup it restores from.
+    /// `protect` (the restore's source) is never pruned.
+    pub(crate) async fn finish_delete<T>(
+        &self,
+        tx: libsql::Transaction,
+        result: Result<T>,
+        operation: &str,
+        protect: Option<&Path>,
+    ) -> Result<T> {
+        let pending = self
+            .pending_backup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let value = match finish(tx, result, operation).await {
+            Ok(value) => value,
+            Err(err) => {
+                // Nothing changed, so the backup duplicates the current state
+                // and would only push a useful one out of retention.
+                if let Some(path) = pending
+                    && let Err(e) = std::fs::remove_file(&path)
+                {
+                    tracing::warn!("Could not remove unused backup {}: {e}", path.display());
+                }
+                return Err(err);
+            }
+        };
+        let keep = self.config.backup_keep;
+        if let Some(dir) = self.backup_dir().filter(|_| keep > 0)
+            // Retention failing leaves an extra file; it is not worth
+            // reporting the committed operation as failed.
+            && let Err(e) = prune(&dir, keep, protect)
+        {
             tracing::warn!("Could not remove old backups in {}: {e:#}", dir.display());
         }
-        Ok(Some(backup))
+        Ok(value)
     }
 
     /// Find a backup given as a path, or as a file name in the backup folder.
@@ -322,16 +364,27 @@ impl Db {
                 .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
                 .await?;
             let result = self.restore_in_tx(&tx).await;
-            finish(tx, result, "restore").await
+            self.finish_delete(tx, result, "restore", Some(source))
+                .await
         }
         .await;
         self.detach().await;
-        result
+        result.with_context(|| {
+            format!(
+                "Restoring {} failed; the current memory was not changed",
+                source.display()
+            )
+        })
     }
 
     async fn restore_in_tx(&self, tx: &libsql::Transaction) -> Result<RestoreOutcome> {
         let replaced_events = count(tx, "SELECT COUNT(*) FROM main.events", ()).await?;
-        let safety_backup = self.backup_before_delete("restore").await?;
+        // An empty database has nothing to lose, so it is not backed up.
+        let safety_backup = if replaced_events > 0 {
+            self.backup_before_delete("restore").await?
+        } else {
+            None
+        };
 
         let event_columns = shared_columns(tx, "events").await?;
         let embedding_columns = if table_exists(tx, SOURCE, "event_embeddings").await? {
@@ -457,6 +510,7 @@ impl Db {
         reason: Option<&str>,
     ) -> Result<Backup> {
         create_private_dir(dir)?;
+        sweep_stale(dir);
         let (final_path, partial_path) = unique_paths(dir, kind, reason)?;
 
         // A second connection: VACUUM cannot run inside the caller's
@@ -490,6 +544,7 @@ impl Db {
                 .sync_all()?;
             std::fs::rename(&partial_path, &final_path)?;
             set_private_file(&final_path);
+            sync_dir(dir);
             Ok(())
         };
         if let Err(e) = finalize() {
@@ -617,19 +672,58 @@ fn list_backups(dir: &Path) -> Result<Vec<Backup>> {
     Ok(backups)
 }
 
-/// Keep the newest `keep` automatic backups and remove the rest. `just_made`
-/// is never removed, whatever the clock says.
-fn prune(dir: &Path, keep: usize, just_made: &Path) -> Result<()> {
+/// Keep the newest `keep` automatic backups and remove the rest. `protect`
+/// is never removed and does not count towards `keep`.
+fn prune(dir: &Path, keep: usize, protect: Option<&Path>) -> Result<()> {
+    let protect = protect.and_then(|p| std::fs::canonicalize(p).ok());
     let automatic: Vec<Backup> = list_backups(dir)?
         .into_iter()
-        .filter(|b| b.kind == BackupKind::Automatic && b.path != just_made)
+        .filter(|b| b.kind == BackupKind::Automatic)
+        .filter(|b| protect.is_none() || std::fs::canonicalize(&b.path).ok() != protect)
         .collect();
-    // `just_made` takes one of the `keep` places.
-    for old in automatic.into_iter().skip(keep.saturating_sub(1)) {
+    for old in automatic.into_iter().skip(keep) {
         std::fs::remove_file(&old.path)
             .with_context(|| format!("Failed to remove {}", old.path.display()))?;
     }
     Ok(())
+}
+
+/// How old a leftover `.partial` or restore scratch file must be before it
+/// is treated as abandoned by an interrupted backup or restore.
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Remove `.partial` and restore scratch files that an interrupted backup or
+/// restore left behind. Recent ones may belong to one still running.
+fn sweep_stale(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(|e| e.ok()) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let leftover = name.ends_with(PARTIAL_SUFFIX) || name.starts_with(STAGING_PREFIX);
+        let abandoned = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_AFTER);
+        if leftover
+            && abandoned
+            && entry.file_type().is_ok_and(|t| t.is_file())
+            && let Err(e) = std::fs::remove_file(entry.path())
+        {
+            tracing::warn!("Could not remove leftover {}: {e}", entry.path().display());
+        }
+    }
+}
+
+/// Make a rename in `dir` durable on Unix, where it lives in the directory
+/// entry. Windows offers no directory sync; NTFS journals the rename.
+fn sync_dir(_dir: &Path) {
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(_dir).and_then(|d| d.sync_all()) {
+        tracing::warn!("Could not sync {}: {e}", _dir.display());
+    }
 }
 
 /// A file name for a new backup that is not taken, plus its `.partial` name.
@@ -649,7 +743,21 @@ fn unique_paths(dir: &Path, kind: BackupKind, reason: Option<&str>) -> Result<(P
         }
         _ => String::new(),
     };
-    for sequence in 0..1000u32 {
+    // The sequence number is unique per kind and millisecond, whatever the
+    // reason, so (time, sequence) orders backups exactly; see `list_backups`.
+    let taken: Vec<u32> = std::fs::read_dir(dir)
+        .with_context(|| format!("Failed to list backups in {}", dir.display()))?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let name = name.strip_suffix(PARTIAL_SUFFIX).unwrap_or(&name);
+            if !name.starts_with(&format!("{prefix}{stamp}")) {
+                return None;
+            }
+            Backup::parse(Path::new(name)).map(|(_, _, _, sequence)| sequence)
+        })
+        .collect();
+    for sequence in (0..1000u32).filter(|n| !taken.contains(n)) {
         let suffix = if sequence == 0 {
             String::new()
         } else {

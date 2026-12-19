@@ -68,19 +68,31 @@ impl TrazConfig {
             .unwrap_or(Path::new("."))
             .join("config.toml");
 
-        let mut config = if config_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(&config_path) {
-                if let Ok(c) = toml::from_str::<TrazConfig>(&content) {
-                    c
+        let mut config =
+            if config_path.exists() {
+                if let Ok(content) = std::fs::read_to_string(&config_path) {
+                    match toml::from_str::<TrazConfig>(&content) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            // Falling back silently would also reset every valid
+                            // setting (embeddings, port, backups) without a word.
+                            // Said once: the config is resolved more than once
+                            // per command.
+                            static WARNED: std::sync::Once = std::sync::Once::new();
+                            WARNED.call_once(|| eprintln!(
+                            "warning: ignoring {} because it is invalid, using defaults: {}",
+                            config_path.display(),
+                            e.message()
+                        ));
+                            Self::default_with_paths(db_path.clone())
+                        }
+                    }
                 } else {
                     Self::default_with_paths(db_path.clone())
                 }
             } else {
                 Self::default_with_paths(db_path.clone())
-            }
-        } else {
-            Self::default_with_paths(db_path.clone())
-        };
+            };
 
         // Final enforcement of the resolved db_path
         config.db_path = db_path;

@@ -9,12 +9,15 @@ use crate::{BackupError, BackupKind, Db, RewindScope, RollupScope, SearchFilters
 
 /// A database in its own temporary folder, removed on drop.
 struct TestDb {
-    db: Db,
+    /// Always `Some` until dropped: the database must be closed before its
+    /// folder can be removed on Windows.
+    db: Option<Db>,
     dir: PathBuf,
 }
 
 impl Drop for TestDb {
     fn drop(&mut self) {
+        drop(self.db.take());
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -22,13 +25,13 @@ impl Drop for TestDb {
 impl std::ops::Deref for TestDb {
     type Target = Db;
     fn deref(&self) -> &Db {
-        &self.db
+        self.db.as_ref().expect("open")
     }
 }
 
 impl std::ops::DerefMut for TestDb {
     fn deref_mut(&mut self) -> &mut Db {
-        &mut self.db
+        self.db.as_mut().expect("open")
     }
 }
 
@@ -38,7 +41,7 @@ async fn test_db() -> TestDb {
     let mut db = Db::open(&dir.join("traz.db")).await.unwrap();
     db.config.embeddings_enabled = false;
     db.config.backup_keep = traz_core::config::DEFAULT_BACKUP_KEEP;
-    TestDb { db, dir }
+    TestDb { db: Some(db), dir }
 }
 
 fn event(tool: &str, title: &str) -> Event {
@@ -401,6 +404,129 @@ async fn delete_event_relinks_children() {
     );
 }
 
+/// Make `n` automatic backups by deleting `n` events, returning their paths
+/// oldest first.
+async fn fill_retention(db: &Db, n: usize) -> Vec<PathBuf> {
+    for i in 0..n {
+        let id = add(db, "cli", &format!("filler {i}")).await;
+        db.delete_event(id).await.unwrap();
+    }
+    let mut paths: Vec<PathBuf> = db
+        .backups()
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.kind == BackupKind::Automatic)
+        .map(|b| b.path)
+        .collect();
+    paths.reverse();
+    assert_eq!(paths.len(), n);
+    paths
+}
+
+/// Review of #54, P1: with retention full, restoring the oldest backup must
+/// not delete it, so it can be restored again.
+#[tokio::test]
+async fn restoring_the_oldest_backup_keeps_it() {
+    let db = test_db().await;
+    let backups = fill_retention(&db, 5).await;
+    let oldest = &backups[0];
+
+    db.restore_backup(oldest).await.unwrap();
+    assert!(oldest.exists(), "the restored backup was pruned");
+    // Restoring it again still works.
+    db.restore_backup(oldest).await.unwrap();
+    assert!(oldest.exists());
+}
+
+/// Review of #54, P1: a failed operation removes no backup, and leaves none
+/// of its own behind.
+#[tokio::test]
+async fn a_failed_restore_removes_no_backup() {
+    let db = test_db().await;
+    add(&db, "cli", "current").await;
+    let backups = fill_retention(&db, 5).await;
+    let before = events(&db).await;
+
+    // A NULL title passes the checks but violates NOT NULL on insert, so the
+    // restore fails inside its transaction, after the safety backup.
+    let bad = db.backup_dir().unwrap().join("bad.db");
+    {
+        let legacy = libsql::Builder::new_local(bad.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        legacy
+            .connect()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE events (id INTEGER PRIMARY KEY, tool TEXT, type TEXT, \
+                   title TEXT, timestamp TEXT);
+                 INSERT INTO events VALUES (1, 'cli', 'note', NULL, '2026-01-01T00:00:00Z');",
+            )
+            .await
+            .unwrap();
+    }
+    let err = db.restore_backup(&bad).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("the current memory was not changed"),
+        "{err:#}"
+    );
+
+    assert_eq!(events(&db).await, before);
+    let mut after: Vec<PathBuf> = db
+        .backups()
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.kind == BackupKind::Automatic)
+        .map(|b| b.path)
+        .collect();
+    after.reverse();
+    assert_eq!(after, backups, "no backup removed, none added");
+}
+
+/// Restoring into an empty database takes no safety backup: there is
+/// nothing to lose.
+#[tokio::test]
+async fn restoring_into_an_empty_database_takes_no_safety_backup() {
+    let source = test_db().await;
+    add(&source, "cli", "event").await;
+    let snapshot = source.backup().await.unwrap();
+    let db = test_db().await;
+
+    let outcome = db.restore_backup(&snapshot.path).await.unwrap();
+    assert_eq!(outcome.restored_events, 1);
+    assert!(outcome.safety_backup.is_none());
+    assert!(db.backups().unwrap().is_empty());
+}
+
+/// Leftovers of an interrupted backup or restore are removed once they are
+/// old enough that nothing can still be writing them.
+#[tokio::test]
+async fn abandoned_partial_and_scratch_files_are_swept() {
+    let db = test_db().await;
+    let dir = db.backup_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    let make = |name: &str, modified: Option<std::time::SystemTime>| {
+        let path = dir.join(name);
+        let file = std::fs::File::create(&path).unwrap();
+        if let Some(t) = modified {
+            file.set_modified(t).unwrap();
+        }
+        path
+    };
+    let stale_partial = make("auto-20260101T000000000Z-delete.db.partial", Some(old));
+    let stale_scratch = make(".restore-1-20260101T000000000Z.db", Some(old));
+    let fresh_partial = make("auto-20991231T000000000Z-delete.db.partial", None);
+    let unrelated = make("notes.txt", Some(old));
+
+    db.backup().await.unwrap();
+    assert!(!stale_partial.exists());
+    assert!(!stale_scratch.exists());
+    assert!(fresh_partial.exists(), "may belong to a backup in progress");
+    assert!(unrelated.exists());
+}
+
 /// The restore takes a backup of the memory it replaces, so a restore can
 /// itself be undone.
 #[tokio::test]
@@ -491,7 +617,7 @@ async fn invalid_backups_are_refused_and_change_nothing() {
             .unwrap();
     }
     let err = db.restore_backup(&other).await.unwrap_err();
-    assert!(format!("{err}").contains("no events table"), "{err}");
+    assert!(format!("{err:#}").contains("no events table"), "{err:#}");
 
     let missing = dir.join("missing.db");
     let err = db.restore_backup(&missing).await.unwrap_err();
@@ -620,8 +746,12 @@ async fn in_memory_databases_have_no_backups() {
     let db = Db {
         conn: database.connect().unwrap(),
         path: PathBuf::from(":memory:"),
-        config: traz_core::TrazConfig::resolve(),
+        config: traz_core::TrazConfig {
+            embeddings_enabled: false,
+            ..traz_core::TrazConfig::resolve()
+        },
         write_lock: tokio::sync::Mutex::new(()),
+        pending_backup: std::sync::Mutex::new(None),
     };
     db.migrate().await.unwrap();
     assert_eq!(db.backup_dir(), None);

@@ -23,6 +23,7 @@ mod tests {
                 backup_keep: traz_core::config::DEFAULT_BACKUP_KEEP,
             },
             write_lock: tokio::sync::Mutex::new(()),
+            pending_backup: std::sync::Mutex::new(None),
         };
         db.migrate().await.unwrap();
         db
