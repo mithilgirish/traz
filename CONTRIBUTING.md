@@ -37,6 +37,7 @@ To work on `traz`, you'll need the Rust toolchain installed.
     ```bash
     cargo build
     ```
+    On Windows, put Git for Windows' `usr\bin` folder on `PATH` first (for example `C:\Program Files\Git\usr\bin`): the bundled SQLite build script runs `cp`.
 3.  Run the tests:
     ```bash
     cargo test
