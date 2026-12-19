@@ -14,6 +14,80 @@ pub struct Db {
     pub(crate) write_lock: tokio::sync::Mutex<()>,
 }
 
+/// A connection setting applied every time the database is opened.
+struct Pragma {
+    name: &'static str,
+    value: &'static str,
+    /// What `PRAGMA <name>;` reports once the setting has taken effect.
+    expected: &'static str,
+}
+
+const CONNECTION_PRAGMAS: [Pragma; 4] = [
+    Pragma {
+        name: "journal_mode",
+        value: "WAL",
+        expected: "wal",
+    },
+    Pragma {
+        name: "synchronous",
+        value: "NORMAL",
+        expected: "1",
+    },
+    Pragma {
+        name: "foreign_keys",
+        value: "ON",
+        expected: "1",
+    },
+    Pragma {
+        name: "busy_timeout",
+        value: "5000",
+        expected: "5000",
+    },
+];
+
+/// Apply `pragma`, then read it back and fail only if the value is wrong.
+///
+/// Some pragmas (`journal_mode`, `busy_timeout`) answer the assignment with a
+/// row and others answer with nothing, so the assignment goes through `query`,
+/// which accepts both. `execute` treats a returned row as an error even though
+/// SQLite has already applied the setting, which used to cause a false warning
+/// on every open (#49). Reading the value back afterwards is what decides
+/// whether the setting took effect.
+async fn apply_pragma(conn: &libsql::Connection, pragma: &Pragma) -> Result<()> {
+    let Pragma {
+        name,
+        value,
+        expected,
+    } = pragma;
+    let mut rows = conn
+        .query(&format!("PRAGMA {name} = {value};"), ())
+        .await
+        .with_context(|| format!("Failed to set PRAGMA {name} = {value}"))?;
+    while rows.next().await?.is_some() {}
+
+    let actual = read_pragma(conn, name)
+        .await
+        .with_context(|| format!("Failed to read back PRAGMA {name}"))?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        anyhow::bail!("PRAGMA {name} = {value} did not take effect: it is '{actual}'");
+    }
+    Ok(())
+}
+
+/// The current value of a pragma, as text.
+async fn read_pragma(conn: &libsql::Connection, name: &str) -> Result<String> {
+    let mut rows = conn.query(&format!("PRAGMA {name};"), ()).await?;
+    let row = rows
+        .next()
+        .await?
+        .with_context(|| format!("PRAGMA {name} returned no row"))?;
+    Ok(match row.get_value(0)? {
+        libsql::Value::Integer(n) => n.to_string(),
+        libsql::Value::Text(s) => s,
+        other => format!("{other:?}"),
+    })
+}
+
 impl Db {
     /// Open (or create) the database at `db_path` and run migrations.
     pub async fn open(db_path: &Path) -> Result<Self> {
@@ -51,34 +125,12 @@ impl Db {
             }
         }
 
-        // Tune SQLite/libSQL for single-user, local-first workloads.
-        // journal_mode=WAL is special: it returns a result row ("wal") rather than
-        // erroring on failure (e.g. read-only FS). We must query and verify the value.
-        {
-            let mut rows = conn.query("PRAGMA journal_mode = WAL;", ()).await;
-            match rows.as_mut() {
-                Err(e) => tracing::warn!("Failed to set PRAGMA journal_mode = WAL: {}", e),
-                Ok(rows) => match rows.next().await {
-                    Ok(Some(row)) => {
-                        let mode: String = row.get(0).unwrap_or_default();
-                        if mode != "wal" {
-                            tracing::warn!(
-                                "PRAGMA journal_mode = WAL not applied; actual mode: '{}'",
-                                mode
-                            );
-                        }
-                    }
-                    _ => tracing::warn!("PRAGMA journal_mode = WAL returned no result row"),
-                },
-            }
-        }
-        for pragma in [
-            "PRAGMA synchronous = NORMAL;",
-            "PRAGMA foreign_keys = ON;",
-            "PRAGMA busy_timeout = 5000;",
-        ] {
-            if let Err(e) = conn.execute(pragma, ()).await {
-                tracing::warn!("Failed to set pragma '{}': {}", pragma, e);
+        // Tune SQLite/libSQL for single-user, local-first workloads. A setting
+        // that cannot be applied is not fatal (e.g. WAL on a read-only file
+        // system), but it is reported.
+        for pragma in &CONNECTION_PRAGMAS {
+            if let Err(e) = apply_pragma(&conn, pragma).await {
+                tracing::warn!("{e:#}");
             }
         }
 
@@ -340,5 +392,54 @@ mod tests {
 
         drop(db);
         fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    /// #49: every pragma set on open must actually be in effect, and setting
+    /// one that answers with a row (busy_timeout) must not count as a failure.
+    #[tokio::test]
+    async fn test_open_applies_every_connection_pragma() {
+        let (db_path, temp_dir) = get_temp_db_path();
+        let db = Db::open(&db_path).await.unwrap();
+
+        for (name, expected) in [
+            ("busy_timeout", "5000"),
+            ("foreign_keys", "1"),
+            ("synchronous", "1"),
+            ("journal_mode", "wal"),
+        ] {
+            assert_eq!(
+                read_pragma(&db.conn, name).await.unwrap(),
+                expected,
+                "{name}"
+            );
+        }
+        for pragma in &CONNECTION_PRAGMAS {
+            apply_pragma(&db.conn, pragma)
+                .await
+                .unwrap_or_else(|e| panic!("{} reported a failure: {e:#}", pragma.name));
+        }
+
+        drop(db);
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    /// A setting SQLite silently refuses is still reported: an in-memory
+    /// database cannot use WAL and stays in "memory" mode.
+    #[tokio::test]
+    async fn test_apply_pragma_reports_a_setting_that_did_not_take_effect() {
+        let db = libsql::Builder::new_local(":memory:")
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+
+        let err = apply_pragma(&conn, &CONNECTION_PRAGMAS[0])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "PRAGMA journal_mode = WAL did not take effect: it is 'memory'"
+        );
     }
 }
