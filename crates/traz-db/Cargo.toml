@@ -21,3 +21,4 @@ tokio = { workspace = true, features = ["rt"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 uuid = { workspace = true, features = ["v4"] }
+tempfile = "3.27.0"

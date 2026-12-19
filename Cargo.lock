@@ -4547,6 +4547,7 @@ dependencies = [
  "libsql",
  "libsql-sys",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "traz-core",

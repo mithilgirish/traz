@@ -1,4 +1,5 @@
-use std::time::Instant;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use traz_core::Event;
 use traz_db::Db;
 
@@ -86,7 +87,26 @@ pub struct App {
     pub show_timeline: bool,
     pub show_gutters: bool,
     pub selected_setting: usize, // Index for selected setting in settings modal (0 to 2)
+    /// The key list is shown over the current screen.
+    pub show_help: bool,
+    /// How many of the newest events are loaded; grows a page at a time.
+    pub load_limit: u32,
+    /// The database's change counter at the last check, to notice events
+    /// other processes (agents, hooks, the CLI) write while traz is open.
+    pub data_version: Option<i64>,
+    /// When the database was last checked for changes.
+    pub last_poll: Option<Instant>,
+    /// Events that arrived while traz was open, and when.
+    pub fresh: HashMap<i64, Instant>,
+    /// How many events arrived in the last refresh, shown briefly.
+    pub new_arrivals: Option<(usize, Instant)>,
 }
+
+/// How often the list checks the database for changes made elsewhere.
+pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long the "+N new" note stays in the header.
+const ARRIVAL_NOTE: Duration = Duration::from_secs(6);
 
 impl App {
     pub fn new(
@@ -115,7 +135,105 @@ impl App {
             show_timeline: true,
             show_gutters: true,
             selected_setting: 0,
+            show_help: false,
+            load_limit: crate::timeline::PAGE_SIZE,
+            data_version: None,
+            last_poll: None,
+            fresh: HashMap::new(),
+            new_arrivals: None,
         }
+    }
+
+    /// How many events exist beyond those loaded.
+    pub fn remaining(&self) -> i64 {
+        (self.total_count - self.all_events.len() as i64).max(0)
+    }
+
+    /// Whether event `id` arrived recently enough to be highlighted.
+    pub fn is_fresh(&self, id: i64) -> bool {
+        self.fresh
+            .get(&id)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(crate::timeline::FRESH_SECS))
+    }
+
+    /// How many events arrived in the last refresh, while that is news.
+    pub fn arrivals(&self) -> Option<usize> {
+        self.new_arrivals
+            .filter(|(_, at)| at.elapsed() < ARRIVAL_NOTE)
+            .map(|(n, _)| n)
+    }
+
+    /// Load the next page of older events, keeping the selection.
+    pub async fn load_more(&mut self) -> anyhow::Result<()> {
+        if self.remaining() == 0 {
+            return Ok(());
+        }
+        self.load_limit = self.load_limit.saturating_add(crate::timeline::PAGE_SIZE);
+        self.refresh(false).await
+    }
+
+    /// Re-read the loaded events. The selection stays on the same event
+    /// (by ID) when it still exists, so rows arriving above it do not move
+    /// it. With `mark_new`, events not seen before are highlighted.
+    ///
+    /// Search results are left as they are: they are re-run only when the
+    /// query changes.
+    pub async fn refresh(&mut self, mark_new: bool) -> anyhow::Result<()> {
+        let selected_id = self.events.get(self.selected).and_then(|e| e.id);
+        let known: std::collections::HashSet<i64> =
+            self.all_events.iter().filter_map(|e| e.id).collect();
+
+        let events = self.db.get_latest_events(self.load_limit).await?;
+        self.total_count = self.db.count_events().await.unwrap_or(0);
+
+        if mark_new {
+            let now = Instant::now();
+            let newest_known = known.iter().max().copied().unwrap_or(0);
+            let arrived: Vec<i64> = events
+                .iter()
+                .filter_map(|e| e.id)
+                .filter(|id| *id > newest_known && !known.contains(id))
+                .collect();
+            if !arrived.is_empty() {
+                self.new_arrivals = Some((arrived.len(), now));
+                self.fresh.extend(arrived.into_iter().map(|id| (id, now)));
+            }
+        }
+        let horizon = Duration::from_secs(crate::timeline::FRESH_SECS);
+        self.fresh.retain(|_, at| at.elapsed() < horizon);
+
+        self.all_events = events;
+        if self.search_query.is_empty() {
+            self.events = self.all_events.clone();
+            self.search_scores.clear();
+            if let Some(i) =
+                selected_id.and_then(|id| self.events.iter().position(|e| e.id == Some(id)))
+            {
+                self.selected = i;
+            }
+        }
+        self.selected = self.selected.min(self.events.len().saturating_sub(1));
+        Ok(())
+    }
+
+    /// Every [`POLL_INTERVAL`], check whether another process changed the
+    /// database, and if so refresh the list. Skipped while typing a search.
+    pub async fn poll_for_changes(&mut self) -> anyhow::Result<()> {
+        if self.mode == AppMode::Search
+            || self
+                .last_poll
+                .is_some_and(|at| at.elapsed() < POLL_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.last_poll = Some(Instant::now());
+        let version = self.db.data_version().await?;
+        let changed = self.data_version.is_some_and(|v| v != version);
+        self.data_version = Some(version);
+        if changed {
+            self.refresh(true).await?;
+        }
+        Ok(())
     }
 
     /// Update the current events list based on search.
@@ -168,12 +286,12 @@ impl App {
     }
 
     /// Reload events from the database
+    /// Re-read events after this app changed them (undo, rewind, compress).
     pub async fn reload_events(&mut self) -> anyhow::Result<()> {
-        let events = self.db.get_recent_events(100).await?;
-        let total_count = self.db.count_events().await.unwrap_or(0);
-        self.all_events = events;
-        self.total_count = total_count;
-        self.filter_events().await;
+        self.refresh(false).await?;
+        if !self.search_query.is_empty() {
+            self.filter_events().await;
+        }
         Ok(())
     }
 }

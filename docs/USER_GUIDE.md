@@ -129,15 +129,36 @@ For a rich, visual timeline experience, use the Terminal UI:
 traz tui
 ```
 
+### Reading the Timeline
+Events are grouped under day headings ("Today", "Yesterday", "Mon, Dec 14") with how many events each day has. Each row shows:
+
+```
+ Today  3 events
+▍#142 ├● fix        Fix token refresh race     claude-code  main      4m ago
+ #141 ├● feat       Add SSO login page         cursor       feat/sso  14:05
+ #140 └◆ checkpoint Before auth rewrite        claude-code  main      11:30
+```
+
+- **`#142`**: the event ID, the one `traz show`, `traz diff` and `traz rewind` take.
+- **The node**: `●` an event, `◆` a checkpoint, `■` a compressed summary. Its colour is the agent that wrote it; each agent keeps its colour, and events you wrote yourself (`cli`, `git`) are plain.
+- **The type**, shortened: `fix`, `feat`, `refactor`, `decision`, `test` and so on. `revert` and `build fail` are red; `checkpoint` and `summary` are yellow.
+- **The title, the agent, the branch and the time**: minutes ago within the last hour, otherwise the time of day. Narrow terminals drop the branch, then the agent, then the type, so the title always has room.
+
+The newest 100 events are loaded first; the header says how many of the total are loaded, and moving past the last one loads the next 100. **New events appear while traz is open**: events agents, hooks or the CLI record show up within a couple of seconds, their IDs highlighted green for a few seconds and the header noting "+N new". The selected event stays selected.
+
 ### Navigation
+- **`?`**: Show every key. Press `?` or `Esc` to close it.
 - **`k` / `Up Arrow`**: Move up the timeline.
 - **`j` / `Down Arrow`**: Move down the timeline.
+- **`g` / `G`** (or `Home` / `End`): Jump to the newest or the last loaded event.
+- **`PgUp` / `PgDn`**: Move ten events at a time.
 - **`q` / `Esc`**: Quit the TUI.
 
 ### Actions
 - **`Enter`**: Open the Detail View to see the full reasoning, summary, and affected files for an event.
 - **`d`**: View the full source code `diff` (if the AI tool attached one).
-- **`s`**: Enter Semantic Search mode. Type a natural language query and hit enter to instantly filter the timeline.
+- **`/`**: Search by meaning and keywords. Results update as you type; `Enter` keeps them and `Esc` clears the search.
+- **`s`** (or `,`): Settings: theme, the timeline line and event IDs.
 - **`c`**: Compress old events into one summary event. The dialog says how many events from which dates will be replaced, on every branch. **`←`/`→`** change the age (1, 3, 7, 14, 30, 60, 90, 180 or 365 days; 14 to start) and **`e`** lets you write your own summary (up to 500 characters), which goes above the generated list of the compressed events; without one, the list alone is the summary. While you type, every key is text: press **`Esc`** to finish (Enter and pasted line breaks become spaces, so a pasted "yes" cannot confirm the dialog). Confirming compresses exactly the events the dialog showed. If that changes while it is open, nothing is compressed and the dialog shows the new count to confirm again. A backup is taken first.
 - **`u`**: Delete the selected event, after confirming. A backup is taken first (see [Backups and Restoring](#backups-and-restoring)).
 - **`r`**: Rewind the current git branch to the selected event, after confirming. The dialog names the branch and how many later events it will delete, and confirming deletes exactly those events. If anything on the branch changes while the dialog is open (for example an AI tool records a new event), nothing is deleted and the dialog shows the updated list to confirm again. Other branches are kept. The selected event must be on the current branch, and the rewind is refused if git cannot tell which branch that is. The TUI has no all-branches rewind; use `traz rewind <id> --all-branches`.

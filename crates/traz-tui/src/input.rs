@@ -254,8 +254,45 @@ async fn confirm_compress(app: &mut App, dialog: &CompressDialog) -> bool {
     }
 }
 
+/// Rows PgUp/PgDn move in the list.
+const LIST_PAGE: usize = 10;
+
+/// Move the selection `by` events down. Moving past the last loaded event
+/// loads the next page of older ones, so the whole history can be reached.
+async fn move_down(app: &mut App, by: usize) -> anyhow::Result<()> {
+    if app.events.is_empty() {
+        return Ok(());
+    }
+    let target = app.selected + by;
+    if target >= app.events.len() && app.search_query.is_empty() && app.remaining() > 0 {
+        app.load_more().await?;
+    }
+    app.selected = min(target, app.events.len() - 1);
+    Ok(())
+}
+
 /// Process terminal keyboard input. Returns `Ok(true)` if the application should exit.
 pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
+    // The key list covers the screen: keys close it and do nothing else.
+    if app.show_help {
+        if matches!(
+            key.code,
+            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter
+        ) {
+            app.show_help = false;
+        }
+        return Ok(false);
+    }
+    if key.code == KeyCode::Char('?')
+        && matches!(
+            app.mode,
+            AppMode::List | AppMode::Detail(_) | AppMode::Diff(_)
+        )
+    {
+        app.show_help = true;
+        return Ok(false);
+    }
+
     match &app.mode {
         AppMode::List => match key.code {
             KeyCode::Char('q') | KeyCode::Esc => {
@@ -264,8 +301,12 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
             KeyCode::Up | KeyCode::Char('k') => {
                 app.selected = app.selected.saturating_sub(1);
             }
-            KeyCode::Down | KeyCode::Char('j') if !app.events.is_empty() => {
-                app.selected = min(app.selected + 1, app.events.len() - 1);
+            KeyCode::Down | KeyCode::Char('j') => move_down(app, 1).await?,
+            KeyCode::PageDown => move_down(app, LIST_PAGE).await?,
+            KeyCode::PageUp => app.selected = app.selected.saturating_sub(LIST_PAGE),
+            KeyCode::Char('g') | KeyCode::Home => app.selected = 0,
+            KeyCode::Char('G') | KeyCode::End => {
+                app.selected = app.events.len().saturating_sub(1);
             }
             KeyCode::Enter => {
                 if !app.events.is_empty()
@@ -1240,5 +1281,187 @@ mod tests {
             .await
             .unwrap();
         assert!(!compress_state(&app).editing_note);
+    }
+
+    /// An app over `n` events, a minute apart, loaded as `traz tui` loads
+    /// them; also returns the database path for a second connection.
+    async fn app_with_events(n: usize) -> (tempfile::TempDir, App, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("traz.db");
+        let db = Db::open(&path).await.unwrap();
+        for i in 0..n {
+            let mut e = traz_core::Event::new(
+                "cli".into(),
+                "note".into(),
+                format!("event {i}"),
+                None,
+                None,
+                None,
+            );
+            e.timestamp = chrono::Utc::now() - chrono::Duration::minutes((n - i) as i64);
+            db.insert_event(&e).await.unwrap();
+        }
+        let loaded = db
+            .get_latest_events(crate::timeline::PAGE_SIZE)
+            .await
+            .unwrap();
+        let total = db.count_events().await.unwrap();
+        let app = App::new(db, loaded, total, dir.path().join("theme.json"));
+        (dir, app, path)
+    }
+
+    #[tokio::test]
+    async fn the_key_list_opens_with_a_question_mark_and_blocks_other_keys() {
+        let (_dir, mut app, _) = app_with_events(3).await;
+        handle_input(&mut app, press(KeyCode::Char('?')))
+            .await
+            .unwrap();
+        assert!(app.show_help);
+        // While it is open, keys do not act on the list underneath.
+        handle_input(&mut app, press(KeyCode::Char('u')))
+            .await
+            .unwrap();
+        handle_input(&mut app, press(KeyCode::Char('j')))
+            .await
+            .unwrap();
+        assert_eq!(app.mode, AppMode::List);
+        assert_eq!(app.selected, 0);
+        // q closes it rather than quitting traz.
+        assert!(
+            !handle_input(&mut app, press(KeyCode::Char('q')))
+                .await
+                .unwrap()
+        );
+        assert!(!app.show_help);
+
+        // It opens from an event too, and ? is still a letter in a search.
+        handle_input(&mut app, press(KeyCode::Enter)).await.unwrap();
+        handle_input(&mut app, press(KeyCode::Char('?')))
+            .await
+            .unwrap();
+        assert!(app.show_help);
+        handle_input(&mut app, press(KeyCode::Esc)).await.unwrap();
+        assert!(matches!(app.mode, AppMode::Detail(_)));
+        handle_input(&mut app, press(KeyCode::Esc)).await.unwrap();
+        handle_input(&mut app, press(KeyCode::Char('/')))
+            .await
+            .unwrap();
+        handle_input(&mut app, press(KeyCode::Char('?')))
+            .await
+            .unwrap();
+        assert!(!app.show_help);
+        assert_eq!(app.search_query, "?");
+    }
+
+    #[tokio::test]
+    async fn jumps_and_pages_move_the_selection() {
+        let (_dir, mut app, _) = app_with_events(25).await;
+        handle_input(&mut app, press(KeyCode::Char('G')))
+            .await
+            .unwrap();
+        assert_eq!(app.selected, 24);
+        handle_input(&mut app, press(KeyCode::Char('g')))
+            .await
+            .unwrap();
+        assert_eq!(app.selected, 0);
+        handle_input(&mut app, press(KeyCode::PageDown))
+            .await
+            .unwrap();
+        assert_eq!(app.selected, 10);
+        handle_input(&mut app, press(KeyCode::PageUp))
+            .await
+            .unwrap();
+        assert_eq!(app.selected, 0);
+        for _ in 0..5 {
+            handle_input(&mut app, press(KeyCode::PageDown))
+                .await
+                .unwrap();
+        }
+        assert_eq!(app.selected, 24, "stops at the last event");
+    }
+
+    /// Only the newest page is loaded; moving past its end loads the next,
+    /// so every event can be reached (it used to stop at 100).
+    #[tokio::test]
+    async fn moving_past_the_end_loads_older_events() {
+        let (_dir, mut app, _) = app_with_events(105).await;
+        assert_eq!(app.events.len(), 100);
+        assert_eq!(app.remaining(), 5);
+        handle_input(&mut app, press(KeyCode::Char('G')))
+            .await
+            .unwrap();
+        let last_loaded = app.events[99].id;
+        handle_input(&mut app, press(KeyCode::Char('j')))
+            .await
+            .unwrap();
+        assert_eq!(app.events.len(), 105);
+        assert_eq!(app.remaining(), 0);
+        assert_eq!(app.selected, 100);
+        assert_eq!(
+            app.events[99].id, last_loaded,
+            "older events are added below"
+        );
+        assert_eq!(app.events[104].title, "event 0");
+        handle_input(&mut app, press(KeyCode::Char('G')))
+            .await
+            .unwrap();
+        handle_input(&mut app, press(KeyCode::Char('j')))
+            .await
+            .unwrap();
+        assert_eq!(app.selected, 104, "nothing older to load");
+    }
+
+    /// Events written by another process (an agent, a hook, the CLI) show up
+    /// without restarting, highlighted, and the selection stays put.
+    #[tokio::test]
+    async fn events_written_elsewhere_appear_while_open() {
+        let (_dir, mut app, path) = app_with_events(3).await;
+        app.selected = 1;
+        let watched = app.events[1].id;
+        app.poll_for_changes().await.unwrap();
+        assert_eq!(app.events.len(), 3, "nothing changed yet");
+
+        let agent = Db::open(&path).await.unwrap();
+        let new = traz_core::Event::new(
+            "claude-code".into(),
+            "bug_fix".into(),
+            "Fix token refresh".into(),
+            None,
+            None,
+            None,
+        );
+        let new_id = agent.insert_event(&new).await.unwrap();
+
+        // Checks are spaced out; a check right away waits its turn.
+        app.poll_for_changes().await.unwrap();
+        assert_eq!(app.events.len(), 3);
+        app.last_poll = None;
+        app.poll_for_changes().await.unwrap();
+
+        assert_eq!(app.events.len(), 4);
+        assert_eq!(app.total_count, 4);
+        assert_eq!(app.events[0].title, "Fix token refresh");
+        assert_eq!(app.events[app.selected].id, watched, "selection kept");
+        assert!(app.is_fresh(new_id));
+        assert!(!app.is_fresh(app.events[1].id.unwrap()));
+        assert_eq!(app.arrivals(), Some(1));
+        drop(agent);
+    }
+
+    /// A search's results are not replaced by a refresh.
+    #[tokio::test]
+    async fn a_refresh_leaves_search_results_alone() {
+        let (_dir, mut app, path) = app_with_events(3).await;
+        app.search_query = "event 1".into();
+        app.events.truncate(1);
+        app.poll_for_changes().await.unwrap();
+        let agent = Db::open(&path).await.unwrap();
+        let e = traz_core::Event::new("cursor".into(), "note".into(), "x".into(), None, None, None);
+        agent.insert_event(&e).await.unwrap();
+        app.last_poll = None;
+        app.poll_for_changes().await.unwrap();
+        assert_eq!(app.events.len(), 1);
+        assert_eq!(app.all_events.len(), 4);
+        drop(agent);
     }
 }
