@@ -116,7 +116,7 @@ traz tui
 - **`d`**: View the full source code `diff` (if the AI tool attached one).
 - **`s`**: Enter Semantic Search mode. Type a natural language query and hit enter to instantly filter the timeline.
 - **`u`**: Delete the selected event, after confirming.
-- **`r`**: Rewind the current git branch to the selected event, after confirming. The dialog names the branch and how many later events it will delete. Other branches are kept. The selected event must be on the current branch, and the rewind is refused if git cannot tell which branch that is. The TUI has no all-branches rewind; use `traz rewind <id> --all-branches`.
+- **`r`**: Rewind the current git branch to the selected event, after confirming. The dialog names the branch and how many later events it will delete, and confirming deletes exactly those events. If anything on the branch changes while the dialog is open (for example an AI tool records a new event), nothing is deleted and the dialog shows the updated list to confirm again. Other branches are kept. The selected event must be on the current branch, and the rewind is refused if git cannot tell which branch that is. The TUI has no all-branches rewind; use `traz rewind <id> --all-branches`.
 
 ---
 

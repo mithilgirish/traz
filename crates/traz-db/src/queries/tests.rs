@@ -2197,7 +2197,7 @@ mod tests {
                         branch: scope_branch.map(str::to_owned),
                     }
                 );
-                assert!(db.count_rewind(anchor, on(scope_branch)).await.is_err());
+                assert!(db.preview_rewind(anchor, on(scope_branch)).await.is_err());
             }
             assert_eq!(snapshot(&db).await, before);
             assert!(db.conn.is_autocommit(), "transaction left open");
@@ -2215,7 +2215,7 @@ mod tests {
                     rewind_error(err),
                     RewindError::AnchorNotFound { anchor_id: missing }
                 );
-                assert!(db.count_rewind(missing, scope).await.is_err());
+                assert!(db.preview_rewind(missing, scope).await.is_err());
             }
             assert_eq!(titles(&db).await, set(&["only"]));
         }
@@ -2239,25 +2239,192 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn count_matches_what_the_rewind_deletes() {
+        async fn preview_lists_exactly_what_the_rewind_deletes() {
             let db = test_db().await;
             let anchor = note(&db, "cli", MAIN, "anchor").await;
+            let mut on_main = Vec::new();
+            let mut everywhere = Vec::new();
             for i in 0..3 {
-                note(&db, "cli", MAIN, &format!("main {i}")).await;
-                note(&db, "cli", FEATURE_A, &format!("a {i}")).await;
+                let m = note(&db, "cli", MAIN, &format!("main {i}")).await;
+                let a = note(&db, "cli", FEATURE_A, &format!("a {i}")).await;
+                on_main.push(m);
+                everywhere.extend([m, a]);
             }
 
-            assert_eq!(db.count_rewind(anchor, on(MAIN)).await.unwrap(), 3);
-            assert_eq!(
-                db.count_rewind(anchor, RewindScope::AllBranches)
-                    .await
-                    .unwrap(),
-                6
-            );
-            // Counting deletes nothing.
+            let preview = db.preview_rewind(anchor, on(MAIN)).await.unwrap();
+            assert_eq!(preview.anchor_id(), anchor);
+            assert_eq!(preview.scope(), on(MAIN));
+            assert_eq!(preview.event_ids(), on_main.as_slice());
+            assert_eq!(preview.event_count(), 3);
+            let all = db
+                .preview_rewind(anchor, RewindScope::AllBranches)
+                .await
+                .unwrap();
+            assert_eq!(all.scope(), RewindScope::AllBranches);
+            assert_eq!(all.event_ids(), everywhere.as_slice());
+            // Previewing deletes nothing.
             assert_eq!(db.get_all_events().await.unwrap().len(), 7);
-            let out = rewind(&db, anchor, on(MAIN)).await.unwrap();
+
+            let out = db.rewind_previewed(&preview).await.unwrap();
             assert_eq!(out.deleted_events, 3);
+            assert_eq!(titles(&db).await, set(&["anchor", "a 0", "a 1", "a 2"]));
+        }
+
+        // Review of #51, P1: an event written after the prompt was shown is
+        // never deleted unseen. Covers both reproduced cases: a preview of 0
+        // and a preview of 1, each followed by one new event.
+        #[tokio::test]
+        async fn confirmed_rewind_refuses_if_an_event_was_added_since_the_preview() {
+            for already_after in [0, 1] {
+                let db = test_db().await;
+                let anchor = note(&db, "cli", MAIN, "anchor").await;
+                for i in 0..already_after {
+                    note(&db, "cli", MAIN, &format!("shown {i}")).await;
+                }
+                let preview = db.preview_rewind(anchor, on(MAIN)).await.unwrap();
+                assert_eq!(preview.event_count(), already_after);
+
+                note(&db, "claude-code", MAIN, "written while confirming").await;
+                let before = snapshot(&db).await;
+
+                let err = db.rewind_previewed(&preview).await.unwrap_err();
+                assert!(format!("{err}").contains("nothing was deleted"), "{err}");
+                assert_eq!(
+                    rewind_error(err),
+                    RewindError::SelectionChanged {
+                        anchor_id: anchor,
+                        previewed: already_after,
+                        now: already_after + 1,
+                    }
+                );
+                assert_eq!(snapshot(&db).await, before, "nothing deleted");
+                assert!(db.conn.is_autocommit(), "transaction left open");
+
+                // A fresh preview shows the new event and can be confirmed.
+                let again = db.preview_rewind(anchor, on(MAIN)).await.unwrap();
+                assert_eq!(again.event_count(), already_after + 1);
+                let out = db.rewind_previewed(&again).await.unwrap();
+                assert_eq!(out.deleted_events, already_after + 1);
+                assert_eq!(titles(&db).await, set(&["anchor"]));
+            }
+        }
+
+        // Review of #51, P1, third case: the count is unchanged but the event
+        // is a different one. Comparing counts alone would delete it.
+        #[tokio::test]
+        async fn confirmed_rewind_refuses_if_an_event_was_swapped_since_the_preview() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            let shown = note(&db, "cli", MAIN, "shown").await;
+            let preview = db.preview_rewind(anchor, on(MAIN)).await.unwrap();
+
+            assert!(db.delete_event(shown).await.unwrap());
+            note(&db, "claude-code", MAIN, "replacement").await;
+
+            let err = db.rewind_previewed(&preview).await.unwrap_err();
+            assert_eq!(
+                rewind_error(err),
+                RewindError::SelectionChanged {
+                    anchor_id: anchor,
+                    previewed: 1,
+                    now: 1,
+                }
+            );
+            assert_eq!(titles(&db).await, set(&["anchor", "replacement"]));
+        }
+
+        #[tokio::test]
+        async fn confirmed_rewind_refuses_if_events_were_removed_since_the_preview() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            let gone = note(&db, "cli", MAIN, "gone").await;
+            note(&db, "cli", MAIN, "kept").await;
+            let preview = db.preview_rewind(anchor, on(MAIN)).await.unwrap();
+
+            assert!(db.delete_event(gone).await.unwrap());
+            let err = db.rewind_previewed(&preview).await.unwrap_err();
+            assert!(matches!(
+                rewind_error(err),
+                RewindError::SelectionChanged {
+                    previewed: 2,
+                    now: 1,
+                    ..
+                }
+            ));
+            assert_eq!(titles(&db).await, set(&["anchor", "kept"]));
+        }
+
+        // Activity outside the rewind's scope doesn't change what it deletes,
+        // so it doesn't invalidate the confirmation.
+        #[tokio::test]
+        async fn activity_on_other_branches_does_not_invalidate_a_preview() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            note(&db, "cli", MAIN, "shown").await;
+            let preview = db.preview_rewind(anchor, on(MAIN)).await.unwrap();
+
+            note(&db, "cursor", FEATURE_A, "a meanwhile").await;
+            note(&db, "cursor", None, "outside meanwhile").await;
+
+            let out = db.rewind_previewed(&preview).await.unwrap();
+            assert_eq!(out.deleted_events, 1);
+            assert_eq!(
+                titles(&db).await,
+                set(&["anchor", "a meanwhile", "outside meanwhile"])
+            );
+        }
+
+        #[tokio::test]
+        async fn confirmed_rewind_rechecks_the_anchor() {
+            let db = test_db().await;
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            note(&db, "cli", MAIN, "after").await;
+            let preview = db.preview_rewind(anchor, on(MAIN)).await.unwrap();
+
+            assert!(db.delete_event(anchor).await.unwrap());
+            let err = db.rewind_previewed(&preview).await.unwrap_err();
+            assert_eq!(
+                rewind_error(err),
+                RewindError::AnchorNotFound { anchor_id: anchor }
+            );
+            assert_eq!(titles(&db).await, set(&["after"]));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn one_preview_confirmed_twice_deletes_once() {
+            let db = Arc::new(test_db().await);
+            let anchor = note(&db, "cli", MAIN, "anchor").await;
+            for i in 0..5 {
+                note(&db, "cli", MAIN, &format!("after {i}")).await;
+            }
+            let preview = db.preview_rewind(anchor, on(MAIN)).await.unwrap();
+
+            let tasks: Vec<_> = (0..2)
+                .map(|_| {
+                    let db = Arc::clone(&db);
+                    let preview = preview.clone();
+                    tokio::spawn(async move { db.rewind_previewed(&preview).await })
+                })
+                .collect();
+            let mut results = Vec::new();
+            for t in tasks {
+                results.push(t.await.unwrap());
+            }
+            let deleted: Vec<u64> = results
+                .iter()
+                .filter_map(|r| r.as_ref().ok().map(|o| o.deleted_events))
+                .collect();
+            assert_eq!(deleted, vec![5], "exactly one confirmation deletes");
+            let refused = results.into_iter().find_map(|r| r.err()).unwrap();
+            assert!(matches!(
+                rewind_error(refused),
+                RewindError::SelectionChanged {
+                    previewed: 5,
+                    now: 0,
+                    ..
+                }
+            ));
+            assert_eq!(titles(&db).await, set(&["anchor"]));
         }
 
         // A new branch's first event is parented to the latest `main` event,
@@ -2419,7 +2586,7 @@ mod tests {
 
             let long = "b".repeat(crate::MAX_FIELD_LEN + 1);
             assert!(rewind(&db, anchor, on(Some(&long))).await.is_err());
-            assert!(db.count_rewind(anchor, on(Some(&long))).await.is_err());
+            assert!(db.preview_rewind(anchor, on(Some(&long))).await.is_err());
             assert_eq!(db.get_all_events().await.unwrap().len(), 2);
         }
     }

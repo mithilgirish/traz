@@ -26,15 +26,63 @@ async fn request_rewind(app: &mut App, anchor: i64, return_to: AppMode) {
     };
     match app
         .db
-        .count_rewind(anchor, RewindScope::Branch(branch.as_deref()))
+        .preview_rewind(anchor, RewindScope::Branch(branch.as_deref()))
         .await
     {
-        Ok(count) => {
-            app.rewind_count = count;
+        Ok(preview) => {
             app.previous_mode = Some(return_to);
-            app.mode = AppMode::Confirm(ConfirmAction::Rewind { anchor, branch });
+            app.mode = AppMode::Confirm(ConfirmAction::Rewind(preview));
         }
         Err(e) => app.set_status(&format!("✗ {e}")),
+    }
+}
+
+/// Perform a confirmed rewind. Returns `true` if the dialog should stay open:
+/// memory changed since the preview, so nothing was deleted and the dialog now
+/// shows a fresh preview to confirm again.
+async fn confirm_rewind(app: &mut App, preview: &traz_db::RewindPreview) -> bool {
+    let label = branch_label(match preview.scope() {
+        RewindScope::Branch(branch) => branch,
+        RewindScope::AllBranches => None,
+    });
+    match app.db.rewind_previewed(preview).await {
+        Ok(outcome) => {
+            app.set_status(&format!(
+                "✓ Rewound {} — {} events removed",
+                label, outcome.deleted_events
+            ));
+            false
+        }
+        Err(e)
+            if matches!(
+                e.downcast_ref::<traz_db::RewindError>(),
+                Some(traz_db::RewindError::SelectionChanged { .. })
+            ) =>
+        {
+            match app
+                .db
+                .preview_rewind(preview.anchor_id(), preview.scope())
+                .await
+            {
+                Ok(fresh) => {
+                    app.set_status(&format!(
+                        "✗ Memory changed while you were confirming; nothing was deleted. \
+                         Review: {} events now. Press y again to rewind",
+                        fresh.event_count()
+                    ));
+                    app.mode = AppMode::Confirm(ConfirmAction::Rewind(fresh));
+                    true
+                }
+                Err(e) => {
+                    app.set_status(&format!("✗ {e}"));
+                    false
+                }
+            }
+        }
+        Err(e) => {
+            app.set_status(&format!("✗ {e}"));
+            false
+        }
     }
 }
 
@@ -186,19 +234,12 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
                             app.set_status(&format!("✗ {}", e));
                         }
                     },
-                    ConfirmAction::Rewind { anchor, branch } => {
-                        let scope = RewindScope::Branch(branch.as_deref());
-                        match app.db.rewind_to(*anchor, scope).await {
-                            Ok(outcome) => {
-                                app.set_status(&format!(
-                                    "✓ Rewound {} — {} events removed",
-                                    branch_label(branch.as_deref()),
-                                    outcome.deleted_events
-                                ));
-                            }
-                            Err(e) => {
-                                app.set_status(&format!("✗ {}", e));
-                            }
+                    ConfirmAction::Rewind(preview) => {
+                        let preview = preview.clone();
+                        if confirm_rewind(app, &preview).await {
+                            // Ask again with the fresh preview.
+                            app.reload_events().await?;
+                            return Ok(false);
                         }
                     }
                     ConfirmAction::Compress => {
@@ -555,14 +596,12 @@ mod tests {
         handle_input(&mut app, press(KeyCode::Char('r')))
             .await
             .unwrap();
-        assert_eq!(
-            app.mode,
-            AppMode::Confirm(ConfirmAction::Rewind {
-                anchor,
-                branch: Some("feature-a".to_string())
-            })
-        );
-        assert_eq!(app.rewind_count, 2);
+        let AppMode::Confirm(ConfirmAction::Rewind(preview)) = &app.mode else {
+            panic!("expected the rewind dialog, got {:?}", app.mode);
+        };
+        assert_eq!(preview.anchor_id(), anchor);
+        assert_eq!(preview.scope(), RewindScope::Branch(Some("feature-a")));
+        assert_eq!(preview.event_count(), 2);
 
         handle_input(&mut app, press(KeyCode::Char('y')))
             .await
@@ -658,6 +697,73 @@ mod tests {
             titles(&app).await,
             ["a anchor", "main after", "main before"]
         );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Review of #51, P1: an event written while the dialog is open is never
+    // deleted unseen. Confirming deletes nothing and shows the new list.
+    #[tokio::test]
+    async fn test_rewind_refuses_events_written_while_confirming() {
+        let (mut app, dir, anchor, _) = rewind_app("rewind_race").await;
+        app.branch_probe = on_feature_a;
+        select(&mut app, anchor);
+        handle_input(&mut app, press(KeyCode::Char('r')))
+            .await
+            .unwrap();
+
+        // Another client writes to this branch before the user presses y.
+        let late = traz_core::Event::new(
+            "claude-code".to_string(),
+            "note".to_string(),
+            "written while confirming".to_string(),
+            None,
+            None,
+            None,
+        )
+        .with_branch(Some("feature-a".to_string()));
+        app.db.insert_event(&late).await.unwrap();
+
+        handle_input(&mut app, press(KeyCode::Char('y')))
+            .await
+            .unwrap();
+        assert_eq!(titles(&app).await.len(), 6, "nothing was deleted");
+        let status = app.status_message.clone().unwrap();
+        assert!(status.contains("nothing was deleted"), "{status}");
+        let AppMode::Confirm(ConfirmAction::Rewind(fresh)) = &app.mode else {
+            panic!("expected the dialog to stay open, got {:?}", app.mode);
+        };
+        assert_eq!(fresh.event_count(), 3, "the new event is now listed");
+
+        // Confirming the refreshed dialog deletes what it now shows.
+        handle_input(&mut app, press(KeyCode::Char('y')))
+            .await
+            .unwrap();
+        assert_eq!(app.mode, AppMode::List);
+        assert_eq!(
+            titles(&app).await,
+            ["a anchor", "main after", "main before"]
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn test_rewind_dialog_closes_if_the_anchor_disappears() {
+        let (mut app, dir, anchor, _) = rewind_app("rewind_gone").await;
+        app.branch_probe = on_feature_a;
+        select(&mut app, anchor);
+        handle_input(&mut app, press(KeyCode::Char('r')))
+            .await
+            .unwrap();
+
+        assert!(app.db.delete_event(anchor).await.unwrap());
+        handle_input(&mut app, press(KeyCode::Char('y')))
+            .await
+            .unwrap();
+        assert_eq!(app.mode, AppMode::List);
+        assert!(app.status_message.clone().unwrap().contains("not found"));
+        assert_eq!(titles(&app).await.len(), 4, "only the anchor is gone");
 
         let _ = fs::remove_dir_all(dir);
     }

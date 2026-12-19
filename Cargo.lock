@@ -4601,6 +4601,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "traz-core",
  "traz-db",
