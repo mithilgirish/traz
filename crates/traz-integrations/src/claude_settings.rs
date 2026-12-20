@@ -153,6 +153,13 @@ fn exclude_from_git(project_dir: &Path) {
     let Ok(mut text) = crate::git::read_existing(&exclude) else {
         return;
     };
+    // Tracked files are never "ignored", so check the file itself too.
+    if text
+        .lines()
+        .any(|l| l.trim() == ".claude/settings.local.json")
+    {
+        return;
+    }
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -197,6 +204,33 @@ mod tests {
         let d = std::env::temp_dir().join(format!("traz_claude_settings_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         Dir(d)
+    }
+
+    #[test]
+    fn the_settings_file_is_kept_out_of_git_once() {
+        let d = dir();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&d.0)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        let bin = Path::new("/opt/traz");
+        install_claude_hooks(&d.0, bin).unwrap();
+        // Even when the file is tracked (so git never reports it ignored),
+        // running again does not add the line again.
+        git(&["add", "-f", ".claude/settings.local.json"]);
+        install_claude_hooks(&d.0, bin).unwrap();
+        install_claude_hooks(&d.0, bin).unwrap();
+        let exclude = std::fs::read_to_string(d.0.join(".git/info/exclude")).unwrap();
+        assert_eq!(
+            exclude.matches(".claude/settings.local.json").count(),
+            1,
+            "{exclude}"
+        );
     }
 
     #[test]

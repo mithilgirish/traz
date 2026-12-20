@@ -531,11 +531,19 @@ traz add --tool git --event-type pre_push \
 
 /// `existing` without the script an older traz added to hook `name`.
 fn without_legacy(existing: &str, name: &str) -> String {
-    let normalized = existing.replace("\r\n", "\n");
-    LEGACY_HOOKS
-        .iter()
-        .filter(|(n, _)| *n == name)
-        .fold(normalized, |text, (_, old)| text.replacen(old, "", 1))
+    let Some((_, old)) = LEGACY_HOOKS.iter().find(|(n, _)| *n == name) else {
+        return existing.to_string();
+    };
+    if existing.contains(old) {
+        return existing.replacen(old, "", 1);
+    }
+    // A hook saved with Windows line endings: match it that way, and
+    // otherwise leave the file exactly as it is.
+    let crlf = old.replace('\n', "\r\n");
+    if existing.contains(&crlf) {
+        return existing.replacen(&crlf, "", 1);
+    }
+    existing.to_string()
 }
 
 /// `path` quoted for a POSIX shell. On Windows the path uses forward
@@ -580,7 +588,8 @@ pub fn hook_block(name: &str, traz_bin: &Path) -> String {
              # Strip credentials embedded in the remote URL (https://user:token@host/...).\n\
              remote=$(printf '%s' \"$2\" | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/]*@#\\1#')\n\
              commits=$(git log \"$1/$branch..HEAD\" --oneline 2>/dev/null | head -10)\n\
-             run add --tool git --event-type pre_push \\\n  \
+             # A push the hook's own checks rejected is not recorded.\n\
+             [ \"$__traz_rc\" = 0 ] && run add --tool git --event-type pre_push \\\n  \
              --title \"Pushed $branch to ${remote:-$1}\" \\\n  \
              --summary \"${commits:-No new commits, or no upstream branch.}\""
         }
@@ -623,6 +632,17 @@ pub(crate) fn read_existing(path: &Path) -> Result<String> {
 /// Write `content` to `path` through a temporary file and a rename, so an
 /// interrupted write never leaves a half-written file.
 pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    // Write through a link (dotfile managers link configs into place)
+    // rather than replacing the link with a plain file.
+    let resolved;
+    let path = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        resolved = std::fs::canonicalize(path)
+            .map_err(|e| anyhow::anyhow!("could not follow the link {}: {e}", path.display()))?;
+        resolved.as_path()
+    } else {
+        path
+    };
+    let permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -631,6 +651,9 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
     ));
     std::fs::write(&tmp, content)
+        // Keep the file's permissions (a config holding tokens may be
+        // readable only by its owner).
+        .and_then(|_| permissions.map_or(Ok(()), |p| std::fs::set_permissions(&tmp, p)))
         .and_then(|_| std::fs::rename(&tmp, path))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
@@ -718,6 +741,14 @@ pub fn install_hook(repo_path: &Path, name: &str, traz_bin: &Path) -> Result<std
     Ok(path)
 }
 
+/// The `core.hooksPath` setting of the repository at `repo_path`, if set.
+pub fn custom_hooks_path(repo_path: &Path) -> Option<String> {
+    git_in(Some(repo_path), &["config", "--get", "core.hooksPath"])
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+}
+
 /// Install every hook in [`HOOK_NAMES`]; returns their paths.
 ///
 /// Refuses when `core.hooksPath` is set: the hooks then live in a shared,
@@ -725,14 +756,11 @@ pub fn install_hook(repo_path: &Path, name: &str, traz_bin: &Path) -> Result<std
 /// where traz's machine-specific block does not belong.
 pub fn install_hooks(repo_path: &Path, traz_bin: &Path) -> Result<Vec<std::path::PathBuf>> {
     hooks_dir(repo_path)?;
-    if let Ok(custom) = git_in(Some(repo_path), &["config", "--get", "core.hooksPath"])
-        && !custom.trim().is_empty()
-    {
+    if let Some(custom) = custom_hooks_path(repo_path) {
         anyhow::bail!(
-            "git is set to use the hooks in `{}` (core.hooksPath), which may be shared \
+            "git is set to use the hooks in `{custom}` (core.hooksPath), which may be shared \
              with other repositories or people, so traz did not change them. To record \
              commits, add `\"{}\" capture` to its post-commit hook",
-            custom.trim(),
             traz_bin.display()
         );
     }
@@ -811,6 +839,10 @@ mod tests {
             hook_block("post-merge", bin)
                 .contains(r#"( run capture --range "$old..$new" ) </dev/null >/dev/null 2>&1 &"#),
             "a pull records the commits it brings in, in the background"
+        );
+        assert!(
+            hook_block("pre-push", bin).contains(r#"[ "$__traz_rc" = 0 ] && run add"#),
+            "a push the user's checks rejected is not recorded"
         );
         for name in HOOK_NAMES {
             let block = hook_block(name, bin);
@@ -1105,6 +1137,23 @@ mod tests {
             !post_commit.contains("traz capture 2>/dev/null"),
             "{post_commit}"
         );
+
+        // Windows line endings: the old script is still found, and the
+        // user's lines keep their endings.
+        let old = LEGACY_HOOKS
+            .iter()
+            .find(|(n, _)| *n == "post-commit")
+            .unwrap()
+            .1;
+        let crlf = format!("#!/bin/sh\r\necho mine\r\n{}", old.replace('\n', "\r\n"));
+        fs::write(hooks.join("post-commit"), &crlf).unwrap();
+        install_hook(&dir.0, "post-commit", bin).unwrap();
+        let upgraded = fs::read_to_string(hooks.join("post-commit")).unwrap();
+        assert!(
+            upgraded.starts_with("#!/bin/sh\r\necho mine\r\n# >>> traz post-commit >>>"),
+            "{upgraded:?}"
+        );
+        assert!(!upgraded.contains("2>/dev/null || true"));
     }
 
     #[test]
@@ -1144,6 +1193,32 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&refs.stdout).trim().is_empty(),
             "nothing was pushed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewriting_a_file_keeps_its_permissions_and_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("atomic");
+        let real = dir.0.join("real.json");
+        fs::write(&real, "{}").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.0.join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        write_atomic(&link, "{\"a\":1}").unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "still a link"
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), "{\"a\":1}");
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 

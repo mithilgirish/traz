@@ -1452,10 +1452,16 @@ fn print_doctor_capture() {
                 list(&hooks, true)
             );
         }
-        Ok(hooks) => println!(
-            "     - Git Hooks:        {YELLOW}⚠ Missing: {}{RESET}. Run `traz init` to install them.",
-            list(&hooks, false)
-        ),
+        Ok(hooks) => match traz_integrations::git::custom_hooks_path(&root) {
+            Some(custom) => println!(
+                "     - Git Hooks:        {YELLOW}⚠ Not installed: git uses the hooks in `{custom}` \
+                 (core.hooksPath).{RESET} Add `traz capture` to its post-commit hook to record commits."
+            ),
+            None => println!(
+                "     - Git Hooks:        {YELLOW}⚠ Missing: {}{RESET}. Run `traz init` to install them.",
+                list(&hooks, false)
+            ),
+        },
         Err(e) => println!("     - Git Hooks:        {MAGENTA}✗ {e:#}{RESET}"),
     }
     if let Some(err) = traz_integrations::git::last_hook_error(&root) {
