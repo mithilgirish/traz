@@ -454,8 +454,8 @@ fn first_line(text: &str, max: usize) -> String {
 
 /// Longest part of a prompt kept for the user's own words, and for each
 /// pasted text, in bytes.
-const PROMPT_OWN_CHARS: usize = 1_500;
-const PROMPT_PASTE_CHARS: usize = 500;
+const PROMPT_OWN_BYTES: usize = 1_500;
+const PROMPT_PASTE_BYTES: usize = 500;
 
 /// Whether `prompt` is a message Claude Code sends on its own (a background
 /// task finishing, a reminder) rather than something the user asked.
@@ -505,15 +505,16 @@ fn prompt_record(prompt: &str) -> String {
     if pasted.is_empty() {
         return clamp_text(prompt.trim().to_string(), 2_000);
     }
-    let mut text = clamp_text(own, PROMPT_OWN_CHARS);
+    let mut text = clamp_text(own, PROMPT_OWN_BYTES);
     for paste in pasted {
         if !text.is_empty() {
             text.push_str("\n\n");
         }
         text.push_str("[pasted]\n");
-        text.push_str(&clamp_text(paste, PROMPT_PASTE_CHARS));
+        text.push_str(&clamp_text(paste, PROMPT_PASTE_BYTES));
     }
-    text
+    // However many pastes, the whole stays bounded.
+    clamp_text(text, PROMPT_OWN_BYTES + 2 * PROMPT_PASTE_BYTES)
 }
 
 /// The event title for a prompt: the first line of the user's own words
@@ -1144,6 +1145,13 @@ mod tests {
             "Return Vec<String> here"
         );
         assert_eq!(prompt_record("plain"), "plain");
+        let many =
+            "<pasted_content id=\"x\">\nlog\n</pasted_content id=\"x\">\n".repeat(50) + "why?";
+        assert!(
+            prompt_record(&many).len() <= 2_500,
+            "many pastes stay bounded"
+        );
+        assert_eq!(prompt_title(&many), "why?");
 
         assert!(is_automatic(
             "<task-notification>\n<status>completed</status>\n</task-notification>"
