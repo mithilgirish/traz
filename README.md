@@ -248,7 +248,7 @@ traz init
 | Claude Code | Registers the MCP server, installs hooks that record each turn that edits files (your prompt, Claude's reply, the files and their diff), adds rules to `CLAUDE.md` |
 | Codex | Registers the MCP server (`codex mcp add`), adds rules to `AGENTS.md` |
 | Cursor | Adds the server to `~/.cursor/mcp.json`, adds rules to `.cursorrules` |
-| Antigravity | Adds the server to `~/.gemini/antigravity/mcp_config.json`, adds rules to `.agents/rules/traz.md` |
+| Antigravity (`agy` CLI and app) | Adds the server to `~/.gemini/config/mcp_config.json` (and to an older `~/.gemini/antigravity/mcp_config.json` that is in use), adds rules to `AGENTS.md` |
 | Gemini CLI | Adds the server to `~/.gemini/settings.json`, adds rules to `GEMINI.md` |
 | OpenCode | Adds the server to `~/.config/opencode/opencode.jsonc`, adds rules to `AGENTS.md` |
 

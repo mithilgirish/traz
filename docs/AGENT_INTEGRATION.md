@@ -47,22 +47,20 @@ At the start of every session:
 
 ### Step 1: Install
 ```bash
-traz setup agy
-# traz detects the workspace and offers to auto-write:
-# .agents/mcp_config.json
+traz setup agy     # or `traz init`, which sets up every tool it finds
 ```
+This adds traz to `~/.gemini/config/mcp_config.json`, the global MCP file the
+`agy` CLI and the Antigravity app read, and adds the traz rules to the
+project's `AGENTS.md` (agy reads `AGENTS.md` and `GEMINI.md` from the working
+folder up to the repository root).
 
-### Step 2: No extra config needed
-traz's MCP server sends an `instructions` field during initialization.
-Antigravity reads this automatically — no AGENTS.md changes required.
-
-### Optional: Add to `.antigravitycli/AGENTS.md`
+### Step 2: Check it
+```bash
+agy mcp list       # traz  stdio  enabled  .../traz mcp
 ```
-## Memory Layer (traz)
-- Call traz_recent(format="dense") at session start.
-- Log key decisions with traz_add.
-- Call traz_checkpoint when context is bloated.
-```
+Start a new agy session in the project and ask it to call `traz_recent`. agy
+starts the server in the project folder, so it uses that project's
+`.traz/traz.db`.
 
 ---
 

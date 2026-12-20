@@ -425,6 +425,9 @@ struct ClaudeTurn {
     /// The prompts of the turn (more than one if a turn ended without a
     /// Stop, for example when interrupted).
     prompts: Vec<String>,
+    /// The event title, from the first prompt's own words.
+    #[serde(default)]
+    title: Option<String>,
     /// Files edited, relative to the repository root, in order.
     files: Vec<String>,
     /// The repository root, for the diff.
@@ -447,6 +450,116 @@ fn first_line(text: &str, max: usize) -> String {
     let mut out: String = line.chars().take(max - 1).collect();
     out.push('…');
     out
+}
+
+/// Longest part of a prompt kept for the user's own words, and for each
+/// pasted text, in bytes.
+const PROMPT_OWN_BYTES: usize = 1_500;
+const PROMPT_PASTE_BYTES: usize = 500;
+
+/// Whether `prompt` is a message Claude Code sends on its own (a background
+/// task finishing, a reminder) rather than something the user asked.
+fn is_automatic(prompt: &str) -> bool {
+    let p = prompt.trim_start();
+    ["<task-notification>", "<system-reminder>"]
+        .iter()
+        .any(|tag| p.starts_with(tag))
+}
+
+/// Split `prompt` into the user's own words and the texts they pasted, which
+/// Claude Code wraps in `<pasted_content id="…">` … `</pasted_content id="…">`.
+fn split_pasted(prompt: &str) -> (String, Vec<String>) {
+    const OPEN: &str = "<pasted_content";
+    const CLOSE: &str = "</pasted_content";
+    let (mut own, mut pasted, mut rest) = (String::new(), Vec::new(), prompt);
+    while let Some(start) = rest.find(OPEN) {
+        own.push_str(&rest[..start]);
+        let tag = &rest[start..];
+        let Some(open_end) = tag.find('>') else {
+            own.push_str(tag);
+            rest = "";
+            break;
+        };
+        let body = &tag[open_end + 1..];
+        match body.find(CLOSE) {
+            Some(close) => {
+                pasted.push(body[..close].trim().to_string());
+                let after = &body[close..];
+                rest = after.find('>').map_or("", |i| &after[i + 1..]);
+            }
+            None => {
+                pasted.push(body.trim().to_string());
+                rest = "";
+            }
+        }
+    }
+    own.push_str(rest);
+    (own.trim().to_string(), pasted)
+}
+
+/// What a prompt is kept as: the user's own words in full (up to a limit),
+/// then each pasted text shortened, so a long paste cannot push out what the
+/// user actually asked.
+fn prompt_record(prompt: &str) -> String {
+    let (own, pasted) = split_pasted(prompt);
+    if pasted.is_empty() {
+        return clamp_text(prompt.trim().to_string(), 2_000);
+    }
+    let mut text = clamp_text(own, PROMPT_OWN_BYTES);
+    for paste in pasted {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str("[pasted]\n");
+        text.push_str(&clamp_text(paste, PROMPT_PASTE_BYTES));
+    }
+    // However many pastes, the whole stays bounded.
+    clamp_text(text, PROMPT_OWN_BYTES + 2 * PROMPT_PASTE_BYTES)
+}
+
+/// The event title for a prompt: the first line of the user's own words
+/// (a slash command's name rather than its markup), or of the pasted text
+/// when that is all there is.
+fn prompt_title(prompt: &str) -> String {
+    let (own, pasted) = split_pasted(prompt);
+    let line = own
+        .lines()
+        .map(str::trim)
+        .map(|l| {
+            if l.starts_with('<') {
+                strip_tags(l)
+            } else {
+                l.to_string()
+            }
+        })
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_default();
+    if !line.is_empty() {
+        return first_line(&line, PROMPT_TITLE_CHARS);
+    }
+    match pasted
+        .iter()
+        .map(|p| first_line(p, PROMPT_TITLE_CHARS - 8))
+        .find(|l| !l.is_empty())
+    {
+        Some(line) => format!("Pasted: {line}"),
+        None => String::new(),
+    }
+}
+
+/// `line` without its `<…>` markup.
+fn strip_tags(line: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in line.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            c if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
 }
 
 /// The repository root containing `dir`, with forward slashes.
@@ -542,10 +655,17 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
             remove_stale_turns(&sessions);
             if turn.files.is_empty() {
                 turn.prompts.clear();
+                turn.title = None;
             }
-            if let Some(prompt) = input.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
-                turn.prompts
-                    .push(clamp_text(prompt.trim().to_string(), 2_000));
+            if let Some(prompt) = input
+                .prompt
+                .as_deref()
+                .filter(|p| !p.trim().is_empty() && !is_automatic(p))
+            {
+                if turn.title.is_none() {
+                    turn.title = Some(prompt_title(prompt)).filter(|t| !t.is_empty());
+                }
+                turn.prompts.push(prompt_record(prompt));
             }
         }
         "file-edit" => {
@@ -570,9 +690,10 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
                 return Ok(());
             }
             let title = turn
-                .prompts
-                .first()
-                .map(|p| first_line(p, PROMPT_TITLE_CHARS))
+                .title
+                .clone()
+                // State saved by an older traz has no title.
+                .or_else(|| turn.prompts.first().map(|p| prompt_title(p)))
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| format!("Claude Code edited {} file(s)", turn.files.len()));
             let summary = input
@@ -986,6 +1107,109 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(db.count_events().await.unwrap(), 1);
+        drop(db);
+        cleanup_test_env(dir);
+    }
+
+    #[test]
+    fn a_prompt_is_titled_by_the_users_own_words_not_what_they_pasted() {
+        let paste = format!(
+            "<pasted_content id=\"39ec\">\n  agy mcp list returns No MCP servers.\n{}\n</pasted_content id=\"39ec\">",
+            "log line\n".repeat(400)
+        );
+        let prompt = format!("{paste}\n\nmake sure it works for agy cli");
+        assert_eq!(prompt_title(&prompt), "make sure it works for agy cli");
+        let record = prompt_record(&prompt);
+        assert!(
+            record.starts_with("make sure it works for agy cli\n\n[pasted]\nagy mcp list"),
+            "{record}"
+        );
+        assert!(
+            record.len() < 2_100,
+            "the paste is shortened: {}",
+            record.len()
+        );
+
+        // Only a paste: say so. A slash command: its name, not its markup.
+        assert_eq!(
+            prompt_title("<pasted_content id=\"1\">\nerror: boom\n</pasted_content id=\"1\">"),
+            "Pasted: error: boom"
+        );
+        assert_eq!(
+            prompt_title("<command-name>/review</command-name>\n<command-args>42</command-args>"),
+            "/review"
+        );
+        // Ordinary text, including angle brackets mid-line, is unchanged.
+        assert_eq!(
+            prompt_title("Return Vec<String> here\nmore"),
+            "Return Vec<String> here"
+        );
+        assert_eq!(prompt_record("plain"), "plain");
+        let many =
+            "<pasted_content id=\"x\">\nlog\n</pasted_content id=\"x\">\n".repeat(50) + "why?";
+        assert!(
+            prompt_record(&many).len() <= 2_500,
+            "many pastes stay bounded"
+        );
+        assert_eq!(prompt_title(&many), "why?");
+
+        assert!(is_automatic(
+            "<task-notification>\n<status>completed</status>\n</task-notification>"
+        ));
+        assert!(is_automatic("  <system-reminder>x</system-reminder>"));
+        assert!(!is_automatic("why does <task-notification> show up?"));
+    }
+
+    #[tokio::test]
+    async fn a_turn_keeps_the_users_words_and_skips_automatic_messages() {
+        let (db, dir) = setup_test_env("claude_paste").await;
+        let s = "s";
+        let prompts = [
+            format!(
+                "<pasted_content id=\"a\">\n{}</pasted_content id=\"a\">\nfix the agy setup",
+                "pasted line\n".repeat(500)
+            ),
+            "<task-notification>\n<status>completed</status>\n</task-notification>".to_string(),
+        ];
+        for prompt in &prompts {
+            handle_hook(
+                &db,
+                "claude",
+                "session-init",
+                &claude(s, serde_json::json!({ "prompt": prompt })),
+            )
+            .await
+            .unwrap();
+            handle_hook(
+                &db,
+                "claude",
+                "file-edit",
+                &claude(
+                    s,
+                    serde_json::json!({
+                        "tool_name": "Edit",
+                        "tool_input": { "file_path": "/repo/src/setup.rs" }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        handle_hook(
+            &db,
+            "claude",
+            "summarize",
+            &claude(s, serde_json::json!({ "last_assistant_message": "Done." })),
+        )
+        .await
+        .unwrap();
+
+        let events = db.get_recent_events(10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "fix the agy setup");
+        let kept = &events[0].metadata.as_ref().unwrap()["prompts"];
+        assert_eq!(kept.as_array().unwrap().len(), 1, "{kept}");
+        assert!(kept[0].as_str().unwrap().starts_with("fix the agy setup"));
         drop(db);
         cleanup_test_env(dir);
     }
