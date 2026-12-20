@@ -51,7 +51,8 @@ pub enum Commands {
         no_hooks: bool,
 
         /// Set up only these AI tools (comma-separated: claude, codex,
-        /// cursor, agy, gemini, opencode) instead of the ones found
+        /// cursor, agy, opencode, or gemini for Gemini CLI on a paid plan)
+        /// instead of the ones found
         #[arg(long, value_name = "LIST")]
         tools: Option<String>,
 
@@ -425,7 +426,7 @@ pub enum Commands {
 
     /// Show integration setup instructions for a specific tool
     Setup {
-        /// Tool name: claude, cursor, gemini, opencode, git
+        /// Tool name: claude, codex, cursor, agy, opencode, gemini, copilot, aider, git
         tool: String,
     },
 

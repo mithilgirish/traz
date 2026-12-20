@@ -29,6 +29,60 @@ mod tests {
         db
     }
 
+    /// Secrets never reach the database, and a secret already in an
+    /// older row is redacted when it is read.
+    #[tokio::test]
+    async fn test_secrets_are_redacted_on_write_and_on_read() {
+        let db = test_db().await;
+        let secret = "gh\
+                p_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789";
+        let event = Event::new(
+            "claude-code".into(),
+            "task".into(),
+            "Rotate the deploy token\x1b]52;c;cHduZWQ=\x07".into(),
+            Some(format!("Set GITHUB_TOKEN to {secret}")),
+            None,
+            None,
+        )
+        .with_diff("diff --git a/.env b/.env\n+GITHUB_TOKEN=abcdef123456\n".into())
+        .with_metadata(serde_json::json!({ "prompt": format!("here is my key {secret}") }));
+        let id = db.insert_event(&event).await.unwrap();
+
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT title, summary, diff, metadata FROM events WHERE id = ?1",
+                [id],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        let stored: Vec<String> = (0..4).map(|i| row.get::<String>(i).unwrap()).collect();
+        for column in &stored {
+            assert!(!column.contains(secret), "secret stored: {column}");
+            assert!(
+                !column.contains("abcdef123456"),
+                "secrets file stored: {column}"
+            );
+            assert!(!column.contains('\x1b'), "escape stored: {column}");
+        }
+        assert!(stored[1].contains(traz_core::redact::REDACTED));
+
+        // A row written before redaction existed.
+        db.conn
+            .execute(
+                "UPDATE events SET summary = ?1 WHERE id = ?2",
+                libsql::params![format!("old note with {secret}"), id],
+            )
+            .await
+            .unwrap();
+        let read = db.get_event(id).await.unwrap().unwrap();
+        assert_eq!(
+            read.summary.as_deref(),
+            Some(&*format!("old note with {}", traz_core::redact::REDACTED))
+        );
+    }
+
     async fn test_db() -> Db {
         test_db_with_embeddings(false).await
     }

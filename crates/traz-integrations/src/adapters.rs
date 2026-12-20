@@ -282,15 +282,16 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
              Or use the REST API:\n\n\
                traz serve\n\n\
              Then point your tool at http://localhost:4000/events\n\n\
-             Supported tools with dedicated setup:\n\
+             Tools traz sets up (or run `traz init` for every one it finds):\n\
                traz setup claude    → Claude Code\n\
-               traz setup cursor    → Cursor IDE\n\
                traz setup codex     → OpenAI Codex CLI\n\
+               traz setup cursor    → Cursor\n\
+               traz setup agy       → Antigravity (agy)\n\
                traz setup opencode  → OpenCode\n\
-               traz setup vscode    → VS Code + GitHub Copilot\n\
-               traz setup agy       → Antigravity (agy) / Gemini CLI\n\
-               traz setup aider     → Aider\n\
-               traz setup gemini    → Gemini CLI"
+               traz setup gemini    → Gemini CLI (Code Assist Standard/Enterprise or a paid API key)\n\n\
+             Instructions only:\n\
+               traz setup copilot   → GitHub Copilot in VS Code\n\
+               traz setup aider     → Aider"
             .to_string()),
     }
 }

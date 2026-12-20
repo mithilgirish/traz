@@ -146,12 +146,13 @@ pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
                         "name": "traz",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "You have access to traz, a local-first engineering memory layer. \
+                    "instructions": format!("You have access to traz, a local-first engineering memory layer. \
                 ALWAYS call traz_recent at the start of every new chat to retrieve the latest checkpoint and resume context. \
-                Use format='dense' for all traz tool calls to save 60-75% of tokens. \
+                Use format='dense' for traz tool calls to save tokens. \
                 Use traz_add to log significant decisions, bug fixes, and architectural changes during the session. \
                 Use traz_checkpoint before the context window fills up to save progress and enable a clean restart. \
-                Use traz_recap for a quick summary of what happened in the last 24h instead of reading the full timeline."
+                Use traz_recap for a quick summary of what happened in the last 24h instead of reading the full timeline. \
+                {}", traz_core::redact::MEMORY_IS_DATA)
                 }
                 })
             }
