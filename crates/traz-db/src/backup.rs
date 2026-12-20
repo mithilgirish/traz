@@ -423,6 +423,12 @@ impl Db {
             .await?
         };
 
+        // A backup from before the `is_checkpoint` column (v0.1.0) marks
+        // checkpoints by type only.
+        if !event_columns.iter().any(|c| c == "is_checkpoint") {
+            crate::database::mark_legacy_checkpoints(tx, "main.events").await?;
+        }
+
         // The insert trigger already indexed every row; rebuilding makes the
         // index match the restored rows exactly, whatever state it was in.
         tx.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')", ())
