@@ -481,6 +481,23 @@ fn relative_to(path: &str, root: Option<&str>) -> String {
     }
 }
 
+/// `path` relative to the repository at `root`, like [`relative_to`], but
+/// also when the two are spelled differently: through a symlink (macOS's
+/// `/var` is `/private/var`) or a Windows short name (`RUNNER~1`). Paths
+/// outside the repository stay absolute.
+fn relative_in_repo(path: &str, root: Option<&str>) -> String {
+    let relative = relative_to(path, root);
+    let still_absolute = Path::new(&relative).is_absolute() || relative.starts_with('/');
+    if let Some(root) = root
+        && still_absolute
+        && let (Ok(file), Ok(root)) = (fs::canonicalize(path), fs::canonicalize(root))
+        && let Ok(inside) = file.strip_prefix(&root)
+    {
+        return inside.to_string_lossy().replace('\\', "/");
+    }
+    relative
+}
+
 /// The file a Claude Code tool call edited: `tool_input.file_path` (or
 /// `notebook_path`), or a top-level `file_path` as other tools send it.
 fn edited_file(input: &HookInput) -> Option<String> {
@@ -538,7 +555,7 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
             if turn.root.is_none() {
                 turn.root = cwd.as_deref().and_then(repo_root);
             }
-            let file = relative_to(&file, turn.root.as_deref());
+            let file = relative_in_repo(&file, turn.root.as_deref());
             // Files outside the repository (Claude Code's own plan files,
             // say) are not part of the project's work.
             let outside =
@@ -1174,6 +1191,29 @@ mod tests {
         );
         drop(db);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_through_a_link_or_short_name_are_still_inside_the_repo() {
+        let base = std::env::temp_dir().join(format!("traz_rel_{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/a.rs"), "").unwrap();
+        let canonical = fs::canonicalize(&repo).unwrap();
+        let root = canonical.to_string_lossy().replace('\\', "/");
+        // The edited file named by a spelling of the path that differs
+        // from the root's canonical form.
+        let file = repo.join("src").join("a.rs");
+        assert_eq!(
+            relative_in_repo(&file.to_string_lossy(), Some(&root)),
+            "src/a.rs"
+        );
+        let outside = base.join("other.rs");
+        fs::write(&outside, "").unwrap();
+        assert!(
+            Path::new(&relative_in_repo(&outside.to_string_lossy(), Some(&root))).is_absolute()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
