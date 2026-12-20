@@ -225,7 +225,8 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
 
         "agy" | "antigravity" => Ok("Antigravity (agy) MCP Integration\n\
              ──────────────────────────────────\n\
-             Add this to your workspace config file (.agents/mcp_config.json) under your project root:\n\n\
+             Run `traz setup agy`, or add this to ~/.gemini/config/mcp_config.json\n\
+             (the global file the agy CLI and the app read; `agy mcp list` shows it):\n\n\
              {\n\
                \"mcpServers\": {\n\
                  \"traz\": {\n\
@@ -234,14 +235,12 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
                  }\n\
                }\n\
              }\n\n\
-             Alternatively, you can add it globally to ~/.gemini/config/mcp_config.json.\n\n\
              Tip: Once connected, agy will automatically retrieve your traz checkpoint at\n\
              the start of every chat session!\n\
-             Project rules will be read from .agents/rules/traz.md and skills from .agents/skills/traz-memory/."
+             agy reads the project rules from AGENTS.md or GEMINI.md."
             .to_string()),
 
-        "copilot" | "github-copilot" | "vscode" => Ok(
-            "GitHub Copilot / VS Code MCP Integration\n\
+        "copilot" | "github-copilot" | "vscode" => Ok("GitHub Copilot / VS Code MCP Integration\n\
              ─────────────────────────────────────────\n\
              Add this to your .vscode/mcp.json (workspace) or User settings.json (global):\n\n\
              {\n\
@@ -260,11 +259,9 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
              • Enable agent mode: enable MCP support in Copilot settings\n\
              • Restart VS Code to activate the traz MCP server\n\
              • In Copilot Chat, use @workspace or Agent mode to access traz tools"
-                .to_string()
-        ),
+            .to_string()),
 
-        "aider" => Ok(
-            "Aider Integration\n\
+        "aider" => Ok("Aider Integration\n\
              ─────────────────\n\
              Aider reads project conventions from CONVENTIONS.md in the project root.\n\
              Traz injects active sync rules into CONVENTIONS.md automatically on setup.\n\n\
@@ -276,8 +273,7 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
              Note: Aider does not natively support MCP. Traz memory is surfaced via\n\
              CONVENTIONS.md context injection only. For full MCP support, use Claude Code,\n\
              OpenCode, Codex, or Cursor instead."
-                .to_string()
-        ),
+            .to_string()),
 
         _ => Ok("Generic MCP Integration\n\
              ───────────────────────\n\
@@ -386,7 +382,7 @@ mod tests {
                 }
                 "agy" | "antigravity" => {
                     assert!(instructions.contains("Antigravity"));
-                    assert!(instructions.contains(".agents"));
+                    assert!(instructions.contains(".gemini/config/mcp_config.json"));
                 }
                 "gemini" | "gemini-cli" => {
                     assert!(instructions.contains("Gemini"));

@@ -71,7 +71,7 @@ pub enum Commands {
     /// Show recent engineering events (newest first)
     Recent {
         /// Maximum number of events to display
-        #[arg(short, long, default_value_t = 10)]
+        #[arg(short, long, short_alias = 'n', default_value_t = 10)]
         limit: u32,
 
         /// Filter by tool
@@ -109,7 +109,7 @@ pub enum Commands {
     /// Show the full chronological timeline (oldest first)
     Timeline {
         /// Maximum number of events
-        #[arg(short, long, default_value_t = 200)]
+        #[arg(short, long, short_alias = 'n', default_value_t = 200)]
         limit: u32,
 
         /// Output as raw JSON
@@ -123,7 +123,7 @@ pub enum Commands {
         query: String,
 
         /// Maximum results
-        #[arg(short, long, default_value_t = 10)]
+        #[arg(short, long, short_alias = 'n', default_value_t = 10)]
         limit: u32,
 
         /// Filter by tool
@@ -358,7 +358,7 @@ pub enum Commands {
         query: Option<String>,
 
         /// Number of recent events to include
-        #[arg(short, long, default_value_t = 10)]
+        #[arg(short, long, short_alias = 'n', default_value_t = 10)]
         limit: u32,
 
         /// Output as raw JSON instead of markdown
@@ -454,4 +454,37 @@ pub enum Commands {
         #[arg(num_args = 0..)]
         args: Vec<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        // Catches clashing flags (such as two `-n`) in every build, not only
+        // when a debug build happens to parse that subcommand.
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn n_is_short_for_limit() {
+        for args in [
+            &["traz", "recent", "-n", "3"][..],
+            &["traz", "timeline", "-n", "3"],
+            &["traz", "search", "x", "-n", "3"],
+            &["traz", "context", "-n", "3"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let limit = match cli.command {
+                Some(Commands::Recent { limit, .. })
+                | Some(Commands::Timeline { limit, .. })
+                | Some(Commands::Search { limit, .. })
+                | Some(Commands::Context { limit, .. }) => limit,
+                other => panic!("{args:?} parsed as {other:?}"),
+            };
+            assert_eq!(limit, 3, "{args:?}");
+        }
+    }
 }

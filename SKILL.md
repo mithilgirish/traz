@@ -133,7 +133,8 @@ The MCP tools above are identical across agents. Only the configuration surface 
 | OpenCode | `AGENTS.md` | `~/.config/opencode/opencode.jsonc` | `traz setup opencode` |
 | Cursor | `.cursorrules` | `~/.cursor/mcp.json` | `traz setup cursor` |
 | GitHub Copilot / VS Code | `.github/copilot-instructions.md` | VS Code MCP extension settings or `settings.json` | `traz setup copilot` |
-| Antigravity (agy) / Gemini CLI | `.agents/rules/traz.md` | `~/.gemini/settings.json` | `traz setup agy` |
+| Antigravity (agy) | `AGENTS.md` | `~/.gemini/config/mcp_config.json` | `traz setup agy` |
+| Gemini CLI | `GEMINI.md` | `~/.gemini/settings.json` | `traz setup gemini` |
 | Aider | `CONVENTIONS.md` | — | `traz setup aider` |
 
 Note for Codex: it reads MCP server instructions at initialization and receives the traz context summary automatically, without needing an explicit first call.

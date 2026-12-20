@@ -73,9 +73,10 @@ impl Tool {
     pub fn rules_file(self) -> &'static str {
         match self {
             Tool::ClaudeCode => "CLAUDE.md",
-            Tool::Codex | Tool::OpenCode => "AGENTS.md",
+            // Antigravity (the `agy` CLI and the app) reads GEMINI.md and
+            // AGENTS.md from the working folder up to the repository root.
+            Tool::Codex | Tool::OpenCode | Tool::Antigravity => "AGENTS.md",
             Tool::Cursor => ".cursorrules",
-            Tool::Antigravity => ".agents/rules/traz.md",
             Tool::GeminiCli => "GEMINI.md",
         }
     }
@@ -118,9 +119,12 @@ impl Env {
             Tool::Codex => self.has("codex") || home.join(".codex").is_dir(),
             Tool::Cursor => self.has("cursor") || home.join(".cursor").is_dir(),
             Tool::Antigravity => {
+                let gemini = home.join(".gemini");
                 self.has("agy")
                     || self.has("antigravity")
-                    || antigravity_config(home).parent().is_some_and(Path::is_dir)
+                    || ["antigravity", "antigravity-cli", "antigravity-ide"]
+                        .iter()
+                        .any(|dir| gemini.join(dir).is_dir())
             }
             Tool::GeminiCli => self.has("gemini"),
             Tool::OpenCode => self.has("opencode") || opencode_dir(home).is_dir(),
@@ -238,10 +242,34 @@ fn put_json_entry(path: &Path, section: &str, entry: Value) -> Outcome {
     }
 }
 
+/// Antigravity's global MCP servers, read by the `agy` CLI and the app.
 fn antigravity_config(home: &Path) -> PathBuf {
-    home.join(".gemini")
-        .join("antigravity")
-        .join("mcp_config.json")
+    home.join(".gemini").join("config").join("mcp_config.json")
+}
+
+/// Where older Antigravity versions kept their MCP servers. traz keeps a
+/// file here in step only when it already lists servers (an empty one is
+/// not in use).
+fn antigravity_legacy_configs(home: &Path) -> Vec<PathBuf> {
+    ["antigravity", "antigravity-ide"]
+        .iter()
+        .map(|dir| home.join(".gemini").join(dir).join("mcp_config.json"))
+        .filter(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0))
+        .collect()
+}
+
+/// The outcome of a step made of several file updates: any problem is
+/// reported, and it changed if any part changed.
+fn combine(a: Outcome, b: Outcome) -> Outcome {
+    use Outcome::*;
+    match (a, b) {
+        (Failed(x), Failed(y)) => Failed(format!("{x}\n{y}")),
+        (Failed(x), _) | (_, Failed(x)) => Failed(x),
+        (Manual(x), Manual(y)) => Manual(format!("{x}\n{y}")),
+        (Manual(x), _) | (_, Manual(x)) => Manual(x),
+        (Done, _) | (_, Done) => Done,
+        (Unchanged, Unchanged) => Unchanged,
+    }
 }
 
 fn opencode_dir(home: &Path) -> PathBuf {
@@ -426,9 +454,15 @@ pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
             "mcpServers",
             mcp_entry(env),
         ),
-        Tool::Antigravity => {
-            put_json_entry(&antigravity_config(&env.home), "mcpServers", mcp_entry(env))
-        }
+        Tool::Antigravity => antigravity_legacy_configs(&env.home).iter().fold(
+            put_json_entry(&antigravity_config(&env.home), "mcpServers", mcp_entry(env)),
+            |outcome, legacy| {
+                combine(
+                    outcome,
+                    put_json_entry(legacy, "mcpServers", mcp_entry(env)),
+                )
+            },
+        ),
         Tool::GeminiCli => put_json_entry(
             &env.home.join(".gemini").join("settings.json"),
             "mcpServers",
@@ -527,7 +561,7 @@ mod tests {
     #[test]
     fn json_configured_tools_get_the_server_once_and_keep_other_servers() {
         let f = fixture();
-        let path = f.env.home.join(".gemini/antigravity/mcp_config.json");
+        let path = f.env.home.join(".gemini/config/mcp_config.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, r#"{"mcpServers":{"supabase":{"command":"npx"}}}"#).unwrap();
 
@@ -552,8 +586,63 @@ mod tests {
             again.iter().all(|s| s.outcome == Outcome::Unchanged),
             "{again:?}"
         );
-        let rules = std::fs::read_to_string(f.env.project.join(".agents/rules/traz.md")).unwrap();
+        let rules = std::fs::read_to_string(f.env.project.join("AGENTS.md")).unwrap();
         assert!(rules.contains("traz_add"));
+    }
+
+    #[test]
+    fn antigravity_uses_the_global_config_and_keeps_an_older_one_in_step() {
+        let f = fixture();
+        let gemini = f.env.home.join(".gemini");
+        // The CLI's global file exists but is empty, as a fresh install
+        // leaves it; the older app file lists a server; another older file
+        // is empty and so not in use.
+        let current = gemini.join("config/mcp_config.json");
+        let legacy = gemini.join("antigravity/mcp_config.json");
+        let unused = gemini.join("antigravity-ide/mcp_config.json");
+        for path in [&current, &legacy, &unused] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&current, "").unwrap();
+        std::fs::write(&legacy, r#"{"mcpServers":{"supabase":{"command":"npx"}}}"#).unwrap();
+        std::fs::write(&unused, "").unwrap();
+
+        assert_eq!(setup(&f.env, Tool::Antigravity)[0].outcome, Outcome::Done);
+        for path in [&current, &legacy] {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(
+                v["mcpServers"]["traz"]["command"],
+                "/opt/traz/bin/traz",
+                "{}",
+                path.display()
+            );
+        }
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&legacy).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["supabase"]["command"], "npx");
+        assert_eq!(
+            std::fs::read_to_string(&unused).unwrap(),
+            "",
+            "unused file left alone"
+        );
+        assert_eq!(
+            setup(&f.env, Tool::Antigravity)[0].outcome,
+            Outcome::Unchanged
+        );
+
+        // A problem with either file is reported, even if the other changed.
+        std::fs::write(&legacy, "{ not json").unwrap();
+        std::fs::remove_file(&current).unwrap();
+        assert!(
+            matches!(setup(&f.env, Tool::Antigravity)[0].outcome, Outcome::Manual(ref m) if m.contains("antigravity")),
+        );
+        assert!(current.is_file(), "the current file is still written");
+    }
+
+    #[test]
+    fn antigravity_is_detected_by_its_cli_folder() {
+        let f = fixture();
+        std::fs::create_dir_all(f.env.home.join(".gemini/antigravity-cli")).unwrap();
+        assert_eq!(f.env.detected(), vec![Tool::Antigravity]);
     }
 
     #[test]

@@ -19,6 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Claude Code turns are recorded: each turn that edits files becomes one `task` event with the prompt, Claude's reply, the files and their diff.
 - A `post-merge` hook records, in the background, the commits a merge or merging `git pull` brings in, so PRs merged on GitHub are recorded. `traz capture --range <a..b>` and `--commit <rev>` record older commits (and those from `pull --rebase` or a fresh clone, which run no such hook); already-recorded commits are skipped.
 - Hook installation keeps existing hooks intact, including their exit status, upgrades older traz scripts by removing exactly what they added, and leaves `core.hooksPath` folders (shared, committed or husky-managed) alone. Setup never rewrites a config or hook file it cannot read.
+- `-n` works as a short form of `--limit` (`traz recent -n 5`).
 - `traz log --summary` and `--files`. `traz doctor` reports git hooks, the last hook error and Claude Code recording. The TUI detail view and `traz show` show the branch, diff size, commit and session.
 
 ### Changed
@@ -27,6 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - MCP server command simplified from `traz mcp serve` to `traz mcp` across all docs.
 
 ### Fixed
+- Antigravity: setup wrote traz to `~/.gemini/antigravity/mcp_config.json`, which the `agy` CLI does not read, and its rules to `.agents/rules/traz.md`, which agy does not load. It now writes `~/.gemini/config/mcp_config.json` (keeping an older file that is in use in step) and adds the rules to `AGENTS.md`.
 - Git hooks were installed only with `traz init --hook`, ran `traz` from the PATH, and threw errors away (`2>/dev/null`), so commits often went unrecorded with no sign of why. `traz init` now installs them by default, they run traz by its full path, and failures are logged to `.git/traz-hooks.log`. Older hooks are upgraded in place.
 - Commits with more than 100 files or very long messages were rejected by the database and silently dropped; they are now recorded trimmed. Merge commits list their first-parent changes, and a commit's event carries the commit's time.
 - `traz setup claude` and `traz setup codex` could not run `claude`/`codex` on Windows (npm installs them as `.cmd` files), and registered `traz` from the PATH; they now find the tool and register traz by its full path. Claude Code's file-edit hook read the file from the wrong field.

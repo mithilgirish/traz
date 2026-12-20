@@ -174,7 +174,7 @@ When AI chats go on for too long, context windows fill up, causing AI performanc
 ## Client Setup
 
 ### Antigravity (agy)
-You can configure `traz` in your workspace config file (`.agents/mcp_config.json`):
+Run `traz setup agy`, or add `traz` to the global config file the `agy` CLI and the app read (`~/.gemini/config/mcp_config.json`; `agy mcp add traz <path to traz> mcp` does the same):
 ```json
 {
   "mcpServers": {
@@ -185,7 +185,7 @@ You can configure `traz` in your workspace config file (`.agents/mcp_config.json
   }
 }
 ```
-*(Alternatively, you can run `traz setup agy` which offers to configure this for you automatically, or add it globally in `~/.gemini/config/mcp_config.json`).*
+agy starts the server in the project folder, so each project uses its own `.traz/traz.db`. `agy mcp list` shows whether it is registered.
 
 ### Claude Code
 Claude Code natively supports MCP via the `mcp add` command:
