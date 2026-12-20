@@ -17,7 +17,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - `traz init` sets everything up in one step: it finds the installed AI coding tools (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, OpenCode), asks once, and connects each one (MCP server, project rules, and for Claude Code the hooks below). `--yes`, `--tools`, `--no-tools`; running it again repairs instead of duplicating. `traz setup <tool>` uses the same steps for one tool.
 - Claude Code turns are recorded: each turn that edits files becomes one `task` event with the prompt, Claude's reply, the files and their diff.
-- A `post-merge` hook records the commits each `git pull` brings in, so PRs merged on GitHub are recorded. `traz capture --range <a..b>` and `--commit <rev>` record older commits; already-recorded commits are skipped.
+- A `post-merge` hook records, in the background, the commits a merge or merging `git pull` brings in, so PRs merged on GitHub are recorded. `traz capture --range <a..b>` and `--commit <rev>` record older commits (and those from `pull --rebase` or a fresh clone, which run no such hook); already-recorded commits are skipped.
+- Hook installation keeps existing hooks intact, including their exit status, upgrades older traz scripts by removing exactly what they added, and leaves `core.hooksPath` folders (shared, committed or husky-managed) alone. Setup never rewrites a config or hook file it cannot read.
 - `traz log --summary` and `--files`. `traz doctor` reports git hooks, the last hook error and Claude Code recording. The TUI detail view and `traz show` show the branch, diff size, commit and session.
 
 ### Changed

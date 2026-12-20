@@ -52,7 +52,7 @@ traz init
 This one command:
 
 1. Creates a `.traz/` directory (git-ignored) that stores your local timeline.
-2. Installs git hooks that record every commit, the commits a `git pull` brings in (PRs merged on GitHub included), branch switches and pushes.
+2. Installs git hooks that record every commit, the commits a merging `git pull` brings in (PRs merged on GitHub included), branch switches and pushes. Your existing hooks keep working.
 3. Finds your AI coding tools (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, OpenCode), asks once, and connects each to traz: the MCP server, the project rules its agent reads, and for Claude Code hooks that record every turn that edits files.
 
 ```

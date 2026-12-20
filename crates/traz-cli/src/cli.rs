@@ -36,8 +36,8 @@ pub enum Commands {
     /// Set up traz for this project, and connect your AI tools to it
     ///
     /// Creates the project's `.traz/` folder; in a git repository, installs
-    /// hooks that record every commit, the commits a pull brings in (such as
-    /// PRs merged on GitHub), branch switches and pushes; and connects the AI
+    /// hooks that record every commit, the commits a merging pull brings in
+    /// (such as PRs merged on GitHub), branch switches and pushes; and connects the AI
     /// coding tools it finds (Claude Code, Codex, Cursor, Antigravity, Gemini
     /// CLI, OpenCode) to traz, asking first. Safe to run again: it repairs
     /// what is missing and leaves the rest.

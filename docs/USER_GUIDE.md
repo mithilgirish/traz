@@ -26,12 +26,16 @@ After `traz init`, these are recorded without you doing anything:
 | Source | Recorded as | What it holds |
 |---|---|---|
 | A commit (`git commit`) | `commit` by `git` | The commit message, author, branch, changed files and diff, at the commit's time |
-| A pull or merge (`git pull`) | One `commit` per new commit | The same, for every commit it brought in: PRs merged on GitHub appear after your next pull. A commit already recorded is skipped |
+| A merge, or a `git pull` that merges | One `commit` per new commit | The same, for every commit it brought in, recorded in the background so the pull is not held up: PRs merged on GitHub appear after your next pull. A commit already recorded is skipped |
 | A Claude Code turn that edits files | `task` by `claude-code` | Your prompt as the title, Claude's final reply as the summary, the edited files and their diff. Turns that only answer questions are not recorded |
 | An agent calling `traz_add` | What the agent chose | The title, summary and files it passed (the project rules ask for all three) |
 | Branch switches and pushes | `branch_switch`, `pre_push` | Where you switched from and to; what was pushed |
 
-The git hooks never slow down or stop git: if traz fails, the error goes to `.git/traz-hooks.log` and `traz doctor` shows the last one. To record older commits (say, everything merged this week), run:
+The git hooks never stop git, and keep your own hooks' results: if traz fails, the error goes to `.git/traz-hooks.log` and `traz doctor` shows the last one. Recording a commit takes a fraction of a second; a pull's commits are recorded in the background.
+
+Some changes run no hook that sees the new commits: `git pull --rebase` (or `pull.rebase = true`), the first pull into an empty clone, and `git clone` itself. PRs that GitHub rebases or squashes get new commit hashes, so they are recorded as new commits. If git is set to use a shared hooks folder (`core.hooksPath`, as with husky), traz does not install its hooks there; it tells you what to add instead.
+
+To record commits the hooks did not see (say, everything merged this week), run:
 
 ```bash
 traz capture --range main~30..main   # commits already recorded are skipped

@@ -522,6 +522,7 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
 
     match event_type {
         "session-init" => {
+            remove_stale_turns(&sessions);
             if turn.files.is_empty() {
                 turn.prompts.clear();
             }
@@ -538,7 +539,11 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
                 turn.root = cwd.as_deref().and_then(repo_root);
             }
             let file = relative_to(&file, turn.root.as_deref());
-            if !turn.files.contains(&file) && turn.files.len() < 100 {
+            // Files outside the repository (Claude Code's own plan files,
+            // say) are not part of the project's work.
+            let outside =
+                turn.root.is_some() && (Path::new(&file).is_absolute() || file.starts_with('/'));
+            if !outside && !turn.files.contains(&file) && turn.files.len() < 100 {
                 turn.files.push(file);
             }
         }
@@ -586,8 +591,33 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
         }
         _ => return Ok(()),
     }
-    let _ = fs::write(&state_path, serde_json::to_string(&turn)?);
+    let _ = crate::git::write_atomic(&state_path, &serde_json::to_string(&turn)?);
     Ok(())
+}
+
+/// Remove the saved turns of sessions untouched for a week (a session that
+/// ended without a Stop, or was cleared), so they do not pile up.
+fn remove_stale_turns(sessions: &Path) {
+    const WEEK: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+    let Ok(entries) = fs::read_dir(sessions) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > WEEK);
+        if stale
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("claude_turn_")
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1065,6 +1095,85 @@ mod tests {
         assert_eq!(relative_to("/elsewhere/a.rs", None), "/elsewhere/a.rs");
         assert_eq!(first_line("\n  Fix it  \nmore", 160), "Fix it");
         assert_eq!(first_line(&"x".repeat(200), 10).chars().count(), 10);
+    }
+
+    #[tokio::test]
+    async fn a_turn_diff_includes_new_files_and_ignores_files_outside_the_repo() {
+        let (db, dir) = setup_test_env("claude_diff").await;
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Dev"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "first"]);
+        // Claude edits a tracked file, writes a new one, and updates its
+        // own plan file outside the repository.
+        fs::write(repo.join("a.txt"), "two\n").unwrap();
+        fs::write(repo.join("new.rs"), "fn added() {}\n").unwrap();
+        let plan = dir.join("plans").join("p.md");
+        fs::create_dir_all(plan.parent().unwrap()).unwrap();
+        fs::write(&plan, "plan").unwrap();
+
+        let input = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({ "session_id": "s-diff", "cwd": repo });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v.to_string()
+        };
+        handle_hook(
+            &db,
+            "claude",
+            "session-init",
+            &input(serde_json::json!({ "prompt": "Add it" })),
+        )
+        .await
+        .unwrap();
+        for file in [repo.join("a.txt"), repo.join("new.rs"), plan] {
+            let edit =
+                serde_json::json!({ "tool_name": "Write", "tool_input": { "file_path": file } });
+            handle_hook(&db, "claude", "file-edit", &input(edit))
+                .await
+                .unwrap();
+        }
+        handle_hook(
+            &db,
+            "claude",
+            "summarize",
+            &input(serde_json::json!({ "last_assistant_message": "Done." })),
+        )
+        .await
+        .unwrap();
+
+        let events = db.get_recent_events(5).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].files.as_deref().unwrap(),
+            ["a.txt".to_string(), "new.rs".to_string()]
+        );
+        let diff = events[0].diff.as_deref().unwrap();
+        assert!(diff.contains("+two"), "{diff}");
+        assert!(
+            diff.contains("+fn added() {}"),
+            "new files are in the diff: {diff}"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -2975,23 +2975,16 @@ mod timeline_reads {
         note = note.with_metadata(serde_json::json!({"commit_hash": "9999999"}));
         db.insert_event(&note).await.unwrap();
 
+        assert_eq!(db.find_commit_event("abc123full").await.unwrap(), Some(new));
+        // An older event with a 7-character hash still matches after git
+        // starts printing longer short hashes.
         assert_eq!(
-            db.find_commit_event("abc123full", "abc123f").await.unwrap(),
-            Some(new)
-        );
-        assert_eq!(
-            db.find_commit_event("def4567fullhash", "def4567")
-                .await
-                .unwrap(),
+            db.find_commit_event("def4567fullhash").await.unwrap(),
             Some(old)
         );
-        assert_eq!(
-            db.find_commit_event("9999999full", "9999999")
-                .await
-                .unwrap(),
-            None
-        );
-        assert_eq!(db.find_commit_event("nope", "").await.unwrap(), None);
+        assert_eq!(db.find_commit_event("def4560fullhash").await.unwrap(), None);
+        assert_eq!(db.find_commit_event("9999999full").await.unwrap(), None);
+        assert_eq!(db.find_commit_event("").await.unwrap(), None);
         drop(db);
     }
 

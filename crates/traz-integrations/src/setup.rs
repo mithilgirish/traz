@@ -184,7 +184,10 @@ fn mcp_entry(env: &Env) -> Value {
 /// keeping everything else. Refuses to rewrite a file it cannot parse, and
 /// leaves files with comments alone (rewriting them would drop the comments).
 fn put_json_entry(path: &Path, section: &str, entry: Value) -> Outcome {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = match crate::git::read_existing(path) {
+        Ok(text) => text,
+        Err(e) => return Outcome::Failed(format!("{e:#}")),
+    };
     let has_comments =
         text.lines().any(|l| l.trim_start().starts_with("//")) || text.contains("/*");
     let snippet = || {
@@ -226,18 +229,12 @@ fn put_json_entry(path: &Path, section: &str, entry: Value) -> Outcome {
         return Outcome::Unchanged;
     }
     servers.insert("traz".into(), entry);
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| {
-            std::fs::write(
-                path,
-                serde_json::to_string_pretty(&config).unwrap_or_default() + "\n",
-            )
-        });
-    match written {
+    match crate::git::write_atomic(
+        path,
+        &(serde_json::to_string_pretty(&config).unwrap_or_default() + "\n"),
+    ) {
         Ok(()) => Outcome::Done,
-        Err(e) => Outcome::Failed(format!("could not write {}: {e}", path.display())),
+        Err(e) => Outcome::Failed(format!("{e:#}")),
     }
 }
 
@@ -297,47 +294,99 @@ fn mcp_via_cli(env: &Env, command: &str, add: &[&str]) -> Outcome {
         ));
     };
     let bin = env.traz_bin.display().to_string();
-    let (registered, current) = run(&program, &["mcp", "get", "traz"], &env.project);
-    if registered && mentions(&current, &env.traz_bin) {
-        return Outcome::Unchanged;
-    }
-    if registered {
-        // Registered with another command (an older traz, or `traz` on the
-        // PATH): replace it so the tool starts this binary.
+    let mut add_args: Vec<&str> = add.to_vec();
+    add_args.extend(["--", bin.as_str(), "mcp"]);
+    let add_command = format!("{command} {}", add_args.join(" "));
+
+    // Replace registrations that start another command (an older traz, or
+    // `traz` from the PATH). Claude Code has several scopes and `mcp get`
+    // shows the one in effect, so repeat until none is left that would
+    // shadow the new one.
+    let mut replaced = false;
+    for _ in 0..3 {
+        let (registered, current) = run(&program, &["mcp", "get", "traz"], &env.project);
+        if !registered {
+            break;
+        }
+        if mentions(&current, &env.traz_bin) {
+            return if replaced {
+                Outcome::Done
+            } else {
+                Outcome::Unchanged
+            };
+        }
         let mut remove = vec!["mcp", "remove", "traz"];
         if command == "claude" {
-            remove.extend(["-s", "user"]);
-        }
-        run(&program, &remove, &env.project);
-    }
-    let mut args: Vec<&str> = add.to_vec();
-    args.extend(["--", bin.as_str(), "mcp"]);
-    match run(&program, &args, &env.project) {
-        (true, _) => Outcome::Done,
-        (false, out) if registered && out.to_lowercase().contains("already exists") => {
-            Outcome::Manual(format!(
-                "traz is registered in {command} with another command; remove it with \
-                 `{command} mcp remove traz`, then run `traz setup {}`",
-                if command == "claude" {
-                    "claude"
-                } else {
-                    command
+            match claude_scope(&current) {
+                Some("project") => {
+                    return Outcome::Manual(format!(
+                        "This project's .mcp.json registers traz with another command, and \
+                         it is shared with everyone on the project, so traz did not change it. \
+                         Set its command to \"{bin}\" (or remove the entry), then run \
+                         `traz setup claude` again."
+                    ));
                 }
-            ))
+                Some(scope) => remove.extend(["-s", scope]),
+                None => {
+                    return Outcome::Manual(
+                        "traz is registered in Claude Code with another command. Remove it \
+                         with `claude mcp remove traz`, then run `traz setup claude` again."
+                            .to_string(),
+                    );
+                }
+            }
         }
+        let (removed, out) = run(&program, &remove, &env.project);
+        if !removed {
+            return Outcome::Failed(format!(
+                "could not replace the old registration (`{command} {}`): {}",
+                remove.join(" "),
+                out.trim()
+            ));
+        }
+        replaced = true;
+    }
+    match run(&program, &add_args, &env.project) {
+        (true, _) => Outcome::Done,
         (false, out) => Outcome::Failed(format!(
-            "`{command} {}` failed: {}",
-            args.join(" "),
-            out.trim()
+            "`{add_command}` failed: {}{}",
+            out.trim(),
+            if replaced {
+                "\nThe old registration was removed; run that command to add traz again."
+            } else {
+                ""
+            }
         )),
     }
+}
+
+/// The scope (`local`, `project` or `user`) of the server `claude mcp get`
+/// describes.
+fn claude_scope(get_output: &str) -> Option<&'static str> {
+    // "Scope: Local config (private to you in this project)",
+    // "Scope: User config (available in all your projects)": the first word
+    // names the scope; the rest can mention the others.
+    let line = get_output
+        .lines()
+        .map(str::trim_start)
+        .find(|l| l.to_lowercase().starts_with("scope:"))?;
+    let word = line["scope:".len()..]
+        .split_whitespace()
+        .next()?
+        .to_lowercase();
+    ["local", "project", "user"]
+        .into_iter()
+        .find(|scope| *scope == word)
 }
 
 /// Add traz's rules to the tool's project instructions file, unless they are
 /// there already.
 fn rules(env: &Env, tool: Tool) -> Outcome {
     let path = env.project.join(tool.rules_file());
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = match crate::git::read_existing(&path) {
+        Ok(text) => text,
+        Err(e) => return Outcome::Failed(format!("{e:#}")),
+    };
     if existing.contains("traz_add") {
         return Outcome::Unchanged;
     }
@@ -357,13 +406,9 @@ fn rules(env: &Env, tool: Tool) -> Outcome {
     } else {
         format!("{}\n\n{prompt}\n", existing.trim_end())
     };
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| std::fs::write(&path, content));
-    match written {
+    match crate::git::write_atomic(&path, &content) {
         Ok(()) => Outcome::Done,
-        Err(e) => Outcome::Failed(format!("could not write {}: {e}", path.display())),
+        Err(e) => Outcome::Failed(format!("{e:#}")),
     }
 }
 
@@ -596,6 +641,43 @@ mod tests {
             setup(&f.env, Tool::ClaudeCode)[1].outcome,
             Outcome::Unchanged
         );
+    }
+
+    #[test]
+    fn claude_scopes_are_read_from_the_first_word() {
+        let out = |scope: &str| format!("traz:\n  Scope: {scope}\n  Command: traz\n");
+        assert_eq!(
+            claude_scope(&out("Local config (private to you in this project)")),
+            Some("local")
+        );
+        assert_eq!(
+            claude_scope(&out("User config (available in all your projects)")),
+            Some("user")
+        );
+        assert_eq!(
+            claude_scope(&out("Project config (shared via .mcp.json)")),
+            Some("project")
+        );
+        assert_eq!(claude_scope("traz:\n  Command: traz\n"), None);
+    }
+
+    #[test]
+    fn a_config_that_is_not_utf8_is_left_alone() {
+        let f = fixture();
+        let path = f.env.home.join(".cursor/mcp.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // UTF-16, as Windows PowerShell 5.1 writes with `>`.
+        let utf16: Vec<u8> = std::iter::once(0xFEFFu16)
+            .chain(r#"{"mcpServers":{"github":{}}}"#.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&path, &utf16).unwrap();
+        let outcome = setup(&f.env, Tool::Cursor)[0].outcome.clone();
+        assert!(
+            matches!(&outcome, Outcome::Failed(m) if m.contains("left it unchanged")),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), utf16, "untouched");
     }
 
     #[test]

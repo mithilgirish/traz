@@ -61,14 +61,16 @@ fn is_traz_handler(handler: &Value) -> bool {
 /// Refuses to touch a settings file that is not valid JSON.
 pub fn install_claude_hooks(project_dir: &Path, traz_bin: &Path) -> Result<PathBuf> {
     let path = settings_path(project_dir);
-    let mut settings: Value = match std::fs::read_to_string(&path) {
-        Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text).with_context(|| {
+    let text = crate::git::read_existing(&path)?;
+    let mut settings: Value = if text.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&text).with_context(|| {
             format!(
                 "{} is not valid JSON; fix it, then run this again (nothing was changed)",
                 path.display()
             )
-        })?,
-        _ => json!({}),
+        })?
     };
     let root = settings
         .as_object_mut()
@@ -112,11 +114,50 @@ pub fn install_claude_hooks(project_dir: &Path, traz_bin: &Path) -> Result<PathB
         groups.push(Value::Object(group));
     }
 
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    let new_text = serde_json::to_string_pretty(&settings)? + "\n";
+    if new_text != text {
+        crate::git::write_atomic(&path, &new_text)?;
     }
-    std::fs::write(&path, serde_json::to_string_pretty(&settings)? + "\n")?;
+    exclude_from_git(project_dir);
     Ok(path)
+}
+
+/// Keep `.claude/settings.local.json` out of commits: it holds this
+/// machine's paths. Uses the repository's private `.git/info/exclude`, so
+/// no tracked file changes. Does nothing outside a repository or when the
+/// file is already ignored.
+fn exclude_from_git(project_dir: &Path) {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(project_dir)
+            .output()
+            .ok()
+    };
+    let ignored = git(&["check-ignore", "-q", ".claude/settings.local.json"])
+        .is_some_and(|o| o.status.success());
+    if ignored {
+        return;
+    }
+    let Some(out) =
+        git(&["rev-parse", "--git-path", "info/exclude"]).filter(|o| o.status.success())
+    else {
+        return;
+    };
+    let exclude = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let exclude = if exclude.is_absolute() {
+        exclude
+    } else {
+        project_dir.join(exclude)
+    };
+    let Ok(mut text) = crate::git::read_existing(&exclude) else {
+        return;
+    };
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("# traz: machine-specific Claude Code settings\n.claude/settings.local.json\n");
+    let _ = crate::git::write_atomic(&exclude, &text);
 }
 
 /// Which of traz's Claude Code hooks are configured for `project_dir`.

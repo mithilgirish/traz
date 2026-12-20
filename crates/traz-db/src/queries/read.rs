@@ -57,24 +57,27 @@ impl Db {
         collect_events(rows).await
     }
 
-    /// The event already recording git commit `full_hash`, if any. Events
-    /// captured by older versions stored only the short hash, so `short_hash`
-    /// is matched for commit events too.
-    pub async fn find_commit_event(
-        &self,
-        full_hash: &str,
-        short_hash: &str,
-    ) -> Result<Option<i64>> {
+    /// The event that recorded the commit with full hash `full_hash`, if
+    /// any: one whose metadata has that `commit`, or an older `commit`
+    /// event that stored only a short hash of it (any length, since git
+    /// lengthens short hashes as a repository grows).
+    pub async fn find_commit_event(&self, full_hash: &str) -> Result<Option<i64>> {
+        if full_hash.is_empty() {
+            return Ok(None);
+        }
         let mut rows = self
             .conn
             .query(
                 "SELECT id FROM events
                  WHERE json_valid(metadata) AND (
                      json_extract(metadata, '$.commit') = ?1
-                     OR (type = 'commit' AND ?2 != '' AND json_extract(metadata, '$.commit_hash') = ?2)
+                     OR (type = 'commit'
+                         AND length(json_extract(metadata, '$.commit_hash')) >= 7
+                         AND substr(?1, 1, length(json_extract(metadata, '$.commit_hash')))
+                             = json_extract(metadata, '$.commit_hash'))
                  )
                  LIMIT 1",
-                libsql::params![full_hash, short_hash],
+                libsql::params![full_hash],
             )
             .await?;
         Ok(match rows.next().await? {

@@ -164,8 +164,9 @@ async fn run_command(
                             .map(|d| d.display().to_string())
                             .unwrap_or_default();
                         print_success(&format!(
-                            "Git hooks installed in {dir}: commits, pulls (including PRs \
-                             merged on GitHub), branch switches and pushes are recorded."
+                            "Git hooks installed in {dir}: commits, merges and pulls \
+                             (including PRs merged on GitHub), branch switches and pushes \
+                             are recorded."
                         ));
                     }
                     Err(_) if traz_integrations::git::get_current_branch_normalized().is_none() => {
@@ -181,7 +182,17 @@ async fn run_command(
                 let project = traz_integrations::git::repo_root_of_cwd()
                     .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                 let env = traz_integrations::setup::Env::new(project)?;
-                let chosen = match tools {
+                let chosen = match tools.as_deref() {
+                    Some(list) if list.split(',').all(|t| t.trim().is_empty()) => {
+                        anyhow::bail!(
+                            "`--tools` needs at least one tool: {}",
+                            traz_integrations::setup::Tool::ALL
+                                .iter()
+                                .map(|t| t.id())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
                     Some(list) => list
                         .split(',')
                         .filter(|t| !t.trim().is_empty())
@@ -218,7 +229,11 @@ async fn run_command(
                     setup_tools(&env, &chosen);
                 } else if !yes && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                     println!(
-                        "\n    {DIM}Found {names}. Run `traz init --yes` to connect traz to {}.{RESET}",
+                        "\n    {DIM}Found {names}. Run `traz init --yes{}` to connect traz to {}.{RESET}",
+                        tools
+                            .as_deref()
+                            .map(|t| format!(" --tools {t}"))
+                            .unwrap_or_default(),
                         if chosen.len() == 1 { "it" } else { "them" }
                     );
                 }
@@ -748,20 +763,16 @@ async fn run_command(
             };
             let (mut added, mut known) = (Vec::new(), Vec::new());
             for rev in &revs {
-                let event = traz_integrations::git::capture_commit(rev)?;
-                let hash = |key: &str| {
-                    event
-                        .metadata
-                        .as_ref()
-                        .and_then(|m| m[key].as_str())
-                        .unwrap_or_default()
-                        .to_string()
-                };
-                let (full, short) = (hash("commit"), hash("commit_hash"));
-                match db.find_commit_event(&full, &short).await? {
-                    Some(id) => known.push((short, id)),
-                    None => added.push((short, db.insert_event(&event).await?)),
+                let full = traz_integrations::git::resolve_commit(rev)?;
+                let short = full.chars().take(7).collect::<String>();
+                // Check before reading the commit, so a pull that brings in
+                // commits already recorded costs one lookup each.
+                if let Some(id) = db.find_commit_event(&full).await? {
+                    known.push((short, id));
+                    continue;
                 }
+                let event = traz_integrations::git::capture_commit(&full)?;
+                added.push((short, db.insert_event(&event).await?));
             }
             match (range, added.as_slice(), known.as_slice()) {
                 (Some(range), [], []) => print_empty(&format!("No new commits in {range}.")),

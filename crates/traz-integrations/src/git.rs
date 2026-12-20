@@ -50,6 +50,22 @@ pub fn capture_commit(rev: &str) -> Result<Event> {
     capture_commit_in(None, rev)
 }
 
+/// The full hash of commit `rev` in the current repository.
+pub fn resolve_commit(rev: &str) -> Result<String> {
+    Ok(git_in(
+        None,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .with_context(|| format!("No commit named `{rev}`"))?
+    .trim()
+    .to_string())
+}
+
 /// [`capture_commit`] in the repository at `dir`.
 pub fn capture_commit_in(dir: Option<&Path>, rev: &str) -> Result<Event> {
     let git = |args: &[&str]| git_in(dir, args);
@@ -205,11 +221,32 @@ pub fn branch_name_in(dir: &Path) -> Option<String> {
 }
 
 /// The uncommitted changes to `files` (relative to `root`) against `HEAD`,
-/// at most [`MAX_COMMIT_DIFF`] bytes, or `None` if there are none.
+/// including new files git does not track yet, at most [`MAX_COMMIT_DIFF`]
+/// bytes, or `None` if there are none.
 pub fn diff_of_files(root: &Path, files: &[String]) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
     let mut args = vec!["diff", "HEAD", "--no-color", "--"];
     args.extend(files.iter().map(String::as_str));
-    let diff = git_in(Some(root), &args).ok()?;
+    let mut diff = git_in(Some(root), &args).unwrap_or_default();
+
+    let mut untracked = vec!["ls-files", "--others", "--exclude-standard", "--"];
+    untracked.extend(files.iter().map(String::as_str));
+    for file in git_in(Some(root), &untracked).unwrap_or_default().lines() {
+        if diff.len() >= MAX_COMMIT_DIFF {
+            break;
+        }
+        // `git diff --no-index` exits 1 when the files differ, so read its
+        // output directly instead of through `git_in`.
+        if let Ok(out) = Command::new("git")
+            .args(["diff", "--no-color", "--no-index", "--", "/dev/null", file])
+            .current_dir(root)
+            .output()
+        {
+            diff.push_str(&String::from_utf8_lossy(&out.stdout));
+        }
+    }
     let diff = diff.trim();
     (!diff.is_empty()).then(|| crate::hooks::clamp_text(diff.to_string(), MAX_COMMIT_DIFF))
 }
@@ -444,19 +481,62 @@ fn inside_repository(start: &Path) -> std::result::Result<bool, BranchDetectionE
 /// The git hooks traz installs, in the order they are installed.
 pub const HOOK_NAMES: [&str; 4] = ["post-commit", "post-merge", "post-checkout", "pre-push"];
 
-/// The hook scripts earlier versions installed, recognised so an upgrade
-/// replaces them instead of adding a second copy.
+/// The scripts earlier versions of traz installed, without their `#!`
+/// line. An upgrade removes exactly this text, wherever it is in the hook
+/// (older versions appended it to existing hooks), and keeps the rest.
 const LEGACY_HOOKS: [(&str, &str); 3] = [
-    ("post-commit", "traz capture 2>/dev/null || true"),
+    (
+        "post-commit",
+        "# traz: auto-capture git commits as engineering events\n\
+         traz capture 2>/dev/null || true\n",
+    ),
     (
         "post-checkout",
-        "traz: auto-capture branch switches as engineering events",
+        r#"# traz: auto-capture branch switches as engineering events
+prev_ref="$1"
+new_ref="$2"
+flag="$3"
+
+current_branch=$(git branch --show-current)
+
+# Use jq to safely serialize JSON strings, preventing JSON injection via branch names
+if command -v jq >/dev/null 2>&1; then
+  metadata=$(jq -n --arg prev "$prev_ref" --arg new "$new_ref" --arg type "$flag" '{prev_ref: $prev, new_ref: $new, checkout_type: $type}')
+else
+  # Unsafe fallback
+  metadata="{\"prev_ref\":\"$prev_ref\",\"new_ref\":\"$new_ref\",\"checkout_type\":\"$flag\"}"
+fi
+
+traz add --tool git --event-type branch_switch \
+  --title "Switched to $current_branch" \
+  --summary "From $prev_ref to $new_ref" \
+  --metadata "$metadata" 2>/dev/null || true
+"#,
     ),
     (
         "pre-push",
-        "traz: auto-capture git pushes as engineering events",
+        r#"# traz: auto-capture git pushes as engineering events
+current_branch=$(git branch --show-current)
+# Strip any credentials embedded in the remote URL (https://user:token@host/...)
+# before it is stored in the traz database.
+remote_url=$(git remote get-url origin 2>/dev/null | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]*@#\1#' || echo "unknown")
+commits=$(git log "origin/$current_branch..HEAD" --oneline 2>/dev/null | head -10)
+
+traz add --tool git --event-type pre_push \
+  --title "Pre-push: $current_branch → ${remote_url:-unknown}" \
+  --summary "${commits:-No upstream branch or no new commits.}" 2>/dev/null || true
+"#,
     ),
 ];
+
+/// `existing` without the script an older traz added to hook `name`.
+fn without_legacy(existing: &str, name: &str) -> String {
+    let normalized = existing.replace("\r\n", "\n");
+    LEGACY_HOOKS
+        .iter()
+        .filter(|(n, _)| *n == name)
+        .fold(normalized, |text, (_, old)| text.replacen(old, "", 1))
+}
 
 /// `path` quoted for a POSIX shell. On Windows the path uses forward
 /// slashes, which Git's shell understands.
@@ -478,14 +558,18 @@ pub fn hook_block(name: &str, traz_bin: &Path) -> String {
     let action = match name {
         "post-commit" => "run capture",
         // After a pull or merge: record the commits it brought in (for
-        // example PRs merged on GitHub). Commits already recorded are skipped.
+        // example PRs merged on GitHub), in the background so a large pull
+        // is not held up. Commits already recorded are skipped.
         "post-merge" => {
-            "if git rev-parse -q --verify ORIG_HEAD >/dev/null; then\n  run capture --range ORIG_HEAD..HEAD\nfi"
+            "if old=$(git rev-parse -q --verify ORIG_HEAD) && new=$(git rev-parse -q --verify HEAD); then\n  \
+             ( run capture --range \"$old..$new\" ) </dev/null >/dev/null 2>&1 &\n\
+             fi"
         }
-        // Only branch switches ($3 = 1) to a different commit or branch, not
-        // file checkouts.
+        // Only branch switches ($3 = 1), not file checkouts: to another
+        // commit, or to another branch on the same commit (`checkout -b`).
         "post-checkout" => {
-            "if [ \"$3\" = 1 ] && [ \"$1\" != \"$2\" ]; then\n  \
+            "if [ \"$3\" = 1 ] && { [ \"$1\" != \"$2\" ] || \
+             [ \"$(git rev-parse --abbrev-ref @{-1} 2>/dev/null)\" != \"$(git branch --show-current)\" ]; }; then\n  \
              branch=$(git branch --show-current)\n  \
              run add --tool git --event-type branch_switch \\\n    \
              --title \"Switched to ${branch:-a detached HEAD}\" \\\n    \
@@ -494,8 +578,8 @@ pub fn hook_block(name: &str, traz_bin: &Path) -> String {
         "pre-push" => {
             "branch=$(git branch --show-current)\n\
              # Strip credentials embedded in the remote URL (https://user:token@host/...).\n\
-             remote=$(printf '%s' \"$2\" | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@]*@#\\1#')\n\
-             commits=$(git log \"origin/$branch..HEAD\" --oneline 2>/dev/null | head -10)\n\
+             remote=$(printf '%s' \"$2\" | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/]*@#\\1#')\n\
+             commits=$(git log \"$1/$branch..HEAD\" --oneline 2>/dev/null | head -10)\n\
              run add --tool git --event-type pre_push \\\n  \
              --title \"Pushed $branch to ${remote:-$1}\" \\\n  \
              --summary \"${commits:-No new commits, or no upstream branch.}\""
@@ -505,7 +589,9 @@ pub fn hook_block(name: &str, traz_bin: &Path) -> String {
     format!(
         "# >>> traz {name} >>>\n\
          # traz records this in your engineering timeline. Failures are logged\n\
-         # to .git/traz-hooks.log and never stop git.\n\
+         # to .git/traz-hooks.log and never stop git; the hook's own exit\n\
+         # status (from any commands above this block) is kept.\n\
+         __traz_rc=$?\n\
          TRAZ={bin}; [ -x \"$TRAZ\" ] || TRAZ=traz\n\
          run() {{\n  \
            if ! out=$(\"$TRAZ\" \"$@\" 2>&1 >/dev/null); then\n    \
@@ -514,44 +600,88 @@ pub fn hook_block(name: &str, traz_bin: &Path) -> String {
            fi\n\
          }}\n\
          {action}\n\
+         (exit $__traz_rc)\n\
          # <<< traz {name} <<<\n",
         bin = shell_quote(traz_bin),
     )
 }
 
+/// Read `path`, treating only a missing file as empty. Any other failure
+/// (no permission, not UTF-8) is an error, so a file traz cannot read is
+/// never replaced.
+pub(crate) fn read_existing(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(anyhow::anyhow!(
+            "could not read {} ({e}), so traz left it unchanged",
+            path.display()
+        )),
+    }
+}
+
+/// Write `content` to `path` through a temporary file and a rename, so an
+/// interrupted write never leaves a half-written file.
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.traz-tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+    ));
+    std::fs::write(&tmp, content)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::anyhow!("could not write {}: {e}", path.display())
+        })
+}
+
 /// Write traz's block into hook file `hook_path`: replace an earlier traz
-/// block, replace a whole hook an older traz wrote, or else append to the
-/// existing hook (keeping what is there) or create it.
+/// block, remove a script an older traz added, and keep everything else
+/// (appending the block to an existing hook, or creating the hook).
 fn write_hook(hook_path: &Path, name: &str, block: &str) -> Result<()> {
     let begin = format!("# >>> traz {name} >>>");
     let end = format!("# <<< traz {name} <<<");
-    let existing = std::fs::read_to_string(hook_path).unwrap_or_default();
-    let legacy = LEGACY_HOOKS
-        .iter()
-        .any(|(n, marker)| *n == name && existing.contains(marker))
-        && existing.lines().filter(|l| l.starts_with("#!")).count() <= 1
-        && existing.len() < 2_000
-        && !existing.contains(&begin);
-
-    let content = if let (Some(b), Some(e)) = (existing.find(&begin), existing.find(&end)) {
-        let after = e + end.len();
-        let after = after + usize::from(existing[after..].starts_with('\n'));
-        format!("{}{}{}", &existing[..b], block, &existing[after..])
-    } else if existing.trim().is_empty() || legacy {
-        format!("#!/bin/sh\n{block}")
-    } else {
-        let mut content = existing.clone();
-        if !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str(block);
-        content
-    };
-
-    if let Some(parent) = hook_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if std::fs::symlink_metadata(hook_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!(
+            "{} is a link to another file, so traz left it unchanged",
+            hook_path.display()
+        );
     }
-    std::fs::write(hook_path, content)?;
+    let existing = without_legacy(&read_existing(hook_path)?, name);
+
+    let content = match (existing.find(&begin), existing.find(&end)) {
+        (Some(b), Some(e)) if e > b => {
+            let after = e + end.len();
+            let after = after + usize::from(existing[after..].starts_with('\n'));
+            format!("{}{}{}", &existing[..b], block, &existing[after..])
+        }
+        (None, None) => {
+            let rest = existing.trim();
+            if rest.is_empty() || (rest.starts_with("#!") && !rest.contains('\n')) {
+                format!("#!/bin/sh\n{block}")
+            } else {
+                let mut content = existing.clone();
+                if !content.ends_with('\n') {
+                    content.push('\n');
+                }
+                content.push_str(block);
+                content
+            }
+        }
+        _ => anyhow::bail!(
+            "{} has an incomplete traz section (one of its `# >>> traz` / \
+             `# <<< traz` lines is missing); remove what is left of it and run \
+             `traz init` again",
+            hook_path.display()
+        ),
+    };
+    if content == existing {
+        return Ok(());
+    }
+    write_atomic(hook_path, &content)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -589,7 +719,23 @@ pub fn install_hook(repo_path: &Path, name: &str, traz_bin: &Path) -> Result<std
 }
 
 /// Install every hook in [`HOOK_NAMES`]; returns their paths.
+///
+/// Refuses when `core.hooksPath` is set: the hooks then live in a shared,
+/// global or committed folder (or one a hook manager such as husky owns),
+/// where traz's machine-specific block does not belong.
 pub fn install_hooks(repo_path: &Path, traz_bin: &Path) -> Result<Vec<std::path::PathBuf>> {
+    hooks_dir(repo_path)?;
+    if let Ok(custom) = git_in(Some(repo_path), &["config", "--get", "core.hooksPath"])
+        && !custom.trim().is_empty()
+    {
+        anyhow::bail!(
+            "git is set to use the hooks in `{}` (core.hooksPath), which may be shared \
+             with other repositories or people, so traz did not change them. To record \
+             commits, add `\"{}\" capture` to its post-commit hook",
+            custom.trim(),
+            traz_bin.display()
+        );
+    }
     HOOK_NAMES
         .iter()
         .map(|name| install_hook(repo_path, name, traz_bin))
@@ -662,9 +808,17 @@ mod tests {
         }
         assert!(hook_block("post-commit", bin).contains("run capture\n"));
         assert!(
-            hook_block("post-merge", bin).contains("run capture --range ORIG_HEAD..HEAD"),
-            "a pull records the commits it brings in"
+            hook_block("post-merge", bin)
+                .contains(r#"( run capture --range "$old..$new" ) </dev/null >/dev/null 2>&1 &"#),
+            "a pull records the commits it brings in, in the background"
         );
+        for name in HOOK_NAMES {
+            let block = hook_block(name, bin);
+            assert!(
+                block.contains("__traz_rc=$?\n") && block.contains("(exit $__traz_rc)\n"),
+                "{block}"
+            );
+        }
         assert!(
             hook_block("post-checkout", bin).contains(r#"[ "$3" = 1 ]"#),
             "file checkouts are not recorded"
@@ -905,6 +1059,112 @@ mod tests {
         let upgraded = fs::read_to_string(&post_commit).unwrap();
         assert!(!upgraded.contains("2>/dev/null || true"), "{upgraded}");
         assert!(upgraded.contains("# >>> traz post-commit >>>"));
+    }
+
+    #[test]
+    fn upgrading_an_old_hook_keeps_the_users_own_commands() {
+        let dir = repo();
+        let bin = Path::new("/usr/local/bin/traz");
+        let hooks = dir.0.join(".git/hooks");
+        // What older traz versions left: the user's hook, then traz's
+        // script appended without its `#!` line.
+        let old_tail = LEGACY_HOOKS
+            .iter()
+            .find(|(n, _)| *n == "pre-push")
+            .unwrap()
+            .1;
+        fs::write(
+            hooks.join("pre-push"),
+            format!("#!/bin/sh\necho 'running user tests'\nnpm test\n{old_tail}"),
+        )
+        .unwrap();
+        fs::write(
+            hooks.join("post-commit"),
+            "#!/bin/sh\n./scripts/notify-slack.sh\n# traz: auto-capture git commits as engineering events\ntraz capture 2>/dev/null || true\n",
+        )
+        .unwrap();
+        install_hooks(&dir.0, bin).unwrap();
+
+        let pre_push = fs::read_to_string(hooks.join("pre-push")).unwrap();
+        assert!(
+            pre_push.starts_with(
+                "#!/bin/sh\necho 'running user tests'\nnpm test\n# >>> traz pre-push >>>"
+            ),
+            "{pre_push}"
+        );
+        assert!(
+            !pre_push.contains("auto-capture git pushes"),
+            "old script removed: {pre_push}"
+        );
+        let post_commit = fs::read_to_string(hooks.join("post-commit")).unwrap();
+        assert!(
+            post_commit.contains("./scripts/notify-slack.sh\n"),
+            "{post_commit}"
+        );
+        assert!(
+            !post_commit.contains("traz capture 2>/dev/null"),
+            "{post_commit}"
+        );
+    }
+
+    #[test]
+    fn a_failing_hook_still_fails_after_traz_is_added() {
+        let dir = repo();
+        commit(&dir.0, "a.txt", "one\n", "first");
+        let remote = dir.0.join("remote.git");
+        run_git(&dir.0, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        run_git(
+            &dir.0,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        // A check that fails by its last command's status, not `exit 1`.
+        fs::write(
+            dir.0.join(".git/hooks/pre-push"),
+            "#!/bin/sh\ntest -f must-exist\n",
+        )
+        .unwrap();
+        install_hooks(&dir.0, &dir.0.join("no-such-traz")).unwrap();
+
+        let push = Command::new("git")
+            .args(["push", "-q", "origin", "HEAD:main"])
+            .current_dir(&dir.0)
+            // If a real traz is on the PATH, keep it away from real data.
+            .env("TRAZ_DB", dir.0.join("hook-test.db"))
+            .output()
+            .unwrap();
+        assert!(
+            !push.status.success(),
+            "the user's check must still block the push"
+        );
+        let refs = Command::new("git")
+            .args(["branch", "--list"])
+            .current_dir(&remote)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&refs.stdout).trim().is_empty(),
+            "nothing was pushed"
+        );
+    }
+
+    #[test]
+    fn shared_hook_folders_and_broken_sections_are_not_touched() {
+        let dir = repo();
+        let bin = Path::new("/usr/local/bin/traz");
+        run_git(&dir.0, &["config", "core.hooksPath", ".githooks"]);
+        let err = install_hooks(&dir.0, bin).unwrap_err().to_string();
+        assert!(err.contains("core.hooksPath"), "{err}");
+        assert!(!dir.0.join(".githooks").exists(), "nothing written");
+        run_git(&dir.0, &["config", "--unset", "core.hooksPath"]);
+
+        let hook = dir.0.join(".git/hooks/post-commit");
+        let broken = "#!/bin/sh\n# >>> traz post-commit >>>\nrun capture\necho mine\n";
+        fs::write(&hook, broken).unwrap();
+        let err = install_hook(&dir.0, "post-commit", bin)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("incomplete traz section"), "{err}");
+        assert_eq!(fs::read_to_string(&hook).unwrap(), broken, "left as it was");
     }
 
     #[test]

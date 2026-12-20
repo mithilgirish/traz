@@ -252,7 +252,7 @@ traz init
 | Gemini CLI | Adds the server to `~/.gemini/settings.json`, adds rules to `GEMINI.md` |
 | OpenCode | Adds the server to `~/.config/opencode/opencode.jsonc`, adds rules to `AGENTS.md` |
 
-It also installs git hooks that record every commit, the commits each `git pull` brings in (so PRs merged on GitHub are recorded too), branch switches and pushes.
+It also installs git hooks that record every commit, the commits a merging `git pull` brings in (so PRs merged on GitHub are recorded too), branch switches and pushes. Pulls with `--rebase`, and a fresh clone, run no hook that sees the new commits; `traz capture --range <from>..<to>` records those. If the repository uses `core.hooksPath` (a shared or committed hooks folder, or a hook manager such as husky), traz leaves it alone and says what to add.
 
 Every step is safe to repeat: run `traz init` again to repair anything, for example after moving traz. Other settings in those files are kept, and a file traz cannot safely rewrite (one with comments, or invalid JSON) is left alone with instructions printed instead. `traz doctor` shows what is connected.
 
