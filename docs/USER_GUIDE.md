@@ -39,7 +39,7 @@ A `config.toml` next to the database holds the same settings:
 
 ```toml
 api_port = 4000
-embeddings_enabled = false   # true after `traz init --with-embeddings`
+embeddings_enabled = false   # true after --with-embeddings
 ```
 
 ---

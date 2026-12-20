@@ -4,7 +4,7 @@ How traz v0.1.0 is put together, for contributors and anyone curious.
 
 ## Overview
 
-traz runs entirely on your machine. There is no server, account or cloud service.
+traz runs entirely on your machine. There is no account or cloud service, and nothing leaves your computer.
 
 ```text
  AI tools (Claude Code, Codex, Cursor, …)       git hooks, you
