@@ -4,8 +4,21 @@ use traz_core::Event;
 
 static COLOR_SUPPORTED: OnceLock<bool> = OnceLock::new();
 
-fn use_color() -> bool {
-    *COLOR_SUPPORTED.get_or_init(|| std::io::stdout().is_terminal())
+/// Whether output is coloured: only on a terminal, and never when
+/// `NO_COLOR` is set (to any value, see <https://no-color.org>) or
+/// `TERM=dumb`.
+pub fn use_color() -> bool {
+    *COLOR_SUPPORTED.get_or_init(|| {
+        color_allowed(
+            std::env::var_os("NO_COLOR").is_some(),
+            std::env::var("TERM").ok().as_deref(),
+            std::io::stdout().is_terminal(),
+        )
+    })
+}
+
+fn color_allowed(no_color: bool, term: Option<&str>, is_terminal: bool) -> bool {
+    !no_color && term != Some("dumb") && is_terminal
 }
 
 fn c(ansi: &'static str) -> &'static str {
@@ -297,6 +310,17 @@ mod tests {
     use super::*;
     use chrono::{Duration, Utc};
     use traz_core::Event;
+
+    #[test]
+    fn color_only_on_a_terminal_without_no_color_or_term_dumb() {
+        assert!(color_allowed(false, Some("xterm-256color"), true));
+        assert!(color_allowed(false, None, true));
+        // NO_COLOR, set to anything (even empty), turns colour off.
+        assert!(!color_allowed(true, Some("xterm-ghostty"), true));
+        assert!(!color_allowed(false, Some("dumb"), true));
+        // Piped or redirected output is never coloured.
+        assert!(!color_allowed(false, Some("xterm-256color"), false));
+    }
 
     #[test]
     fn test_relative_time() {
