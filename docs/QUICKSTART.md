@@ -1,114 +1,105 @@
-# traz — 60-Second Quickstart
+# Quickstart
 
-This guide gets you from zero to a working AI memory layer in under a minute.
+Install traz, set it up in a project, and connect your AI tool. This guide is for traz v0.1.0.
 
 ---
 
 ## Step 1: Install
 
-Choose your preferred installation method:
-
 ::: code-group
 
-```bash [NPM]
-# Install globally via NPM
+```bash [macOS and Linux]
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/mithilgirish/traz/releases/latest/download/traz-installer.sh | sh
+```
+
+```powershell [Windows]
+irm https://github.com/mithilgirish/traz/releases/latest/download/traz-installer.ps1 | iex
+```
+
+```bash [npm]
 npm install -g @traz-dev/traz
 ```
 
 ```bash [Homebrew]
-# Tap the repository and install
-brew tap mithilgirish/traz
-brew install traz
-```
-
-```bash [Shell (macOS & Linux)]
-# Install via standalone shell script
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/mithilgirish/traz/releases/latest/download/traz-installer.sh | sh
-```
-
-```powershell [PowerShell (Windows)]
-# Install via standalone PowerShell script
-irm https://github.com/mithilgirish/traz/releases/latest/download/traz-installer.ps1 | iex
+brew install mithilgirish/traz/traz
 ```
 
 ```bash [Cargo]
-# Install from source via Cargo (requires Rust toolchain)
-cargo install --git https://github.com/mithilgirish/traz.git traz
+# Builds from source; needs a Rust toolchain
+cargo install --git https://github.com/mithilgirish/traz.git --tag v0.1.0 traz
 ```
 
 :::
 
----
-
-## Step 2: Initialize your project
-
-Navigate to your project folder and run:
+Check it worked:
 
 ```bash
-cd your-project
-traz init
-```
-
-This one command:
-
-1. Creates a `.traz/` directory (git-ignored) that stores your local timeline.
-2. Installs git hooks that record every commit, the commits a merging `git pull` brings in (PRs merged on GitHub included), branch switches and pushes. Your existing hooks keep working.
-3. Finds your AI coding tools (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, OpenCode), asks once, and connects each to traz: the MCP server, the project rules its agent reads, and for Claude Code hooks that record every turn that edits files.
-
-```
-  ✓ Claude Code  MCP server added, work recording hooks added, CLAUDE.md added
-  ✓ Codex        MCP server added, AGENTS.md added
-  ✓ Cursor       MCP server added, .cursorrules added
-    Restart Claude Code, Codex, Cursor so they load traz.
+traz --version
 ```
 
 ---
 
-## Step 3: Restart your AI tools
+## Step 2: Set up your project
 
-Restart them so they load traz, then check with:
+In your project folder:
 
 ```bash
-traz doctor
+traz init --hook
 ```
 
-Running `traz init` again is safe: it repairs what is missing and changes nothing else. To set up one tool later, run `traz setup <tool>` (`claude`, `codex`, `cursor`, `agy`, `gemini` or `opencode`).
+This:
+
+1. Creates a `.traz/` folder for the project's timeline and adds it to `.gitignore`.
+2. Asks whether to add traz's rules to `.cursorrules`, `CLAUDE.md`, `AGENTS.md` and `.agents/rules/traz.md`, so your agents know to read and write the timeline.
+3. With `--hook`, installs three git hooks: commits (with their files and diff), branch switches and pushes are recorded. A hook you already have is kept, and traz's line is added to it.
+
+To also search by meaning, not just keywords, add `--with-embeddings`. It downloads a small local model (about 25 MB) once.
 
 ---
 
-## Step 4: You're Ready
+## Step 3: Connect your AI tool
 
-Now every time your AI tool starts a new session, it will automatically:
-1. Call `traz_recent` to retrieve your latest events.
-2. Resume right where you left off — no copy-pasting context.
+Run the setup command for each tool you use:
 
-### Verify it works
 ```bash
-# See your recent activity
-traz recent
-
-# Log a manual note
-traz log "Started migrating auth to JWT tokens"
-
-# See what happened in the last 24 hours
-traz recap
+traz setup claude     # Claude Code
+traz setup codex      # OpenAI Codex CLI
+traz setup agy        # Antigravity
+traz setup cursor     # Cursor
+traz setup gemini     # Gemini CLI
+traz setup opencode   # OpenCode
 ```
+
+Each one prints the config to add. For Claude Code, Codex and Antigravity, if their command line tool is installed, traz offers to run the `mcp add` command for you. Restart the tool afterwards so it starts traz.
+
+See [MCP Integration](./MCP_INTEGRATION.md) for each tool's exact config.
+
+---
+
+## Step 4: Check it
+
+```bash
+traz recent                                  # the latest events
+traz log "Started moving auth to JWT"        # record a note yourself
+traz recap                                   # what happened in the last 24 hours
+```
+
+Then start a new session in your AI tool and ask what you were working on. It reads the answer from `traz_recent`.
 
 ---
 
 ## Troubleshooting
 
-Run the health check at any time:
 ```bash
 traz doctor
 ```
 
-This checks your SQLite setup, embedding model, and configuration — and tells you exactly what to fix.
+Checks SQLite, the embedding model files and the data path, and says what to fix.
 
 ---
 
-## Going Deeper
+## Next
 
-- [User Guide](./USER_GUIDE.md) — full command reference
-- [MCP Integration](./MCP_INTEGRATION.md) — connecting every AI tool
-- [Architecture](./ARCHITECTURE.md) — how it works under the hood
+- [User Guide](./USER_GUIDE.md): every command
+- [MCP Integration](./MCP_INTEGRATION.md): connecting each AI tool
+- [Architecture](./ARCHITECTURE.md): how it works

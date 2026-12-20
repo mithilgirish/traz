@@ -1,26 +1,29 @@
 # traz
 
-traz is a local-first developer memory layer that gives AI coding tools a shared brain. It establishes a highly searchable, persistent timeline stored locally and exposed via the Model Context Protocol (MCP), ensuring that subsequent AI sessions inherit the context of previous decisions.
+traz (v0.1.0) is a local-first engineering memory layer and MCP server. It keeps a timeline of commits, AI agent work and decisions in the project (`.traz/traz.db`, SQLite) and gives it to any AI coding tool through the Model Context Protocol, so the next tool or session starts with the context of the last one.
 
-## Key Features
-- **Shared AI Memory**: Stops context loss between Claude Code, Cursor, and Aider.
-- **Local-First SQLite**: Built in pure Rust. Zero cloud dependencies, zero latency, absolute privacy.
-- **Native MCP Server**: Hook into your workflow with one command, delivering dense, compressed context.
-- **Semantic Vector Search**: Hybrid search powered by local ONNX-accelerated MiniLM embeddings and FTS5.
-- **Token Compressed**: Dense Output Formatting compresses context payloads by up to 75%.
-- **Cuby (Context Pet)**: A virtual Tamagotchi pet built into the CLI that you can interact with and feed context.
+## What it records
+- Git commits with their files and diff, branch switches and pushes, once `traz init --hook` installs the git hooks.
+- Fixes, decisions and refactors that agents record with the `traz_add` MCP tool, and checkpoints saved with `traz_checkpoint`.
+- Notes the user records with `traz log`.
 
-## Core Usage
-- **CLI Search**: `traz search "auth bug"`
-- **Start MCP Server**: `traz mcp start`
-- **Interactive TUI**: `traz tui`
-- **Manual Event Logging**: `traz add "commit message"`
+## Setup
+- Install: `npm install -g @traz-dev/traz`, `brew install mithilgirish/traz/traz`, or the shell/PowerShell installers from the GitHub release.
+- `traz init --hook` in a project: creates `.traz/`, offers to add traz's rules to `.cursorrules`, `CLAUDE.md`, `AGENTS.md` and `.agents/rules/traz.md`, and installs the git hooks. Add `--with-embeddings` for search by meaning (local model, about 25 MB).
+- `traz setup <tool>` prints how to connect `claude`, `codex`, `agy`, `cursor`, `gemini` or `opencode`; for Claude Code, Codex and Antigravity it offers to run their `mcp add` command.
+- `traz doctor` checks the installation.
 
-## Architecture
-`traz` consists of several highly optimized crates:
-- `traz-core`: Primary data models.
-- `traz-db`: SQLite wrapper and ONNX execution via `fastembed-rs`.
-- `traz-mcp`: Model Context Protocol implementation.
-- `traz-tui`: Terminal UI via `ratatui`.
+## Core commands
+- `traz recent` / `traz timeline` / `traz recap`: the latest events / the whole timeline / the last 24 hours.
+- `traz search "auth bug"`: keyword search, merged with semantic search when embeddings are enabled.
+- `traz log "Use WAL mode"`: record a note or decision.
+- `traz show <id>` / `traz diff <id>`: one event / its patch.
+- `traz context`: a markdown summary for an AI chat.
+- `traz tui`: interactive timeline in the terminal.
+- `traz mcp`: the MCP stdio server that AI tools start. `traz serve`: REST API on port 4000.
+- `traz export` / `traz import`: all events as JSON.
 
-For more detailed technical documentation and API specifications, visit https://traz.mithilgirish.dev
+## MCP tools
+traz_recent, traz_recap, traz_context, traz_search, traz_show, traz_diff, traz_stats, traz_add, traz_checkpoint. With `TRAZ_EXPERIMENTAL=1`: traz_timeline, traz_delete, traz_compress.
+
+Docs: https://traz.mithilgirish.dev

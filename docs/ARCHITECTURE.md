@@ -1,86 +1,69 @@
-# Architecture & Design
+# Architecture
 
-This document is for contributors and power users who want to understand the internals of `traz`, how the various components communicate, and how it delivers a seamless, local-first memory layer for your AI tools.
+How traz v0.1.0 is put together, for contributors and anyone curious.
 
-## System Overview
+## Overview
 
-`traz` is designed as a local-first, zero-cloud architecture. It runs entirely on your machine, ensuring complete privacy and zero latency.
+traz runs entirely on your machine. There is no account or cloud service, and nothing leaves your computer.
 
 ```text
-┌─────────────────────────────────────┐
-│           Your AI Tools             │
-│    (Cursor, Claude Code, Gemini)    │
-└──────────────────┬──────────────────┘
-                   │ MCP (stdio) / API
-                   ▼
-         ┌─────────────────┐
-         │ traz-mcp / api  │
-         └────────┬────────┘
-                  │ tokio::spawn_blocking
-                  ▼
-         ┌─────────────────┐
-         │    traz-db      │
-         │ (SQLite + ONNX) │
-         └─────────────────┘
+ AI tools (Claude Code, Codex, Cursor, …)       git hooks, you
+          │ MCP over stdio                          │ CLI
+          ▼                                         ▼
+   ┌─────────────┐   ┌─────────────┐        ┌─────────────┐
+   │  traz-mcp   │   │  traz-api   │        │  traz (CLI) │
+   └──────┬──────┘   └──────┬──────┘        └──────┬──────┘
+          └─────────────────┼──────────────────────┘
+                            ▼
+                     ┌─────────────┐      ┌─────────────────┐
+                     │   traz-db   │ ───▶ │ traz-embeddings │
+                     │   SQLite    │      │  (optional)     │
+                     └─────────────┘      └─────────────────┘
 ```
 
-Meet **Cuby**, our beloved mascot!
-Cuby represents the underlying context engine of `traz`—a highly optimized, tireless worker that watches, indexes, and retrieves your development history without you ever needing to leave your editor.
+## Crates
 
-## Core Crates
+| Crate | What it does |
+|---|---|
+| `traz` (`crates/traz-cli`) | The `traz` command: argument parsing, output, `init`, `setup`, `doctor`, Cuby |
+| `traz-core` | The `Event` model, configuration, and the dense output format |
+| `traz-db` | SQLite storage (`rusqlite`): schema, writes, search, statistics |
+| `traz-embeddings` | Optional local embeddings: `all-MiniLM-L6-v2` through `fastembed`, run on your CPU |
+| `traz-mcp` | The MCP server behind `traz mcp` |
+| `traz-api` | The REST API behind `traz serve` (Axum) |
+| `traz-integrations` | Git capture and hooks, and the setup text for each AI tool |
+| `traz-tui` | The terminal UI behind `traz tui` (`ratatui`) |
 
-- **`traz-core`**: Contains the primary data models (`Event`, `Config`) and type definitions shared across the workspace.
-- **`traz-db`**: The SQLite wrapper. Handles schema migrations, asynchronous queries, and ONNX model execution via `fastembed-rs`.
-- **`traz-embeddings`**: Manages the local ONNX embedding pipeline (all-MiniLM-L6-v2 via `fastembed-rs`), including model download, caching, and batched vector generation entirely on your CPU.
-- **`traz-api`**: An Axum-based REST API for standard HTTP integrations.
-- **`traz-mcp`**: The Model Context Protocol implementation, bridging `traz` to modern AI editors via standard I/O streams.
-- **`traz-tui`**: A `ratatui`-based interactive terminal UI.
-- **`traz`**: The `clap` binary (crate: `traz`) that acts as the entry point and ties everything together.
+## Ways in
 
-## Usage Modalities
+**Command line.** `traz log`, `traz search`, `traz recent` and the rest read and write the database directly. The git hooks from `traz init --hook` call `traz capture` after each commit, and `traz add` on branch switches and pushes.
 
-`traz` is incredibly versatile and can be interacted with in three distinct ways:
+**MCP.** Each AI tool starts its own `traz mcp` process and talks to it over stdin and stdout. The tool calls `traz_recent` to catch up and `traz_add` to record work.
 
-### 1. The Command Line Interface (CLI)
-For quick, scriptable actions and CI/CD pipelines, the CLI provides raw access to the database:
-- **`traz log "commit message"`**: Inserts a new memory event manually.
-- **`traz search "auth bug"`**: Executes a hybrid semantic search directly in your terminal.
-- **`traz recent`**: Dumps the chronological timeline.
+**REST API.** `traz serve` listens on `localhost:4000` for tools that don't speak MCP.
 
-`traz init` installs git hooks that run `traz capture` after every commit and, in the background, `traz capture --range ORIG_HEAD..HEAD` after every merge or merging pull, so commits made locally and PRs merged on GitHub are both recorded, each once. Each block sits between `# >>> traz` markers, keeps the hook's own exit status and other content, and is not installed into a `core.hooksPath` folder.
+**Terminal UI.** `traz tui` shows the timeline with each event's details and diff.
 
-### 2. The Terminal User Interface (TUI)
-For deep dives into your history, `traz` features a beautifully crafted, keyboard-driven TUI built with `ratatui`.
-- Launch it via **`traz tui`**.
-- It features an interactive timeline, Vim-style keybindings (j/k to navigate), and a detailed split-pane view showing exact diffs and context for each event.
-- It is the best way for a human to visually explore what the AI agents have been tracking.
+## Storage
 
-### 3. The Model Context Protocol (MCP) Server
-This is the heart of `traz` for AI agents. By running `traz mcp`, `traz` runs a persistent daemon communicating via standard I/O.
-- AI Agents (like Cursor) query the MCP server autonomously to recall past refactors or architectural decisions without prompting you.
+The database is `.traz/traz.db` in your project, or a shared one in your system's data folder (see the [User Guide](./USER_GUIDE.md#where-your-timeline-lives)). It runs in WAL mode so the CLI, hooks and MCP servers can use it at the same time.
 
-## Storage Layer
+- `events` holds the timeline, including each event's files and diff.
+- `event_embeddings` holds a 384-dimension vector per event when embeddings are on.
 
-The database lives locally at `~/.local/share/traz/traz.db` (XDG Base Directory compliant).
+## Search
 
-### The `events` Table
-Stores the raw timeline. The `diff` column can store multi-megabyte git diffs, which is why the API/MCP layers have payload limits.
+`traz search` and `traz_search` combine two lists:
 
-### Semantic Search & Performance
-The `event_embeddings` table stores `f32` vectors. 
-`hybrid_search` is highly optimized:
-1. It queries vectors independently.
-2. Computes Cosine Similarity in-memory.
-3. Performs a targeted `IN (...)` SQLite query to fetch only the final structs, completely preventing Out Of Memory (OOM) crashes on large timelines.
+1. A keyword match on titles, summaries, tools, types and file names.
+2. When embeddings are on, the events whose vectors are closest to the query's, by cosine similarity computed in memory.
 
-## Dense Output Format
+The two rankings are merged with reciprocal rank fusion, so an event that ranks well in both comes first.
 
-The `--dense` flag (available on most read commands and enabled by default in the MCP server) switches from human-readable text to a compact, token-optimized representation. Key properties:
+## Dense format
 
-- Omits whitespace, labels, and redundant punctuation.
-- Truncates long `diff` payloads to a configurable character limit.
-- Reduces typical MCP response payloads by **60–75%**, which directly lowers AI tool costs and preserves precious context windows.
+`--dense` on the CLI, and `format: "dense"` in MCP, print one compact line per event instead of markdown: short type codes, no labels, and long diffs summarised. Agents that read history on every session use far fewer tokens this way.
 
-## Async Encapsulation
+## Blocking work
 
-Because SQLite I/O and ONNX CPU calculations are fundamentally blocking, all database interactions within `traz-api` and `traz-mcp` are wrapped in `tokio::task::spawn_blocking`. This prevents heavy matrix math from stalling the Tokio worker threads that handle incoming network or stdio requests.
+SQLite calls and embedding math block. In `traz-mcp` and `traz-api` they run on `tokio::task::spawn_blocking`, so a slow query or a model load doesn't hold up the threads handling requests.
