@@ -205,8 +205,15 @@ impl Db {
         self.add_column_if_missing("branch_name", "TEXT").await?;
         self.add_column_if_missing("parent_event_id", "INTEGER")
             .await?;
-        self.add_column_if_missing("is_checkpoint", "BOOLEAN DEFAULT FALSE")
-            .await?;
+        if self
+            .add_column_if_missing("is_checkpoint", "BOOLEAN DEFAULT FALSE")
+            .await?
+        {
+            // Before this column, a checkpoint was an event of type
+            // `checkpoint` (v0.1.0). Without this they would stop being
+            // checkpoints on upgrade.
+            mark_legacy_checkpoints(&self.conn, "events").await?;
+        }
         self.add_column_if_missing("agent_id", "TEXT").await?;
 
         // Step 3: Create indexes (safe now that all columns exist)
@@ -292,7 +299,9 @@ impl Db {
         Ok(())
     }
 
-    async fn add_column_if_missing(&self, col: &str, def: &str) -> Result<()> {
+    /// Add column `col` to `events` unless it is there; returns whether it
+    /// was added.
+    async fn add_column_if_missing(&self, col: &str, def: &str) -> Result<bool> {
         let mut rows = self.conn.query("PRAGMA table_info(events);", ()).await?;
         let mut exists = false;
         while let Some(row) = rows.next().await? {
@@ -307,8 +316,22 @@ impl Db {
             let sql = format!("ALTER TABLE events ADD COLUMN {} {};", col, def);
             self.conn.execute(&sql, ()).await?;
         }
-        Ok(())
+        Ok(!exists)
     }
+}
+
+/// Mark the events of type `checkpoint` in `table` as checkpoints, for
+/// memory written before the `is_checkpoint` column existed.
+pub(crate) async fn mark_legacy_checkpoints(conn: &libsql::Connection, table: &str) -> Result<()> {
+    conn.execute(
+        &format!(
+            "UPDATE {table} SET is_checkpoint = 1 \
+             WHERE type = 'checkpoint' AND COALESCE(is_checkpoint, 0) = 0"
+        ),
+        (),
+    )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
