@@ -46,7 +46,7 @@
 
 `traz` is a local-first engineering memory layer designed specifically for AI-augmented development. 
 
-By capturing debugging history, architectural decisions, file modifications, and workflow traces as you code, `traz` establishes a highly searchable, persistent context timeline. This timeline is stored in a local SQLite database (FTS5 keyword index plus optional on-device embeddings) and automatically exposed via the **Model Context Protocol (MCP)**. This enables any compatible AI agent (Claude Code, Cursor, Aider, Gemini CLI, OpenAI Codex) to instantly synchronize context without manual developer intervention or copy-pasting.
+By capturing debugging history, architectural decisions, file modifications, and workflow traces as you code, `traz` establishes a highly searchable, persistent context timeline. This timeline is stored in a local SQLite database (FTS5 keyword index plus optional on-device embeddings) and automatically exposed via the **Model Context Protocol (MCP)**. This enables any compatible AI agent (Claude Code, Codex, Cursor, Antigravity, OpenCode) to instantly synchronize context without manual developer intervention or copy-pasting.
 
 ## The Context Fragmentation Problem
 
@@ -271,8 +271,9 @@ traz init
 | Codex | Registers the MCP server (`codex mcp add`), adds rules to `AGENTS.md` |
 | Cursor | Adds the server to `~/.cursor/mcp.json`, adds rules to `.cursorrules` |
 | Antigravity (`agy` CLI and app) | Adds the server to `~/.gemini/config/mcp_config.json` (and to an older `~/.gemini/antigravity/mcp_config.json` that is in use), adds rules to `AGENTS.md` |
-| Gemini CLI | Adds the server to `~/.gemini/settings.json`, adds rules to `GEMINI.md` |
 | OpenCode | Adds the server to `~/.config/opencode/opencode.jsonc`, adds rules to `AGENTS.md` |
+
+Gemini CLI is not offered: Google stopped serving it to Google AI Pro, Ultra and free users on June 18, 2026; the Antigravity CLI (`agy`) replaces it. On a paid plan (Gemini Code Assist Standard or Enterprise, or a paid API key), `traz setup gemini` still connects it.
 
 It also installs git hooks that record every commit, the commits a merging `git pull` brings in (so PRs merged on GitHub are recorded too), branch switches and pushes. Pulls with `--rebase`, and a fresh clone, run no hook that sees the new commits; `traz capture --range <from>..<to>` records those. If the repository uses `core.hooksPath` (a shared or committed hooks folder, or a hook manager such as husky), traz leaves it alone and says what to add.
 
@@ -287,7 +288,7 @@ traz setup cursor               # set up (or repair) one tool
 
 ### Manual MCP Configuration
 
-For tools not supported by the interactive wizard (such as Aider or custom agents), configure your agent to execute `traz` with the `mcp` subcommand.
+For other MCP clients (such as GitHub Copilot, Warp or Kiro), configure your agent to execute `traz` with the `mcp` subcommand.
 
 **Example `mcp.json` structure:**
 ```json
@@ -318,7 +319,7 @@ $ traz search "database connection pooling"
     Tool: cursor       Type: commit     Age: 3d ago     Tags: #db
 
  2. Re-architected connection lifecycle
-    Tool: gemini       Type: refactor   Age: 1w ago     Tags: #db #performance
+    Tool: codex        Type: refactor   Age: 1w ago     Tags: #db #performance
 ```
 
 ### Context Window Compression (Dense Format)
@@ -351,7 +352,7 @@ A: Take a backup first (`traz backup`), then delete the project's database: `rm 
 - [x] Local timeline storage (SQLite, full-text search with FTS5)
 - [x] CLI commands (recent, search, timeline, log, recap)
 - [x] Native MCP server
-- [x] One-step setup for Claude Code, Codex, Cursor, Antigravity, Gemini CLI and OpenCode
+- [x] One-step setup for Claude Code, Codex, Cursor, Antigravity and OpenCode
 - [x] Automatic recording: git hooks (commits, merges, pulls) and Claude Code turns
 - [x] Branch-aware memory, per-tool checkpoints, rollback and subagent rollups
 - [x] Automatic backups and restore

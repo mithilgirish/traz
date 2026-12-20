@@ -54,7 +54,7 @@ async function copy(text, key) {
   }
 }
 
-const tools = ['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'Gemini CLI', 'OpenCode']
+const tools = ['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'OpenCode']
 </script>
 
 <template>

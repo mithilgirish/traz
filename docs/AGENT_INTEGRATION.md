@@ -54,7 +54,9 @@ traz setup cursor
 
 Adds traz to `~/.cursor/mcp.json` and the rules to `.cursorrules`. Cursor's agent reads these rules on every request, so they're the most reliable way to have it check traz first.
 
-## Gemini CLI
+## Gemini CLI (paid plans)
+
+Google stopped serving Gemini CLI to Google AI Pro, Ultra and free users on June 18, 2026; the Antigravity CLI (`agy`) replaces it. It still works with Gemini Code Assist Standard or Enterprise and paid API keys, so `traz init` doesn't offer it, but you can still connect it:
 
 ```bash
 traz setup gemini

@@ -223,9 +223,9 @@ Add to `~/.cursor/mcp.json`, or to `.cursor/mcp.json` in your project:
 }
 ```
 
-### Gemini CLI
+### Gemini CLI (paid plans)
 
-Add to `~/.gemini/settings.json`:
+Google stopped serving Gemini CLI to Google AI Pro, Ultra and free users on June 18, 2026; the Antigravity CLI (`agy`) replaces it. With Gemini Code Assist Standard or Enterprise, or a paid API key, run `traz setup gemini`, or add to `~/.gemini/settings.json`:
 
 ```json
 {
