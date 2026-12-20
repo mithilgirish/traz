@@ -1,13 +1,12 @@
 import DefaultTheme from 'vitepress/theme'
+import '@fontsource-variable/geist'
+import '@fontsource-variable/geist-mono'
 import './style.css'
-import { h } from 'vue'
-import TerminalHero from '../../components/TerminalHero.vue'
+import Home from './components/Home.vue'
 
 export default {
   extends: DefaultTheme,
-  Layout() {
-    return h(DefaultTheme.Layout, null, {
-      'home-hero-before': () => h(TerminalHero)
-    })
-  }
+  enhanceApp({ app }) {
+    app.component('Home', Home)
+  },
 }
