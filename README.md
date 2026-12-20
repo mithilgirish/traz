@@ -232,19 +232,35 @@ The TUI provides:
 
 ## Agent Integration (MCP)
 
-`traz` acts as an MCP stdio server. It features auto-detecting setup workflows to register itself across major AI tools effortlessly.
+`traz` acts as an MCP stdio server.
 
-### Supported AI Environments
-
-Run the setup command corresponding to your primary tool. The wizard will automatically locate the tool's configuration file and inject the necessary MCP routing logic.
+### One command sets everything up
 
 ```bash
-traz setup claude   # Configures Claude Code
-traz setup cursor   # Modifies ~/.cursor/mcp.json
-traz setup opencode # Configures OpenCode
-traz setup codex    # Configures OpenAI Codex CLI
-traz setup gemini   # Configures Gemini CLI
-traz setup agy      # Configures Antigravity CLI
+cd your-project
+traz init
+```
+
+`traz init` finds the AI coding tools you have installed, asks once, and connects each of them:
+
+| Tool | What `traz init` does |
+|---|---|
+| Claude Code | Registers the MCP server, installs hooks that record each turn that edits files (your prompt, Claude's reply, the files and their diff), adds rules to `CLAUDE.md` |
+| Codex | Registers the MCP server (`codex mcp add`), adds rules to `AGENTS.md` |
+| Cursor | Adds the server to `~/.cursor/mcp.json`, adds rules to `.cursorrules` |
+| Antigravity | Adds the server to `~/.gemini/antigravity/mcp_config.json`, adds rules to `.agents/rules/traz.md` |
+| Gemini CLI | Adds the server to `~/.gemini/settings.json`, adds rules to `GEMINI.md` |
+| OpenCode | Adds the server to `~/.config/opencode/opencode.jsonc`, adds rules to `AGENTS.md` |
+
+It also installs git hooks that record every commit, the commits a merging `git pull` brings in (so PRs merged on GitHub are recorded too), branch switches and pushes. Pulls with `--rebase`, and a fresh clone, run no hook that sees the new commits; `traz capture --range <from>..<to>` records those. If the repository uses `core.hooksPath` (a shared or committed hooks folder, or a hook manager such as husky), traz leaves it alone and says what to add.
+
+Every step is safe to repeat: run `traz init` again to repair anything, for example after moving traz. Other settings in those files are kept, and a file traz cannot safely rewrite (one with comments, or invalid JSON) is left alone with instructions printed instead. `traz doctor` shows what is connected.
+
+```bash
+traz init --yes                 # no question (for scripts)
+traz init --tools claude,codex  # only these tools
+traz init --no-tools            # only the project and git hooks
+traz setup cursor               # set up (or repair) one tool
 ```
 
 ### Manual MCP Configuration

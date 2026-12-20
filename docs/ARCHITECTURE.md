@@ -47,7 +47,7 @@ For quick, scriptable actions and CI/CD pipelines, the CLI provides raw access t
 - **`traz search "auth bug"`**: Executes a hybrid semantic search directly in your terminal.
 - **`traz recent`**: Dumps the chronological timeline.
 
-The CLI is perfect for Git hooks. By adding `traz add` to your `post-commit` hook, Cuby will automatically index every commit you make in the background!
+`traz init` installs git hooks that run `traz capture` after every commit and, in the background, `traz capture --range ORIG_HEAD..HEAD` after every merge or merging pull, so commits made locally and PRs merged on GitHub are both recorded, each once. Each block sits between `# >>> traz` markers, keeps the hook's own exit status and other content, and is not installed into a `core.hooksPath` folder.
 
 ### 2. The Terminal User Interface (TUI)
 For deep dives into your history, `traz` features a beautifully crafted, keyboard-driven TUI built with `ratatui`.

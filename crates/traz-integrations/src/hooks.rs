@@ -25,6 +25,9 @@ pub struct HookInput {
     pub edits: Option<Value>,
     pub last_assistant_message: Option<String>,
     pub exit_code: Option<i32>,
+    /// Set when a subagent made the call (Claude Code).
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,7 +75,7 @@ const HOOK_TITLE_MAX: usize = 480;
 const HOOK_SUMMARY_MAX: usize = 9_500;
 
 /// Truncate `s` to at most `max_bytes` on a UTF-8 char boundary, appending a marker.
-fn clamp_text(s: String, max_bytes: usize) -> String {
+pub(crate) fn clamp_text(s: String, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s;
     }
@@ -101,7 +104,24 @@ pub async fn handle_hook(
         edits: None,
         last_assistant_message: None,
         exit_code: None,
+        agent_id: None,
     });
+
+    // Claude Code: one event per turn that changed files (see `claude_turn`).
+    if is_claude(platform) {
+        match event_type {
+            "file-edit" | "summarize" => {
+                claude_turn(db, event_type, &input).await?;
+                return Ok(serde_json::to_string(&HookOutput {
+                    hookSpecificOutput: None,
+                    systemMessage: None,
+                    should_continue: true,
+                })?);
+            }
+            "session-init" => claude_turn(db, event_type, &input).await?,
+            _ => {}
+        }
+    }
 
     let data_dir = db.path().parent().unwrap_or_else(|| Path::new("."));
 
@@ -394,6 +414,229 @@ pub async fn handle_hook(
     Ok(serde_json::to_string(&response)?)
 }
 
+/// Whether `platform` is Claude Code.
+fn is_claude(platform: &str) -> bool {
+    matches!(platform, "claude" | "claude-code")
+}
+
+/// What Claude Code did in the current turn, kept between its hook calls.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ClaudeTurn {
+    /// The prompts of the turn (more than one if a turn ended without a
+    /// Stop, for example when interrupted).
+    prompts: Vec<String>,
+    /// Files edited, relative to the repository root, in order.
+    files: Vec<String>,
+    /// The repository root, for the diff.
+    root: Option<String>,
+}
+
+/// Longest event title made from a prompt, in characters.
+const PROMPT_TITLE_CHARS: usize = 160;
+
+/// The first non-empty line of `text`, at most `max` characters.
+fn first_line(text: &str, max: usize) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    let mut out: String = line.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+/// The repository root containing `dir`, with forward slashes.
+fn repo_root(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .replace('\\', "/")
+    })
+}
+
+/// `path` relative to `root` when inside it (compared without regard to
+/// slash direction, and case on Windows), else unchanged.
+fn relative_to(path: &str, root: Option<&str>) -> String {
+    let path = path.replace('\\', "/");
+    let Some(root) = root else { return path };
+    let root = root.trim_end_matches('/');
+    let (p, r) = if cfg!(windows) {
+        (path.to_lowercase(), root.to_lowercase())
+    } else {
+        (path.clone(), root.to_string())
+    };
+    if p.starts_with(&r) && p[r.len()..].starts_with('/') {
+        path[root.len() + 1..].to_string()
+    } else {
+        path
+    }
+}
+
+/// `path` relative to the repository at `root`, like [`relative_to`], but
+/// also when the two are spelled differently: through a symlink (macOS's
+/// `/var` is `/private/var`) or a Windows short name (`RUNNER~1`). Paths
+/// outside the repository stay absolute.
+fn relative_in_repo(path: &str, root: Option<&str>) -> String {
+    let relative = relative_to(path, root);
+    let still_absolute = Path::new(&relative).is_absolute() || relative.starts_with('/');
+    if let Some(root) = root
+        && still_absolute
+        && let (Ok(file), Ok(root)) = (fs::canonicalize(path), fs::canonicalize(root))
+        && let Ok(inside) = file.strip_prefix(&root)
+    {
+        return inside.to_string_lossy().replace('\\', "/");
+    }
+    relative
+}
+
+/// The file a Claude Code tool call edited: `tool_input.file_path` (or
+/// `notebook_path`), or a top-level `file_path` as other tools send it.
+fn edited_file(input: &HookInput) -> Option<String> {
+    let from_tool = |key: &str| {
+        input
+            .tool_input
+            .as_ref()
+            .and_then(|t| t.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    from_tool("file_path")
+        .or_else(|| from_tool("notebook_path"))
+        .or_else(|| input.file_path.clone())
+        .filter(|p| !p.trim().is_empty())
+}
+
+/// Record Claude Code's work as one event per turn: the prompt starts a
+/// turn, each edit adds its file, and the end of the turn (Stop) writes a
+/// `task` event with the prompt as its title, Claude's final message as its
+/// summary, and the edited files and their diff. Turns that edit nothing
+/// (questions, reviews) write nothing, so the timeline holds work, not chat.
+async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()> {
+    let data_dir = db.path().parent().unwrap_or_else(|| Path::new("."));
+    let sessions = data_dir.join("sessions");
+    let _ = fs::create_dir_all(&sessions);
+    let key = session_key_for_branch(input.session_id.as_deref().unwrap_or("default"));
+    let state_path = sessions.join(format!("claude_turn_{key}.json"));
+    let mut turn: ClaudeTurn = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let cwd = input
+        .cwd
+        .as_deref()
+        .map(Path::new)
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+
+    match event_type {
+        "session-init" => {
+            remove_stale_turns(&sessions);
+            if turn.files.is_empty() {
+                turn.prompts.clear();
+            }
+            if let Some(prompt) = input.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
+                turn.prompts
+                    .push(clamp_text(prompt.trim().to_string(), 2_000));
+            }
+        }
+        "file-edit" => {
+            let Some(file) = edited_file(input) else {
+                return Ok(());
+            };
+            if turn.root.is_none() {
+                turn.root = cwd.as_deref().and_then(repo_root);
+            }
+            let file = relative_in_repo(&file, turn.root.as_deref());
+            // Files outside the repository (Claude Code's own plan files,
+            // say) are not part of the project's work.
+            let outside =
+                turn.root.is_some() && (Path::new(&file).is_absolute() || file.starts_with('/'));
+            if !outside && !turn.files.contains(&file) && turn.files.len() < 100 {
+                turn.files.push(file);
+            }
+        }
+        "summarize" => {
+            let _ = fs::remove_file(&state_path);
+            if turn.files.is_empty() {
+                return Ok(());
+            }
+            let title = turn
+                .prompts
+                .first()
+                .map(|p| first_line(p, PROMPT_TITLE_CHARS))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| format!("Claude Code edited {} file(s)", turn.files.len()));
+            let summary = input
+                .last_assistant_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(|m| clamp_text(m.to_string(), HOOK_SUMMARY_MAX));
+            let branch = match turn.root.as_deref() {
+                Some(root) => crate::git::branch_name_in(Path::new(root)),
+                None => crate::git::get_current_branch_normalized(),
+            };
+            let mut event = Event::new(
+                "claude-code".to_string(),
+                "task".to_string(),
+                clamp_text(title, HOOK_TITLE_MAX),
+                summary,
+                Some(turn.files.clone()),
+                None,
+            )
+            .with_branch(branch)
+            .with_metadata(serde_json::json!({ "prompts": turn.prompts }));
+            if let Some(session) = input.session_id.clone() {
+                event = event.with_session(session);
+            }
+            if let Some(root) = turn.root.as_deref()
+                && let Some(diff) = crate::git::diff_of_files(Path::new(root), &turn.files)
+            {
+                event = event.with_diff(diff);
+            }
+            db.insert_event(&event).await?;
+            return Ok(());
+        }
+        _ => return Ok(()),
+    }
+    let _ = crate::git::write_atomic(&state_path, &serde_json::to_string(&turn)?);
+    Ok(())
+}
+
+/// Remove the saved turns of sessions untouched for a week (a session that
+/// ended without a Stop, or was cleared), so they do not pile up.
+fn remove_stale_turns(sessions: &Path) {
+    const WEEK: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+    let Ok(entries) = fs::read_dir(sessions) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > WEEK);
+        if stale
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("claude_turn_")
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,5 +887,346 @@ mod tests {
         assert!(res.hookSpecificOutput.is_none());
 
         cleanup_test_env(test_dir);
+    }
+
+    /// Claude Code's hook input, as it sends it.
+    fn claude(session: &str, extra: serde_json::Value) -> String {
+        let mut v = serde_json::json!({ "session_id": session, "cwd": std::env::temp_dir() });
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v.to_string()
+    }
+
+    #[tokio::test]
+    async fn a_claude_turn_that_edits_files_becomes_one_event() {
+        let (db, dir) = setup_test_env("claude_turn").await;
+        let s = "sess-1";
+        handle_hook(
+            &db,
+            "claude",
+            "session-init",
+            &claude(
+                s,
+                serde_json::json!({
+                    "prompt": "Fix the token refresh race\nIt fails under load."
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        for file in [
+            "/repo/src/auth.rs",
+            "/repo/src/auth.rs",
+            "/repo/tests/auth.rs",
+        ] {
+            let out = handle_hook(
+                &db,
+                "claude",
+                "file-edit",
+                &claude(
+                    s,
+                    serde_json::json!({
+                        "tool_name": "Edit",
+                        "tool_input": { "file_path": file, "old_string": "a", "new_string": "b" }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(out.contains("\"continue\":true"));
+        }
+        assert_eq!(
+            db.count_events().await.unwrap(),
+            0,
+            "edits alone add no events"
+        );
+
+        handle_hook(
+            &db,
+            "claude",
+            "summarize",
+            &claude(
+                s,
+                serde_json::json!({
+                    "stop_hook_active": false,
+                    "last_assistant_message": "Guarded the refresh with a mutex and added a test."
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let events = db.get_recent_events(10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        let e = &events[0];
+        assert_eq!(e.tool, "claude-code");
+        assert_eq!(e.event_type, "task");
+        assert_eq!(e.title, "Fix the token refresh race");
+        assert_eq!(
+            e.summary.as_deref(),
+            Some("Guarded the refresh with a mutex and added a test.")
+        );
+        assert_eq!(
+            e.files.as_deref().unwrap(),
+            [
+                "/repo/src/auth.rs".to_string(),
+                "/repo/tests/auth.rs".to_string()
+            ]
+        );
+        assert_eq!(e.session_id.as_deref(), Some(s));
+
+        // The turn is finished: another Stop records nothing more.
+        handle_hook(
+            &db,
+            "claude",
+            "summarize",
+            &claude(s, serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.count_events().await.unwrap(), 1);
+        drop(db);
+        cleanup_test_env(dir);
+    }
+
+    #[tokio::test]
+    async fn a_claude_turn_without_edits_records_nothing() {
+        let (db, dir) = setup_test_env("claude_chat").await;
+        handle_hook(
+            &db,
+            "claude",
+            "session-init",
+            &claude(
+                "s",
+                serde_json::json!({
+                    "prompt": "What does this function do?"
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        handle_hook(
+            &db,
+            "claude",
+            "summarize",
+            &claude(
+                "s",
+                serde_json::json!({
+                    "last_assistant_message": "It parses the config."
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.count_events().await.unwrap(), 0);
+        drop(db);
+        cleanup_test_env(dir);
+    }
+
+    #[tokio::test]
+    async fn sessions_are_kept_apart_and_an_unfinished_turn_carries_over() {
+        let (db, dir) = setup_test_env("claude_sessions").await;
+        let edit = |file: &str| serde_json::json!({ "tool_name": "Write", "tool_input": { "file_path": file, "content": "" } });
+        handle_hook(
+            &db,
+            "claude",
+            "session-init",
+            &claude("a", serde_json::json!({ "prompt": "Task A" })),
+        )
+        .await
+        .unwrap();
+        handle_hook(
+            &db,
+            "claude",
+            "session-init",
+            &claude("b", serde_json::json!({ "prompt": "Task B" })),
+        )
+        .await
+        .unwrap();
+        handle_hook(&db, "claude", "file-edit", &claude("a", edit("/x/a.rs")))
+            .await
+            .unwrap();
+        handle_hook(&db, "claude", "file-edit", &claude("b", edit("/x/b.rs")))
+            .await
+            .unwrap();
+        // Session a is interrupted (no Stop) and the user carries on.
+        handle_hook(
+            &db,
+            "claude",
+            "session-init",
+            &claude("a", serde_json::json!({ "prompt": "Also do A2" })),
+        )
+        .await
+        .unwrap();
+        handle_hook(&db, "claude", "file-edit", &claude("a", edit("/x/a2.rs")))
+            .await
+            .unwrap();
+        handle_hook(
+            &db,
+            "claude",
+            "summarize",
+            &claude("a", serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+        handle_hook(
+            &db,
+            "claude",
+            "summarize",
+            &claude("b", serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+
+        let mut events = db.get_recent_events(10).await.unwrap();
+        events.sort_by_key(|e| e.title.clone());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].title, "Task A");
+        assert_eq!(
+            events[0].files.as_ref().unwrap().len(),
+            2,
+            "both prompts' edits"
+        );
+        assert_eq!(
+            events[0].metadata.as_ref().unwrap()["prompts"][1],
+            "Also do A2"
+        );
+        assert_eq!(events[1].title, "Task B");
+        assert_eq!(events[1].files.as_deref().unwrap(), ["/x/b.rs".to_string()]);
+        drop(db);
+        cleanup_test_env(dir);
+    }
+
+    #[test]
+    fn paths_are_made_relative_to_the_repository() {
+        assert_eq!(relative_to("/repo/src/a.rs", Some("/repo")), "src/a.rs");
+        assert_eq!(
+            relative_to(r"F:\project\traz\src\a.rs", Some("F:/project/traz")),
+            "src/a.rs"
+        );
+        assert_eq!(
+            relative_to("/repository2/a.rs", Some("/repo")),
+            "/repository2/a.rs"
+        );
+        assert_eq!(relative_to("/elsewhere/a.rs", None), "/elsewhere/a.rs");
+        assert_eq!(first_line("\n  Fix it  \nmore", 160), "Fix it");
+        assert_eq!(first_line(&"x".repeat(200), 10).chars().count(), 10);
+    }
+
+    #[tokio::test]
+    async fn a_turn_diff_includes_new_files_and_ignores_files_outside_the_repo() {
+        let (db, dir) = setup_test_env("claude_diff").await;
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Dev"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "first"]);
+        // Claude edits a tracked file, writes a new one, and updates its
+        // own plan file outside the repository.
+        fs::write(repo.join("a.txt"), "two\n").unwrap();
+        fs::write(repo.join("new.rs"), "fn added() {}\n").unwrap();
+        let plan = dir.join("plans").join("p.md");
+        fs::create_dir_all(plan.parent().unwrap()).unwrap();
+        fs::write(&plan, "plan").unwrap();
+
+        let input = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({ "session_id": "s-diff", "cwd": repo });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v.to_string()
+        };
+        handle_hook(
+            &db,
+            "claude",
+            "session-init",
+            &input(serde_json::json!({ "prompt": "Add it" })),
+        )
+        .await
+        .unwrap();
+        for file in [repo.join("a.txt"), repo.join("new.rs"), plan] {
+            let edit =
+                serde_json::json!({ "tool_name": "Write", "tool_input": { "file_path": file } });
+            handle_hook(&db, "claude", "file-edit", &input(edit))
+                .await
+                .unwrap();
+        }
+        handle_hook(
+            &db,
+            "claude",
+            "summarize",
+            &input(serde_json::json!({ "last_assistant_message": "Done." })),
+        )
+        .await
+        .unwrap();
+
+        let events = db.get_recent_events(5).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].files.as_deref().unwrap(),
+            ["a.txt".to_string(), "new.rs".to_string()]
+        );
+        let diff = events[0].diff.as_deref().unwrap();
+        assert!(diff.contains("+two"), "{diff}");
+        assert!(
+            diff.contains("+fn added() {}"),
+            "new files are in the diff: {diff}"
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_through_a_link_or_short_name_are_still_inside_the_repo() {
+        let base = std::env::temp_dir().join(format!("traz_rel_{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/a.rs"), "").unwrap();
+        let canonical = fs::canonicalize(&repo).unwrap();
+        let root = canonical.to_string_lossy().replace('\\', "/");
+        // The edited file named by a spelling of the path that differs
+        // from the root's canonical form.
+        let file = repo.join("src").join("a.rs");
+        assert_eq!(
+            relative_in_repo(&file.to_string_lossy(), Some(&root)),
+            "src/a.rs"
+        );
+        let outside = base.join("other.rs");
+        fs::write(&outside, "").unwrap();
+        assert!(
+            Path::new(&relative_in_repo(&outside.to_string_lossy(), Some(&root))).is_absolute()
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn other_tools_keep_one_event_per_edit() {
+        let (db, dir) = setup_test_env("cursor_edit").await;
+        let payload = r#"{"conversation_id":"c","file_path":"/r/a.rs","edits":[]}"#;
+        handle_hook(&db, "cursor", "file-edit", payload)
+            .await
+            .unwrap();
+        let events = db.get_recent_events(5).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Modified file: /r/a.rs");
+        drop(db);
+        cleanup_test_env(dir);
     }
 }

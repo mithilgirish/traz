@@ -246,9 +246,9 @@ fn build_tool_definitions(experimental: bool) -> Value {
                 "properties": {
                     "tool":    { "type": "string", "description": "Name of your AI tool. Optional: traz records the MCP client's own name from initialize, and only uses this when the client sent none." },
                     "type":    { "type": "string", "description": "Event category: bug_fix, refactor, feature, decision, debug, test, deploy, revert" },
-                    "title":   { "type": "string", "description": "Short, descriptive title" },
-                    "summary": { "type": "string", "description": "Longer explanation of reasoning and context" },
-                    "files":   { "type": "array", "items": { "type": "string" }, "description": "List of files involved" },
+                    "title":   { "type": "string", "description": "One line under 100 characters saying what was done, e.g. \"Fix token refresh race\". Put details in summary." },
+                    "summary": { "type": "string", "description": "1-3 sentences: what changed and why, and anything the next person should know" },
+                    "files":   { "type": "array", "items": { "type": "string" }, "description": "The files changed (paths relative to the project root)" },
                     "diff":    { "type": "string", "description": "Unified diff or patch content for this change" },
                     "agent_id": { "type": "string", "description": "Optional identifier for the subagent making the change" }
                 },

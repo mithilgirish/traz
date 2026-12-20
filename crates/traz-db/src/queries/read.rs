@@ -57,6 +57,35 @@ impl Db {
         collect_events(rows).await
     }
 
+    /// The event that recorded the commit with full hash `full_hash`, if
+    /// any: one whose metadata has that `commit`, or an older `commit`
+    /// event that stored only a short hash of it (any length, since git
+    /// lengthens short hashes as a repository grows).
+    pub async fn find_commit_event(&self, full_hash: &str) -> Result<Option<i64>> {
+        if full_hash.is_empty() {
+            return Ok(None);
+        }
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT id FROM events
+                 WHERE json_valid(metadata) AND (
+                     json_extract(metadata, '$.commit') = ?1
+                     OR (type = 'commit'
+                         AND length(json_extract(metadata, '$.commit_hash')) >= 7
+                         AND substr(?1, 1, length(json_extract(metadata, '$.commit_hash')))
+                             = json_extract(metadata, '$.commit_hash'))
+                 )
+                 LIMIT 1",
+                libsql::params![full_hash],
+            )
+            .await?;
+        Ok(match rows.next().await? {
+            Some(row) => Some(row.get::<i64>(0)?),
+            None => None,
+        })
+    }
+
     /// A number that changes whenever another connection or process commits
     /// to this database (SQLite's `PRAGMA data_version`). It does not change
     /// for this connection's own writes. Lets a viewer notice new events

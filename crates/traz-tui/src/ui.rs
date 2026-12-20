@@ -352,9 +352,11 @@ fn draw_detail_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: 
     badge_line.extend(badge_type);
     lines.push(Line::from(badge_line));
 
+    // When it happened (a commit's time, say), in local time; not when it
+    // was stored.
     let formatted_time = event
-        .created_at
-        .unwrap_or(event.timestamp)
+        .timestamp
+        .with_timezone(&chrono::Local)
         .format("%b %d %Y %H:%M")
         .to_string();
     let badge_time = vec![
@@ -396,6 +398,52 @@ fn draw_detail_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: 
     badge_line2.push(Span::raw("    "));
     badge_line2.extend(badge_tags);
     lines.push(Line::from(badge_line2));
+
+    // Where it happened, and what else is attached.
+    let label = |text: &'static str, bg: Color| {
+        Span::styled(
+            text,
+            Style::default()
+                .bg(bg)
+                .fg(theme.bg_dark)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    let value =
+        |text: String| Span::styled(text, Style::default().bg(theme.sel_bg).fg(Color::White));
+    let mut badge_line3 = vec![
+        Span::raw("  "),
+        label(" BRANCH ", theme.green),
+        value(format!(
+            " {} ",
+            event.branch_name.as_deref().unwrap_or("none")
+        )),
+        Span::raw("    "),
+        label(" DIFF ", theme.blue),
+        value(match event.diff.as_deref() {
+            Some(d) => format!(" {} lines, press d ", d.lines().count()),
+            None => " none ".to_string(),
+        }),
+    ];
+    let commit = event
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("commit_hash"))
+        .and_then(|h| h.as_str())
+        .filter(|h| !h.is_empty());
+    if let Some(hash) = commit {
+        badge_line3.push(Span::raw("    "));
+        badge_line3.push(label(" COMMIT ", theme.yellow));
+        badge_line3.push(value(format!(" {hash} ")));
+    }
+    lines.push(Line::from(badge_line3));
+    if let Some(session) = event.session_id.as_deref().filter(|s| !s.is_empty()) {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            label(" SESSION ", theme.text_muted),
+            value(format!(" {session} ")),
+        ]));
+    }
     lines.push(Line::raw(""));
 
     // 3. Changed Files Indent Tree
@@ -1612,6 +1660,22 @@ mod tests {
 
     #[tokio::test]
     async fn the_list_groups_events_by_day_and_shows_who_did_what_where() {
+        // The sample's first three events are up to 200 minutes old, so they
+        // are all "today" only after 03:30 local time. Earlier than that the
+        // day groups differ, so this layout cannot be checked.
+        let now = chrono::Local::now();
+        let since_midnight = now.signed_duration_since(
+            now.date_naive()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .earliest()
+                .unwrap_or(now),
+        );
+        if since_midnight < chrono::Duration::minutes(210) {
+            eprintln!("skipped: the sample spans midnight at this time of day");
+            return;
+        }
         let (_dir, mut app) = app_with(SAMPLE).await;
         let rows = screen(&mut app, 100, 16);
         let text = rows.join("\n");
@@ -1658,8 +1722,8 @@ mod tests {
         let text = rows.join("\n");
         for needle in [
             "No events yet",
-            "traz setup claude",
-            "traz init --hook",
+            "traz init",
+            "connect your AI tools",
             "traz log \"message\"",
             "New events appear here as they are recorded.",
         ] {
@@ -1715,6 +1779,41 @@ mod tests {
         for (w, h) in [(40, 12), (10, 5), (0, 0)] {
             screen(&mut app, w, h);
         }
+    }
+
+    #[tokio::test]
+    async fn the_detail_view_shows_branch_diff_commit_and_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        let event = traz_core::Event::new(
+            "git".into(),
+            "commit".into(),
+            "abc1234 — fix: handle empty token".into(),
+            Some("Return early when the token is empty.".into()),
+            Some(vec!["src/auth.rs".into()]),
+            None,
+        )
+        .with_branch(Some("feat/login".into()))
+        .with_session("s-42".into())
+        .with_diff("--- a\n+++ b\n+fixed".into())
+        .with_metadata(serde_json::json!({"commit_hash": "abc1234"}));
+        let id = db.insert_event(&event).await.unwrap();
+        let loaded = db.get_latest_events(10).await.unwrap();
+        let mut app = App::new(db, loaded, 1, dir.path().join("theme.json"));
+        app.mode = AppMode::Detail(id);
+        let rows = screen(&mut app, 100, 30);
+        let text = rows.join("\n");
+        for needle in [
+            "BRANCH  feat/login ",
+            "DIFF  3 lines, press d ",
+            "COMMIT  abc1234 ",
+            "SESSION  s-42 ",
+            "src/auth.rs",
+            "Return early when the token is empty.",
+        ] {
+            assert!(has(&rows, needle), "missing {needle:?} in:\n{text}");
+        }
+        drop(app);
     }
 
     #[tokio::test]
