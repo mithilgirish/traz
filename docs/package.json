@@ -14,6 +14,10 @@
     "vitepress": "^1.0.0-rc.31"
   },
   "overrides": {
-    "vite": "^8.0.16"
+    "vite": "^8.4.4",
+    "postcss": "^8.5.35",
+    "source-map-js": "^1.2.2",
+    "vue": "^3.5.48",
+    "@vue/server-renderer": "^3.5.48"
   }
 }
