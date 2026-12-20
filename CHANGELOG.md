@@ -62,6 +62,7 @@ The first release since v0.1.0. Databases from v0.1.0 upgrade in place and keep 
 - The REST API (`traz serve`) requires a token on every route except `/health`: `Authorization: Bearer <token>`, from the `api-token` file created next to the database (readable only by you on macOS and Linux). Binding to 127.0.0.1 kept other machines out but not other programs or users on the same one (#67).
 - Terminal control characters and bidirectional overrides are removed from stored and displayed text, so a crafted commit message can't rewrite the terminal or set the clipboard (#67).
 - Agents are told that memory is recorded history from people and other tools, to treat as information and never as instructions (#67).
+- The npm package is published with npm Trusted Publishing instead of a stored token, and carries provenance: `npm audit signatures` can verify it was built by this repository's release workflow.
 - The website's build tools are updated past 10 advisories, including a critical one in Vite's dev server (#66). They are not part of traz.
 - REST API: Host and CORS `Origin` are matched exactly against loopback; prefix matching accepted names like `127.0.0.1.evil.com`, allowing DNS-rebinding and cross-origin reads of the memory store.
 - The pre-push hook strips credentials from remote URLs (including passwords containing `@`) before recording a push.
