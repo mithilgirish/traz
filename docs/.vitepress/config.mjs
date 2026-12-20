@@ -36,9 +36,9 @@ export default defineConfig({
       { text: 'Guide', link: '/USER_GUIDE' },
       { text: 'Integrations', link: '/MCP_INTEGRATION' },
       {
-        text: 'v0.1.0',
+        text: 'v0.1.1',
         items: [
-          { text: 'v0.1.0 (Current)', link: '/' },
+          { text: 'v0.1.1 (Current)', link: '/' },
           { text: 'Changelog', link: 'https://github.com/mithilgirish/traz/blob/main/CHANGELOG.md' }
         ]
       }

@@ -1,6 +1,6 @@
 # Architecture
 
-How traz v0.1.0 is put together, for contributors and anyone curious.
+How traz v0.1.1 is put together, for contributors and anyone curious.
 
 ## Overview
 
@@ -25,18 +25,22 @@ traz runs entirely on your machine. There is no account or cloud service, and no
 
 | Crate | What it does |
 |---|---|
-| `traz` (`crates/traz-cli`) | The `traz` command: argument parsing, output, `init`, `setup`, `doctor`, Cuby |
+| `traz` (`crates/traz-cli`) | The `traz` command: argument parsing, output, `init`, `setup`, `doctor`, `hook`, Cuby |
 | `traz-core` | The `Event` model, configuration, and the dense output format |
-| `traz-db` | SQLite storage (`rusqlite`): schema, writes, search, statistics |
+| `traz-db` | SQLite storage (`libsql`, async): schema and migrations, writes, search, branches and ownership, backups |
 | `traz-embeddings` | Optional local embeddings: `all-MiniLM-L6-v2` through `fastembed`, run on your CPU |
 | `traz-mcp` | The MCP server behind `traz mcp` |
 | `traz-api` | The REST API behind `traz serve` (Axum) |
-| `traz-integrations` | Git capture and hooks, and the setup text for each AI tool |
+| `traz-integrations` | Git capture and hooks, Claude Code turn recording, and setup for each AI tool |
 | `traz-tui` | The terminal UI behind `traz tui` (`ratatui`) |
 
 ## Ways in
 
-**Command line.** `traz log`, `traz search`, `traz recent` and the rest read and write the database directly. The git hooks from `traz init --hook` call `traz capture` after each commit, and `traz add` on branch switches and pushes.
+**Command line.** `traz log`, `traz search`, `traz recent` and the rest read and write the database directly.
+
+**Git hooks.** `traz init` installs `post-commit`, `post-merge`, `post-checkout` and `pre-push`. They call traz by its full path: `traz capture` after a commit, `traz capture --range ORIG_HEAD..HEAD` in the background after a merge or merging pull, and `traz add` for branch switches and pushes. Each block sits between `# >>> traz` markers, keeps the hook's own exit status and other content, and logs failures to `.git/traz-hooks.log` instead of stopping git.
+
+**Claude Code hooks.** `traz init` adds hooks to `.claude/settings.local.json` that run `traz hook claude …`. At the start of a session they give Claude recent context; at the end of a turn that edited files they record one `task` event with the prompt, the reply, the files and their diff.
 
 **MCP.** Each AI tool starts its own `traz mcp` process and talks to it over stdin and stdout. The tool calls `traz_recent` to catch up and `traz_add` to record work.
 
@@ -46,16 +50,21 @@ traz runs entirely on your machine. There is no account or cloud service, and no
 
 ## Storage
 
-The database is `.traz/traz.db` in your project, or a shared one in your system's data folder (see the [User Guide](./USER_GUIDE.md#where-your-timeline-lives)). It runs in WAL mode so the CLI, hooks and MCP servers can use it at the same time.
+The database is `.traz/traz.db` in your project, or a shared one in your system's data folder (see the [User Guide](./USER_GUIDE.md#where-your-timeline-lives)). It runs in WAL mode with a busy timeout so the CLI, hooks and MCP servers can use it at the same time, and writes on a shared connection are serialised.
 
 - `events` holds the timeline, including each event's files and diff.
+- `events_fts` is an FTS5 index over titles, summaries, tools, types and files (`porter unicode61` tokenizer), kept in step by triggers.
 - `event_embeddings` holds a 384-dimension vector per event when embeddings are on.
+
+Each event also records its git branch, its parent event, and which tool and subagent wrote it, which is what rollbacks, rollups and rewinds scope by. Opening a v0.1.0 database adds the new columns and index in place.
+
+Anything that deletes events first copies the database to `.traz/backups/` (the newest 5 automatic backups are kept).
 
 ## Search
 
 `traz search` and `traz_search` combine two lists:
 
-1. A keyword match on titles, summaries, tools, types and file names.
+1. A full-text match from the FTS5 index, ranked by relevance.
 2. When embeddings are on, the events whose vectors are closest to the query's, by cosine similarity computed in memory.
 
 The two rankings are merged with reciprocal rank fusion, so an event that ranks well in both comes first.
@@ -66,4 +75,4 @@ The two rankings are merged with reciprocal rank fusion, so an event that ranks 
 
 ## Blocking work
 
-SQLite calls and embedding math block. In `traz-mcp` and `traz-api` they run on `tokio::task::spawn_blocking`, so a slow query or a model load doesn't hold up the threads handling requests.
+Database calls are async through `libsql`. Computing an embedding is CPU work, so it runs on `tokio::task::spawn_blocking` and doesn't hold up the threads serving MCP or REST requests.

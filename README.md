@@ -53,7 +53,7 @@ By capturing debugging history, architectural decisions, file modifications, and
 Modern software development increasingly relies on multiple, specialized AI agents. A standard workflow might involve:
 1. Triaging a stack trace in Claude Code.
 2. Refactoring a dense component within Cursor IDE.
-3. Generating unit tests via a terminal agent like Aider or Antigravity.
+3. Generating unit tests via a terminal agent like Codex or Antigravity.
 
 At every tool boundary, context is lost. The AI in the IDE does not inherently know what the AI in the terminal just fixed. Every new session starts as an isolated environment, forcing developers to manually rebuild the context window.
 
@@ -107,7 +107,7 @@ brew install traz
 ### 4. Via Cargo (Build from source)
 Requires a recent stable Rust toolchain (the crates use the 2024 edition, so Rust 1.85 or newer):
 ```bash
-cargo install --git https://github.com/mithilgirish/traz.git traz
+cargo install --git https://github.com/mithilgirish/traz.git --tag v0.1.1 traz
 ```
 
 > **Windows:** the bundled SQLite (`libsql-ffi`) build script runs `cp`, so Git for Windows' `usr\bin` folder must be on `PATH` while building (for example `C:\Program Files\Git\usr\bin`).
@@ -164,37 +164,43 @@ traz add --tool cursor --event-type bug_fix --title "Fixed auth race condition"
 ### Exploration Commands
 
 **View Recent Activity:**
-Fetch a chronological list of the most recent events across all tools.
-```bash
+Fetch the most recent events across all tools, newest first.
+```console
 $ traz recent --limit 5
 
-[claude-code · 2h ago] fixed websocket reconnect issue
-[cursor · 5h ago] updated auth middleware
-[warp · 1d ago] traced memory leak in queue worker
-[aider · 2d ago] reverted broken cache optimization
+  Recent Events (3)
+  ───────────────────
+  ◆  📌  Keep sessions in SQLite, not Redis  [cli · just now]
+  │  type:  decision
+
+  ◆  🐛  Fixed JWT refresh race condition  [claude-code · just now]
+  │  type:  bug_fix
+  │  info:  Two requests refreshed the token at once; a mutex now guards the refresh.
+  │  files: src/auth.rs
+
+  ◆  ✨  Updated auth middleware retry logic  [cursor · just now]
+  │  type:  feature
+  │  files: src/middleware/auth.rs
 ```
 
 **Search Engineering History:**
-Perform keyword searches against the timeline.
-```bash
+Full-text search (SQLite FTS5, stemmed) over titles, summaries, tools, types and files, merged with semantic search when embeddings are enabled. Results cover the current branch, the branches it came from, and `main`.
+```console
 $ traz search auth
 
-[2d ago] claude-code
-Fixed JWT refresh race condition
+  [search] Search: "auth" (2 results)
+  ─────────────────────────────────────
+   1. Updated auth middleware retry logic
+      Tool: cursor       Type: feature      Age: just now   Tags:
 
-[5h ago] cursor
-Updated auth middleware retry logic
+   2. Fixed JWT refresh race condition
+      Tool: claude-code  Type: bug_fix      Age: just now   Tags:
 ```
 
 **View Workflow Timeline:**
-Render a bulleted workflow trace of operations, useful for generating PR descriptions or commit summaries.
+The whole timeline in order, oldest first, useful for writing PR descriptions or commit summaries.
 ```bash
-$ traz timeline
-
-• created websocket handler
-• debugged reconnect issue
-• added retry backoff
-• verified with local tests
+traz timeline
 ```
 
 **Time-Bounded AI Recap:**
@@ -205,10 +211,26 @@ $ traz recap --hours 24
 
 ### Maintenance Commands
 
-**Context Checkpointing:**
-Save a named snapshot of the current state. Useful when switching branches or finalizing a massive refactor.
+**Checkpoints and Rollback:**
+Mark where you are, and later forget what one tool wrote since its own last checkpoint. Other tools' events, and other branches, are left alone.
 ```bash
 traz checkpoint --message "completed auth migration"
+traz rollback                      # back to the CLI's last checkpoint
+traz rollback --tool cursor        # back to Cursor's last checkpoint
+```
+
+**Rewind a Branch:**
+Delete every event recorded after `#42` on the current branch (`--all-branches` for every branch).
+```bash
+traz rewind 42
+```
+
+**Backups:**
+traz backs up the database before anything deletes events, and keeps the newest 5 automatic backups.
+```bash
+traz backup            # take one now
+traz backup --list     # list backups, newest first
+traz restore <backup>  # bring one back (the current state is backed up first)
 ```
 
 **Backfill Embeddings:**
@@ -321,21 +343,21 @@ A: Ensure you have initialized Cursor at least once so the `~/.cursor` configura
 A: In headless CI environments missing certain runtime libraries, `fastembed-rs` may fail to generate embeddings. Set the `TRAZ_DISABLE_EMBEDDINGS=1` environment variable during automated testing to bypass vector generation.
 
 **Q: How do I clear my context timeline?**
-A: You can purge the local memory by simply deleting the database file: `rm -rf .traz/`. Re-run `traz init` to start fresh.
+A: Take a backup first (`traz backup`), then delete the project's database: `rm -rf .traz/`. Re-run `traz init` to start fresh.
 
 ## Roadmap
 
-**v0.1 (Current)**
-- [x] Local timeline storage (SQLite)
+**v0.1.1 (Current)**
+- [x] Local timeline storage (SQLite, full-text search with FTS5)
 - [x] CLI commands (recent, search, timeline, log, recap)
-- [x] Context and history retrieval system
-- [x] Native MCP server implementation
-- [x] Automatic git hook integrations
-- [x] Interactive Tool Setup Adapters
-- [x] Semantic search via local ONNX embeddings
-- [x] Terminal UI (TUI) Dashboard
-- [x] Token-optimized Dense output formats
-- [x] Workflow Checkpoints
+- [x] Native MCP server
+- [x] One-step setup for Claude Code, Codex, Cursor, Antigravity, Gemini CLI and OpenCode
+- [x] Automatic recording: git hooks (commits, merges, pulls) and Claude Code turns
+- [x] Branch-aware memory, per-tool checkpoints, rollback and subagent rollups
+- [x] Automatic backups and restore
+- [x] Semantic search via local ONNX embeddings (opt-in)
+- [x] Terminal UI (TUI) with a live, day-grouped timeline
+- [x] Token-optimized dense and TOON output formats
 
 **Future Proposals**
 - [ ] VSCode and JetBrains native extensions

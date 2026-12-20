@@ -1,6 +1,6 @@
 # Quickstart
 
-Install traz, set it up in a project, and connect your AI tool. This guide is for traz v0.1.0.
+Install traz and set it up in a project. One command connects your AI tools. This guide is for traz v0.1.1.
 
 ---
 
@@ -26,7 +26,7 @@ brew install mithilgirish/traz/traz
 
 ```bash [Cargo]
 # Builds from source; needs a Rust toolchain
-cargo install --git https://github.com/mithilgirish/traz.git --tag v0.1.0 traz
+cargo install --git https://github.com/mithilgirish/traz.git --tag v0.1.1 traz
 ```
 
 :::
@@ -44,35 +44,36 @@ traz --version
 In your project folder:
 
 ```bash
-traz init --hook
+traz init
 ```
 
-This:
+This one command:
 
 1. Creates a `.traz/` folder for the project's timeline and adds it to `.gitignore`.
-2. Asks whether to add traz's rules to `.cursorrules`, `CLAUDE.md`, `AGENTS.md` and `.agents/rules/traz.md`, so your agents know to read and write the timeline.
-3. With `--hook`, installs three git hooks: commits (with their files and diff), branch switches and pushes are recorded. A hook you already have is kept, and traz's line is added to it.
+2. Installs git hooks that record every commit (with its files and diff), the commits a merging `git pull` brings in (so PRs merged on GitHub are recorded), branch switches and pushes. Hooks you already have keep working.
+3. Finds your AI coding tools (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, OpenCode), asks once, and connects each one: the MCP server, the rules file its agent reads, and for Claude Code the hooks that record every turn that edits files.
 
-To also search by meaning, not just keywords, add `--with-embeddings`. It downloads a small local model (about 25 MB) once.
+```
+  ✓ Claude Code  MCP server added, work recording hooks added, CLAUDE.md added
+  ✓ Codex        MCP server added, AGENTS.md added
+  ✓ Cursor       MCP server added, .cursorrules added
+
+    Restart Claude Code, Codex, Cursor so they load traz. Check everything any time with traz doctor.
+```
+
+Running `traz init` again is safe: it repairs what's missing and changes nothing else. To connect one tool later, run `traz setup <tool>` (`claude`, `codex`, `agy`, `cursor`, `gemini` or `opencode`).
+
+To also search by meaning, not just words, add `--with-embeddings`. It downloads a local model (about 90 MB) once.
 
 ---
 
-## Step 3: Connect your AI tool
+## Step 3: Restart your AI tools
 
-Run the setup command for each tool you use:
+Restart them so they start traz, then check:
 
 ```bash
-traz setup claude     # Claude Code
-traz setup codex      # OpenAI Codex CLI
-traz setup agy        # Antigravity
-traz setup cursor     # Cursor
-traz setup gemini     # Gemini CLI
-traz setup opencode   # OpenCode
+traz doctor
 ```
-
-Each one prints the config to add. For Claude Code, Codex and Antigravity, if their command line tool is installed, traz offers to run the `mcp add` command for you. Restart the tool afterwards so it starts traz.
-
-See [MCP Integration](./MCP_INTEGRATION.md) for each tool's exact config.
 
 ---
 
@@ -94,7 +95,7 @@ Then start a new session in your AI tool and ask what you were working on. It re
 traz doctor
 ```
 
-Checks SQLite, the embedding model files and the data path, and says what to fix.
+Checks the database and its search index, the embedding model, git hooks, Claude Code recording and backups, and says what to fix.
 
 ---
 
