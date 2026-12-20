@@ -233,7 +233,11 @@ pub async fn handle_hook(
                 HookOutput {
                     hookSpecificOutput: Some(HookSpecificOutput {
                         hookEventName: "UserPromptSubmit".to_string(),
-                        additionalContext: context_combined,
+                        additionalContext: format!(
+                            "{}\n\n{}",
+                            traz_core::redact::MEMORY_IS_DATA,
+                            context_combined
+                        ),
                     }),
                     systemMessage: None,
                     should_continue: true,
@@ -279,7 +283,12 @@ pub async fn handle_hook(
                 Ok(context_summary) => HookOutput {
                     hookSpecificOutput: Some(HookSpecificOutput {
                         hookEventName: "SessionStart".to_string(),
-                        additionalContext: format!("{}{}", other_session_context, context_summary),
+                        additionalContext: format!(
+                            "{}\n\n{}{}",
+                            traz_core::redact::MEMORY_IS_DATA,
+                            other_session_context,
+                            context_summary
+                        ),
                     }),
                     systemMessage: Some(format!(
                         "traz: Context successfully synchronized from database: {}",
