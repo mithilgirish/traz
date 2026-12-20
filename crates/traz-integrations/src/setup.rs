@@ -69,6 +69,17 @@ impl Tool {
         })
     }
 
+    /// Tools traz still sets up by name (`traz setup gemini`,
+    /// `--tools gemini`) but no longer finds and offers by itself.
+    ///
+    /// Google stopped serving Gemini CLI to Google AI Pro, Ultra and free
+    /// users on June 18, 2026, in favour of the Antigravity CLI (`agy`). It
+    /// still works with Gemini Code Assist Standard or Enterprise and paid
+    /// API keys, so those users can still connect it.
+    pub fn is_legacy(self) -> bool {
+        matches!(self, Tool::GeminiCli)
+    }
+
     /// The project file the tool's agent reads its instructions from.
     pub fn rules_file(self) -> &'static str {
         match self {
@@ -131,9 +142,13 @@ impl Env {
         }
     }
 
-    /// The installed tools.
+    /// The installed tools `traz init` offers to set up. Legacy tools are
+    /// left out (see [`Tool::is_legacy`]).
     pub fn detected(&self) -> Vec<Tool> {
-        Tool::ALL.into_iter().filter(|t| self.detects(*t)).collect()
+        Tool::ALL
+            .into_iter()
+            .filter(|t| !t.is_legacy() && self.detects(*t))
+            .collect()
     }
 }
 
@@ -556,6 +571,38 @@ mod tests {
         }
         assert_eq!(Tool::from_id("Antigravity"), Some(Tool::Antigravity));
         assert_eq!(Tool::from_id("notepad"), None);
+    }
+
+    #[test]
+    fn gemini_cli_is_set_up_by_name_but_not_offered() {
+        fn gemini_only(command: &str) -> Option<PathBuf> {
+            (command == "gemini").then(|| PathBuf::from("/usr/local/bin/gemini"))
+        }
+        let mut f = fixture();
+        f.env.find_command = gemini_only;
+        assert!(f.env.detects(Tool::GeminiCli));
+        assert!(
+            f.env.detected().is_empty(),
+            "traz init must not offer Gemini CLI"
+        );
+        assert_eq!(Tool::from_id("gemini"), Some(Tool::GeminiCli));
+        assert!(Tool::GeminiCli.is_legacy());
+        assert!(
+            Tool::ALL
+                .iter()
+                .filter(|t| t.is_legacy())
+                .eq([Tool::GeminiCli].iter())
+        );
+
+        // `traz setup gemini` still writes its config and rules file.
+        let steps = setup(&f.env, Tool::GeminiCli);
+        assert!(
+            steps.iter().all(|s| matches!(s.outcome, Outcome::Done)),
+            "{steps:?}"
+        );
+        let settings = std::fs::read_to_string(f.env.home.join(".gemini/settings.json")).unwrap();
+        assert!(settings.contains("\"traz\""), "{settings}");
+        assert!(f.env.project.join("GEMINI.md").is_file());
     }
 
     #[test]
