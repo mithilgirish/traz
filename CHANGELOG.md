@@ -12,7 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 The first release since v0.1.0. Databases from v0.1.0 upgrade in place and keep every event.
 
 ### Added
-- `traz init` sets everything up in one step: it finds the installed AI coding tools (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, OpenCode), asks once, and connects each one (MCP server, project rules, and for Claude Code the hooks below). `--yes`, `--tools`, `--no-tools`; running it again repairs instead of duplicating. `traz setup <tool>` uses the same steps for one tool.
+- `traz init` sets everything up in one step: it finds the installed AI coding tools (Claude Code, Codex, Cursor, Antigravity, OpenCode), asks once, and connects each one (MCP server, project rules, and for Claude Code the hooks below). `--yes`, `--tools`, `--no-tools`; running it again repairs instead of duplicating. `traz setup <tool>` uses the same steps for one tool.
 - Claude Code turns are recorded: each turn that edits files becomes one `task` event with the prompt, Claude's reply, the files and their diff (`traz hook`, installed by `traz init`).
 - A `post-merge` hook records, in the background, the commits a merge or merging `git pull` brings in, so PRs merged on GitHub are recorded. `traz capture --range <a..b>` and `--commit <rev>` record older commits (and those from `pull --rebase` or a fresh clone, which run no such hook); already-recorded commits are skipped.
 - Full-text search with SQLite FTS5 (stemmed, so "concurrency" finds "concurrent"), merged with semantic search by reciprocal rank fusion. Semantic candidates are filtered before the result list is cut, so filters no longer hide matches (#29, closes #7; #28, fixes #6).
@@ -30,6 +30,7 @@ The first release since v0.1.0. Databases from v0.1.0 upgrade in place and keep 
 - `traz init` installs the git hooks by default (v0.1.0 needed `--hook`). Hooks run traz by its full path, log failures to `.git/traz-hooks.log`, keep existing hooks and their exit status, and leave `core.hooksPath` folders (shared, committed or husky-managed) alone.
 - `traz rewind` only rewinds the current branch; `--all-branches` keeps the old behaviour (#33).
 - Search results no longer show percentage scores; the fused ranking values are not percentages.
+- `traz init` no longer offers Gemini CLI: Google stopped serving it to Google AI Pro, Ultra and free users on June 18, 2026, in favour of the Antigravity CLI (`agy`), which traz sets up. `traz setup gemini` and `--tools gemini` still connect it for Gemini Code Assist Standard or Enterprise and paid API keys.
 - Building from source needs Rust 1.85 or newer (2024 edition). On Windows, the bundled SQLite build needs Git's `usr\bin` on `PATH`.
 
 ### Fixed
@@ -53,6 +54,8 @@ The first release since v0.1.0. Databases from v0.1.0 upgrade in place and keep 
 - Outside a git repository, context was filtered to `main` and hid every event recorded outside git.
 - Every database open warned "Failed to set pragma" for `busy_timeout` although SQLite had applied it (#49).
 - SQLite locking errors under concurrent use (WAL and busy-timeout settings are now verified).
+- `NO_COLOR` and `TERM=dumb` turned colour off only for search highlighting; they now cover all output, including `traz diff`.
+- `traz setup warp` wrote `Warp.md`, which Warp does not read; it adds the rules to `AGENTS.md`. An unknown tool name (such as a typo) wrote an `AI_INSTRUCTIONS.md` no tool reads; it now writes nothing.
 
 ### Security
 - REST API: Host and CORS `Origin` are matched exactly against loopback; prefix matching accepted names like `127.0.0.1.evil.com`, allowing DNS-rebinding and cross-origin reads of the memory store.
