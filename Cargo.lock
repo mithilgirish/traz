@@ -4520,6 +4520,7 @@ dependencies = [
  "tracing",
  "traz-core",
  "traz-db",
+ "uuid",
 ]
 
 [[package]]
@@ -4530,6 +4531,7 @@ dependencies = [
  "chrono",
  "dirs 5.0.1",
  "etoon",
+ "regex",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

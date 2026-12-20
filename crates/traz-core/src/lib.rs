@@ -1,6 +1,7 @@
 pub mod config;
 pub mod errors;
 pub mod event;
+pub mod redact;
 pub mod tokenopt;
 
 pub use config::TrazConfig;

@@ -1098,12 +1098,19 @@ async fn run_command(
 
         // ── Server commands ─────────────────────────────────────────
         Commands::Serve { port } => {
-            let app = traz_api::create_router(db);
+            let token_path = traz_api::token::token_path(&config.db_path);
+            let token = traz_api::token::load_or_create(&token_path)?;
+            let app = traz_api::create_router(db, &token);
 
             let addr = format!("127.0.0.1:{}", port);
             let listener = TcpListener::bind(&addr).await?;
 
             eprintln!("🚀 traz API server listening on http://{}", addr);
+            eprintln!(
+                "   Every request except /health needs the token in {}:",
+                token_path.display()
+            );
+            eprintln!("   Authorization: Bearer <token>");
             eprintln!("   Press Ctrl+C to stop.\n");
             axum::serve(listener, app).await?;
         }
