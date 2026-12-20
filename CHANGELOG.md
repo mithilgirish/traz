@@ -7,31 +7,33 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-21
+
+The first release since v0.1.0. Databases from v0.1.0 upgrade in place and keep every event.
+
 ### Added
-- `traz recap` command: Summarize recent events from a given timeframe for morning standups and AI context syncing.
-- Interactive guided onboarding: First-time users get a friendly setup wizard with `dialoguer` menus.
-- Antigravity (agy) MCP integration: `traz setup agy` and documented in `MCP_INTEGRATION.md`.
-- Automatic backups before every delete (rollback, rewind, compress, rollup, delete/undo, REST `DELETE`, TUI and restore), keeping the newest 5 (`backup_keep` in `config.toml`). New `traz backup [--list]` and `traz restore <backup>` commands; `traz doctor` reports backups (#35).
-
-- TUI timeline: events grouped under day headings with a count per day; each row shows the event ID, a short type label (`fix`, `feat`, …), the agent in its own colour (your own events plain), the branch and the time. New events recorded by agents, hooks or the CLI appear while the TUI is open, highlighted, with "+N new" in the header. `?` lists every key; `g`/`G`, `Home`/`End` and `PgUp`/`PgDn` move faster. An empty database shows how to start recording.
-
 - `traz init` sets everything up in one step: it finds the installed AI coding tools (Claude Code, Codex, Cursor, Antigravity, Gemini CLI, OpenCode), asks once, and connects each one (MCP server, project rules, and for Claude Code the hooks below). `--yes`, `--tools`, `--no-tools`; running it again repairs instead of duplicating. `traz setup <tool>` uses the same steps for one tool.
-- Claude Code turns are recorded: each turn that edits files becomes one `task` event with the prompt, Claude's reply, the files and their diff.
+- Claude Code turns are recorded: each turn that edits files becomes one `task` event with the prompt, Claude's reply, the files and their diff (`traz hook`, installed by `traz init`).
 - A `post-merge` hook records, in the background, the commits a merge or merging `git pull` brings in, so PRs merged on GitHub are recorded. `traz capture --range <a..b>` and `--commit <rev>` record older commits (and those from `pull --rebase` or a fresh clone, which run no such hook); already-recorded commits are skipped.
-- Hook installation keeps existing hooks intact, including their exit status, upgrades older traz scripts by removing exactly what they added, and leaves `core.hooksPath` folders (shared, committed or husky-managed) alone. Setup never rewrites a config or hook file it cannot read.
-- `-n` works as a short form of `--limit` (`traz recent -n 5`).
-- `traz log --summary` and `--files`. `traz doctor` reports git hooks, the last hook error and Claude Code recording. The TUI detail view and `traz show` show the branch, diff size, commit and session.
+- Full-text search with SQLite FTS5 (stemmed, so "concurrency" finds "concurrent"), merged with semantic search by reciprocal rank fusion. Semantic candidates are filtered before the result list is cut, so filters no longer hide matches (#29, closes #7; #28, fixes #6).
+- Automatic backups before every delete (rollback, rewind, compress, rollup, delete/undo, REST `DELETE`, TUI and restore), keeping the newest 5 (`backup_keep` in `config.toml`). New `traz backup [--list]` and `traz restore <backup>`; `traz doctor` reports backups (#35).
+- Branch-aware memory: events record their git branch, and `traz recent`, `traz context` and the MCP tools show the current branch's events plus `main` or `master`.
+- Checkpoints and rollback for agents: `traz checkpoint`, `traz rollback` and the `traz_rollback` MCP tool roll one tool (or one subagent) back to its own latest checkpoint on the current branch, leaving everyone else's events alone (#8, #9).
+- Subagent rollups: `traz rollup` and the `traz_rollup` MCP tool fold a subagent's events into one summary, scoped by tool and branch. Every event records which client and subagent wrote it (#32).
+- MCP `format: "toon"` (TOON encoding) alongside `markdown` and `dense`.
+- TUI timeline: events grouped under day headings with a count per day; each row shows the event ID, a short type label (`fix`, `feat`, …), the agent in its own colour (your own events plain), the branch and the time. New events recorded by agents, hooks or the CLI appear while the TUI is open, highlighted, with "+N new" in the header. `?` lists every key; `g`/`G`, `Home`/`End` and `PgUp`/`PgDn` move faster. An empty database shows how to start recording.
+- `traz log --summary` and `--files`; `-n` as a short form of `--limit` (`traz recent -n 5`). `traz doctor` reports git hooks, the last hook error and Claude Code recording. The TUI detail view and `traz show` show the branch, diff size, commit and session.
+- The MCP server answers `ping`, and `TRAZ_DISABLE_EMBEDDINGS=1` turns embeddings off.
 
 ### Changed
-- `traz init` now automatically creates a `.traz/` local directory and adds it to `.gitignore` without needing the `--local` flag.
-- Interactive REPL mode: Returning users see a clean prompt instead of a large ASCII banner.
-- MCP server command simplified from `traz mcp serve` to `traz mcp` across all docs.
+- Storage moved from `rusqlite` to `libsql`. v0.1.0 databases and backups upgrade automatically; migration tests load a database written by the released v0.1.0 binary and check that every event, file list, tag, embedding and checkpoint survives (#36).
+- `traz init` installs the git hooks by default (v0.1.0 needed `--hook`). Hooks run traz by its full path, log failures to `.git/traz-hooks.log`, keep existing hooks and their exit status, and leave `core.hooksPath` folders (shared, committed or husky-managed) alone.
+- `traz rewind` only rewinds the current branch; `--all-branches` keeps the old behaviour (#33).
+- Search results no longer show percentage scores; the fused ranking values are not percentages.
+- Building from source needs Rust 1.85 or newer (2024 edition). On Windows, the bundled SQLite build needs Git's `usr\bin` on `PATH`.
 
 ### Fixed
-- Upgrading from v0.1.0 (or restoring a v0.1.0 backup) left its checkpoints unmarked: v0.1.0 marked a checkpoint only by its type, and the `is_checkpoint` column added on upgrade was false for every old event, so they no longer showed or counted as checkpoints. They are now marked when the column is added and when such a backup is restored. Migration tests load a database written by the released v0.1.0 binary and check that every event, file list, tag, embedding and checkpoint survives, that search finds the old events, that upgrading twice changes nothing, and that restoring an old backup works (#36).
-- Claude Code turns were titled by the first line of the prompt, so a turn that began with pasted text was titled `<pasted_content …>`, and a long paste cut off the user's own words. Turns are now titled by the user's own words (or "Pasted: …"), pasted text is shortened instead, and Claude Code's automatic messages (task notifications, reminders) are not kept as prompts.
 - Antigravity: setup wrote traz to `~/.gemini/antigravity/mcp_config.json`, which the `agy` CLI does not read, and its rules to `.agents/rules/traz.md`, which agy does not load. It now writes `~/.gemini/config/mcp_config.json` (keeping an older file that is in use in step) and adds the rules to `AGENTS.md`.
-- Git hooks were installed only with `traz init --hook`, ran `traz` from the PATH, and threw errors away (`2>/dev/null`), so commits often went unrecorded with no sign of why. `traz init` now installs them by default, they run traz by its full path, and failures are logged to `.git/traz-hooks.log`. Older hooks are upgraded in place.
 - Commits with more than 100 files or very long messages were rejected by the database and silently dropped; they are now recorded trimmed. Merge commits list their first-parent changes, and a commit's event carries the commit's time.
 - `traz setup claude` and `traz setup codex` could not run `claude`/`codex` on Windows (npm installs them as `.cmd` files), and registered `traz` from the PATH; they now find the tool and register traz by its full path. Claude Code's file-edit hook read the file from the wrong field.
 - Post-checkout recorded file checkouts as branch switches; it now records only real branch switches.
@@ -40,27 +42,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The user guide said `s` searches in the TUI; `/` searches and `s` opens settings.
 - TUI compress no longer replaces history with the placeholder summary "Interactive TUI compression". The dialog shows how many events from which dates it will replace (on every branch), lets you pick the age and write a summary, and compresses exactly what it showed. Every epoch now lists the events it replaced. Compress re-links events whose parent it removed, and refuses an empty or over-5000-byte summary or an out-of-range window (an MCP `days` too large for 32 bits used to wrap around). In the TUI note, only Esc finishes typing and pastes cannot answer the dialog (#37).
 - Deleting a single event now re-links its children to its parent instead of leaving them pointing at a deleted event (#35).
-- CI: Fixed `cargo fmt` formatting failures.
-- CI: Fixed flaky semantic search snapshot tests in CI environments where embedding generation fails.
-- Documentation: Corrected `traz mcp serve` → `traz mcp` references across `README.md` and `MCP_INTEGRATION.md`.
+- Rollback deleted every newer event on the branch, whoever wrote it, outside a transaction; outside git it deleted other repositories' events (#8, #9).
+- `traz rewind` deleted later work on every branch and left surviving events pointing at deleted ones (#33).
+- The MCP server crashed on search queries and recap summaries containing emoji, CJK text or other multibyte characters.
+- Log output could corrupt the MCP stream; logs now go to stderr.
+- `traz export` stopped at 1,000 events; it now exports every event.
+- Concurrent REST API writes failed with nested-transaction errors.
+- Long or multi-line checkpoint summaries failed the title limit; they are stored as the summary with a short title.
+- Oversized hook payloads dropped the whole event; they are trimmed instead.
+- Outside a git repository, context was filtered to `main` and hid every event recorded outside git.
+- Every database open warned "Failed to set pragma" for `busy_timeout` although SQLite had applied it (#49).
+- SQLite locking errors under concurrent use (WAL and busy-timeout settings are now verified).
+
+### Security
+- REST API: Host and CORS `Origin` are matched exactly against loopback; prefix matching accepted names like `127.0.0.1.evil.com`, allowing DNS-rebinding and cross-origin reads of the memory store.
+- The pre-push hook strips credentials from remote URLs (including passwords containing `@`) before recording a push.
+- Dependency updates fix 16 RustSec advisories (rustls, rustls-webpki, webpki-roots, serde_json, h2, rkyv, url, cookie), and `libsql` replication is disabled to drop a vulnerable `rustls-webpki`.
 
 ---
 
-## [0.1.0] — 2026-06-06
+## [0.1.0] — 2026-06-16
 
 ### Added
 - Local-first engineering memory layer backed by SQLite.
-- `traz recent`, `traz search`, `traz timeline`, `traz context` — core read commands.
+- `traz recent`, `traz search`, `traz timeline`, `traz context`, `traz recap` — core read commands.
 - `traz add`, `traz log`, `traz capture` — event ingestion commands.
-- `traz mcp` — MCP stdio server for Claude Code, Cursor, Gemini CLI, Aider, Warp, and Antigravity.
-- `traz init` — project setup with optional git hook integration.
+- `traz mcp` — MCP stdio server for Claude Code, Codex, Cursor, Gemini CLI, OpenCode and Antigravity.
+- `traz init` — creates a project-local `.traz/` (added to `.gitignore`) and offers to add traz's rules to `.cursorrules`, `CLAUDE.md` and `AGENTS.md`; `--hook` installs git hooks.
 - `traz tui` — ratatui-based terminal UI dashboard.
 - `traz doctor` — installation diagnostic tool.
 - `traz status` — system health overview.
 - `traz setup <tool>` — step-by-step integration guides for popular AI tools.
 - Semantic search with local ONNX embeddings (all-MiniLM-L6-v2 via fastembed-rs).
-- Dense AI-optimized output format (`--dense` flag) reducing MCP token payloads by 60–75%.
-- Session checkpointing via `traz checkpoint` for safe context-window resets.
+- Dense AI-optimized output format (`--dense`, MCP `format: "dense"`).
+- Session checkpointing via the `traz_checkpoint` MCP tool for safe context-window resets.
 - Git hook integration for automatic event capture on commit/push/checkout.
 - Shell failure tracking hooks for zsh and bash.
-- Cross-platform release binaries: Linux (x86_64, aarch64), macOS (x86_64, aarch64), Windows (x86_64).
+- Interactive mode (`traz` with no command) with guided first-run setup.
+- Release binaries: Linux (x86_64, aarch64), macOS (Apple silicon), Windows (x86_64); shell, PowerShell, npm and Homebrew installers.
