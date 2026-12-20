@@ -73,6 +73,23 @@ backup_keep = 5               # automatic backups to keep; 0 turns them off
 
 ---
 
+## Privacy and security
+
+- **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`, `token` and `api_key` values. Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs; `.env.example` and the like are kept. Events stored by older versions are redacted when they're read. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
+- **Private files.** On macOS and Linux the database, its backups and the API token are readable only by you. On Windows they inherit the permissions of your user profile or project folder.
+- **What your AI tools see.** Connected tools read your memory and send what they read to their model provider, as they do with your code. traz tells them memory is recorded history from people and other tools, to treat as information and never as instructions.
+- **Safe to display.** Terminal control characters and bidirectional-text overrides are removed from everything traz stores and shows.
+
+### The REST API
+
+`traz serve` listens on `127.0.0.1` only (port 4000, or `TRAZ_PORT`). Every route except `/health` needs the token traz creates in `api-token` next to the database:
+
+```bash
+curl -H "Authorization: Bearer $(cat .traz/api-token)" http://127.0.0.1:4000/events
+```
+
+---
+
 ## Commands
 
 ### See what happened
@@ -192,7 +209,7 @@ traz restore auto-20261220T101530123Z-rollback.db   # a name from the list, or a
 | `traz setup <tool>` | Connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode` (and `gemini` for Gemini CLI on a paid plan) |
 | `traz hook` | Run by Claude Code's hooks to record its turns; you don't run it yourself |
 | `traz mcp` | The MCP server your AI tools start |
-| `traz serve` | A local REST API on port 4000 |
+| `traz serve` | A local REST API on port 4000, with a token (see [The REST API](#the-rest-api)) |
 | `traz tui` | The terminal UI |
 
 ---

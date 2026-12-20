@@ -25,7 +25,8 @@ traz (v0.1.1) is a local-first engineering memory layer and MCP server. It keeps
 - `traz rewind <id>`: delete later events on the current branch.
 - `traz backup` / `traz restore`: automatic backups are taken before anything deletes events.
 - `traz tui`: interactive timeline in the terminal, updating live.
-- `traz mcp`: the MCP stdio server that AI tools start. `traz serve`: REST API on port 4000.
+- `traz mcp`: the MCP stdio server that AI tools start. `traz serve`: REST API on 127.0.0.1:4000; every route except /health needs `Authorization: Bearer <token>` from the `api-token` file next to the database.
+- Recognisable secrets (provider tokens, private keys, passwords) are replaced with `[REDACTED]` before anything is stored, and diffs of secrets files such as `.env` are not recorded.
 - `traz export` / `traz import`: all events as JSON.
 
 ## MCP tools

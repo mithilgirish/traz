@@ -258,4 +258,4 @@ Add to `~/.config/opencode/opencode.jsonc`, or `opencode.jsonc` in your project:
 
 Configure a stdio server with the command `traz` and the argument `mcp`.
 
-Tools without MCP can use the REST API instead: run `traz serve` and use `http://localhost:4000/events`.
+Tools without MCP can use the REST API instead: run `traz serve` and call `http://127.0.0.1:4000/events` with the token from `api-token` (see [The REST API](./USER_GUIDE.md#the-rest-api)).

@@ -245,7 +245,7 @@ const tools = ['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'OpenCode']
         <div class="facts">
           <div>
             <h3>One local file</h3>
-            <p>A SQLite database in your project’s <code>.traz</code> folder. No account, no server, works offline.</p>
+            <p>A SQLite database in your project’s <code>.traz</code> folder, with secrets redacted before they’re stored. No account, no cloud, works offline.</p>
           </div>
           <div>
             <h3>Yours to take</h3>

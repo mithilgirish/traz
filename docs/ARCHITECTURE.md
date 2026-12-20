@@ -44,7 +44,7 @@ traz runs entirely on your machine. There is no account or cloud service, and no
 
 **MCP.** Each AI tool starts its own `traz mcp` process and talks to it over stdin and stdout. The tool calls `traz_recent` to catch up and `traz_add` to record work.
 
-**REST API.** `traz serve` listens on `localhost:4000` for tools that don't speak MCP.
+**REST API.** `traz serve` listens on `127.0.0.1:4000` for tools that don't speak MCP. It accepts only loopback `Host` and `Origin` headers, and every route except `/health` needs the bearer token from `api-token` next to the database, compared in constant time.
 
 **Terminal UI.** `traz tui` shows the timeline with each event's details and diff.
 
@@ -59,6 +59,8 @@ The database is `.traz/traz.db` in your project, or a shared one in your system'
 Each event also records its git branch, its parent event, and which tool and subagent wrote it, which is what rollbacks, rollups and rewinds scope by. Opening a v0.1.0 database adds the new columns and index in place.
 
 Anything that deletes events first copies the database to `.traz/backups/` (the newest 5 automatic backups are kept).
+
+Every event passes through `traz_core::redact` when it is written and when it is read: recognisable secrets are replaced with `[REDACTED]`, diffs of secrets files are dropped, and terminal control characters are removed. Doing it on write covers every source (CLI, MCP, hooks, git capture, REST, import); doing it on read covers events stored before it existed.
 
 ## Search
 
