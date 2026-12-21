@@ -39,6 +39,8 @@ export default defineConfig({
         text: 'v0.1.1',
         items: [
           { text: 'v0.1.1 (Current)', link: '/' },
+          { text: 'v0.1.0', link: 'https://github.com/mithilgirish/traz/releases/tag/v0.1.0' },
+          { text: 'All releases', link: 'https://github.com/mithilgirish/traz/releases' },
           { text: 'Changelog', link: 'https://github.com/mithilgirish/traz/blob/main/CHANGELOG.md' }
         ]
       }
