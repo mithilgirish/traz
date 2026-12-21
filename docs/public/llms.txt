@@ -1,29 +1,35 @@
 # traz
 
-traz (v0.1.0) is a local-first engineering memory layer and MCP server. It keeps a timeline of commits, AI agent work and decisions in the project (`.traz/traz.db`, SQLite) and gives it to any AI coding tool through the Model Context Protocol, so the next tool or session starts with the context of the last one.
+traz (v0.1.1) is a local-first engineering memory layer and MCP server. It keeps a timeline of commits, AI agent work and decisions in the project (`.traz/traz.db`, SQLite) and gives it to any AI coding tool through the Model Context Protocol, so the next tool or session starts with the context of the last one.
 
 ## What it records
-- Git commits with their files and diff, branch switches and pushes, once `traz init --hook` installs the git hooks.
+- Git commits with their files and diff, and the commits a merge or merging `git pull` brings in (PRs merged on GitHub included), from the git hooks `traz init` installs. Branch switches and pushes too.
+- Each Claude Code turn that edits files: the prompt, Claude's reply, the files and their diff.
 - Fixes, decisions and refactors that agents record with the `traz_add` MCP tool, and checkpoints saved with `traz_checkpoint`.
 - Notes the user records with `traz log`.
+- Every event records its git branch and which tool (and subagent) wrote it.
 
 ## Setup
 - Install: `npm install -g @traz-dev/traz`, `brew install mithilgirish/traz/traz`, or the shell/PowerShell installers from the GitHub release.
-- `traz init --hook` in a project: creates `.traz/`, offers to add traz's rules to `.cursorrules`, `CLAUDE.md`, `AGENTS.md` and `.agents/rules/traz.md`, and installs the git hooks. Add `--with-embeddings` for search by meaning (local model, about 25 MB).
-- `traz setup <tool>` prints how to connect `claude`, `codex`, `agy`, `cursor`, `gemini` or `opencode`; for Claude Code, Codex and Antigravity it offers to run their `mcp add` command.
-- `traz doctor` checks the installation.
+- `traz init` in a project: creates `.traz/`, installs the git hooks, finds the installed AI tools (Claude Code, Codex, Cursor, Antigravity, OpenCode) and, after one question, connects each: MCP server, project rules file, and Claude Code's recording hooks. Safe to run again. Add `--with-embeddings` for search by meaning (local model, about 90 MB).
+- `traz setup <tool>` connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode`. `traz setup gemini` connects Gemini CLI for paid plans (Google retired it for consumers on June 18, 2026); `traz init` doesn't offer it.
+- `traz doctor` checks the database, git hooks, Claude Code recording and backups.
 
 ## Core commands
 - `traz recent` / `traz timeline` / `traz recap`: the latest events / the whole timeline / the last 24 hours.
-- `traz search "auth bug"`: keyword search, merged with semantic search when embeddings are enabled.
+- `traz search "auth bug"`: full-text search (SQLite FTS5), merged with semantic search when embeddings are enabled. Search and context cover the current branch, the branches it came from, and `main`.
 - `traz log "Use WAL mode"`: record a note or decision.
 - `traz show <id>` / `traz diff <id>`: one event / its patch.
 - `traz context`: a markdown summary for an AI chat.
-- `traz tui`: interactive timeline in the terminal.
-- `traz mcp`: the MCP stdio server that AI tools start. `traz serve`: REST API on port 4000.
+- `traz checkpoint` / `traz rollback`: mark a point / forget one tool's events since its own last checkpoint.
+- `traz rewind <id>`: delete later events on the current branch.
+- `traz backup` / `traz restore`: automatic backups are taken before anything deletes events.
+- `traz tui`: interactive timeline in the terminal, updating live.
+- `traz mcp`: the MCP stdio server that AI tools start. `traz serve`: REST API on 127.0.0.1:4000; every route except /health needs `Authorization: Bearer <token>` from the `api-token` file next to the database.
+- Recognisable secrets (provider tokens, private keys, passwords) are replaced with `[REDACTED]` before anything is stored, and diffs of secrets files such as `.env` are not recorded.
 - `traz export` / `traz import`: all events as JSON.
 
 ## MCP tools
-traz_recent, traz_recap, traz_context, traz_search, traz_show, traz_diff, traz_stats, traz_add, traz_checkpoint. With `TRAZ_EXPERIMENTAL=1`: traz_timeline, traz_delete, traz_compress.
+traz_recent, traz_recap, traz_context, traz_search, traz_show, traz_diff, traz_stats, traz_add, traz_checkpoint, traz_rollback, traz_rollup. With `TRAZ_EXPERIMENTAL=1`: traz_timeline, traz_delete, traz_compress. Output formats: markdown, `dense`, `toon`.
 
 Docs: https://traz.mithilgirish.dev

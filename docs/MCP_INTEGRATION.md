@@ -1,6 +1,6 @@
 # MCP Integration
 
-traz gives AI tools its timeline through the Model Context Protocol (MCP). This page covers traz v0.1.0.
+traz gives AI tools its timeline through the Model Context Protocol (MCP). This page covers traz v0.1.1.
 
 ## The server
 
@@ -10,7 +10,7 @@ traz mcp
 
 Your AI tool starts this itself once it's configured; you don't run it by hand. It talks over stdin and stdout and uses the project's `.traz/traz.db` when the tool starts it in your project folder.
 
-When a tool connects, traz sends it short instructions: read the latest events at the start of a session, log decisions and fixes with `traz_add`, and save a checkpoint when the chat gets long. Tools that support server instructions follow them without extra setup. For the others, `traz init` can add the same rules to `CLAUDE.md`, `AGENTS.md` and `.cursorrules`.
+When a tool connects, traz sends it short instructions: read the latest events at the start of a session, log decisions and fixes with `traz_add`, and save a checkpoint when the chat gets long. Tools that support server instructions follow them without extra setup. `traz init` also adds the same rules to each tool's rules file (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `GEMINI.md`).
 
 ## Tools
 
@@ -25,20 +25,160 @@ When a tool connects, traz sends it short instructions: read the latest events a
 | `traz_stats` | Event counts by tool |
 | `traz_add` | Record a fix, decision or refactor |
 | `traz_checkpoint` | Save where a session got to, so a new chat can pick it up |
+| `traz_rollback` | Forget what this client (or one of its subagents) wrote since its own last checkpoint |
+| `traz_rollup` | Fold a subagent's events into one summary |
 
 Three more are off by default because they may change: `traz_timeline`, `traz_delete` and `traz_compress`. Set `TRAZ_EXPERIMENTAL=1` in the server's environment to turn them on.
 
 ### Shorter output
 
-`traz_recent`, `traz_context` and `traz_recap` take `format: "dense"`, which returns one compact line per event instead of markdown. Agents that read history often should use it. `max_tokens` cuts the output to a budget, and `deduplicate: true` merges near-duplicate events.
+`traz_recent`, `traz_context` and `traz_recap` take `format: "dense"`, which returns one compact line per event instead of markdown, or `format: "toon"` (TOON encoding). Agents that read history often should use it. `max_tokens` cuts the output to a budget, and `deduplicate: true` merges near-duplicate events.
 
 ### Checkpoints
 
 When a chat gets long, the agent calls `traz_checkpoint` with a summary of where things stand, and you start a new chat. The new session calls `traz_recent`, finds the checkpoint, and carries on from it.
 
+## Event ownership
+
+Every event records who wrote it:
+- `tool`: the client, for example `claude-code`.
+- `agent_id`: optional, a subagent within that client.
+- `branch_name`: the git branch it was written on.
+
+A client name is attribution, not authentication. It identifies which client wrote what, and does not prove the client is who it says.
+
+### How the client name is chosen
+
+`traz mcp` serves one client per process and works out that client's name once per connection. The first of these that is set wins:
+
+1. `TRAZ_CLIENT_NAME` in the server's environment.
+2. `clientInfo.name` from the MCP `initialize` request (for example `claude-code` or `cursor-vscode`).
+3. For `traz_add` only, the call's `tool` argument.
+4. `unknown`.
+
+Names are normalized to a lowercase slug of at most 64 characters: `Cursor VSCode` becomes `cursor-vscode`.
+
+Pin the name with `TRAZ_CLIENT_NAME`, for example behind an MCP proxy or to match the platform name you use with `traz hook`:
+
+```json
+{ "mcpServers": { "traz": { "command": "traz", "args": ["mcp"], "env": { "TRAZ_CLIENT_NAME": "claude" } } } }
+```
+
+### What each tool records
+
+- **`traz_add`:** recorded under the client's name.
+  - The `tool` argument is optional and limited to 500 bytes. Longer values are rejected with an error and nothing is stored.
+  - If it names a different tool than the client, it is kept as `metadata.reported_tool`. A spelling of the same name (`Claude-Code` from `claude-code`) is not stored.
+  - If the client sent no name, the argument is used as the tool, as before.
+- **`traz_checkpoint`:** recorded under the client's name. It accepts an optional `agent_id` to mark the checkpoint as a subagent's.
+- **`traz_rollback`** and **`traz_rollup`:** see below.
+
+Every tool that deletes memory (`traz_rollback`, `traz_rollup`, `traz_delete` and `traz_compress`) first takes an automatic backup of the database, so a mistaken delete by an agent can be undone with `traz restore`. See [Backups and Restoring](USER_GUIDE.md#backups-and-restoring).
+
+`traz_compress` (experimental) replaces every event older than `days` (a whole number from 0 to 36500), on every branch and from every tool, with one epoch event. Its summary is the `summary` argument (required, not blank, at most 5000 bytes) followed by a list of the events it replaced. Its reply says whether a backup was taken.
+
+### Rollbacks
+
+`traz_rollback` returns one owner's memory to its own latest checkpoint. The owner is the **calling client**, plus `agent_id` if given. Without `agent_id` it is the client's main agent, not every agent of the client.
+
+**What is deleted.** Only events matching all of these:
+- written by that owner (same `tool`, same `agent_id`, or no `agent_id` for the main agent);
+- on the **current branch**, exactly. Outside a git repository, that means events with no branch;
+- newer than the owner's latest checkpoint on that branch.
+
+**What is never deleted:**
+- any checkpoint, including the owner's earlier ones and other owners' later ones;
+- other clients' events, including git commits captured by `traz capture`;
+- the client's other agents' events: rolling back the main agent leaves its subagents alone, and the reverse;
+- events on other branches.
+
+**Other behaviour:**
+- The checkpoint must be the owner's own. A subagent with no checkpoint of its own is refused rather than rolled back to the main agent's checkpoint. So are checkpoints written before client names were recorded (traz 0.1.0), which belong to `traz`. The error says how many other checkpoints the branch has. Nothing is deleted.
+- If the owner wrote nothing since its checkpoint, the call succeeds and deletes nothing.
+- Events whose parent was deleted are re-linked to their nearest surviving ancestor.
+- `tool` or `target_tool` arguments that name another client are refused, as are a non-string `agent_id` or `tool`.
+- Arguments that would otherwise be silently ignored are refused: `arguments` that is not a JSON object, and any name other than `agent_id`, `tool` and `target_tool`. A misspelled `agentId` would otherwise roll back the main agent. An empty `agent_id` is refused too; omit it to roll back the main agent. (`traz_rollup` likewise accepts only `agent_id`, `summary`, `tool` and `target_tool`.)
+- If the current git branch cannot be determined (see [Branches](#branches)), the call is refused.
+- The client must have a name, as for rollups.
+- Everything happens in one transaction. That covers finding the checkpoint, re-linking, and deleting the events, their embeddings and their search-index entries. On any failure, nothing changes.
+
+```json
+{ "name": "traz_rollback", "arguments": {} }
+{ "name": "traz_rollback", "arguments": { "agent_id": "planner" } }
+```
+
+### Rollups
+
+`traz_rollup` deletes a subagent's detailed events and replaces them with one summary event. Because it deletes memory, its scope is strict.
+
+**What is deleted.** Only events matching all of these:
+- the **calling client's** tool;
+- the given `agent_id`;
+- the **current branch**, exactly. Outside a git repository, that means events with no branch, never "all branches".
+
+**What is never deleted:**
+- checkpoints, including the subagent's own;
+- other clients' events, even when they use the same `agent_id`;
+- other agents' events;
+- events on other branches.
+
+**Other behaviour:**
+- Events whose parent was deleted are re-linked to their nearest surviving ancestor.
+- If a `tool` or `target_tool` argument names another client, the call is refused. One client cannot roll up another client's subagent over MCP.
+- If the client has no name (no `clientInfo.name`, no `TRAZ_CLIENT_NAME`, or the reserved name `unknown`), the call is refused with instructions to set `TRAZ_CLIENT_NAME`.
+- If the subagent has nothing to roll up, including when it has only checkpoints, nothing changes and the call returns an error saying so.
+- Everything happens in one transaction: on any failure, nothing changes.
+
+**The summary event:**
+- It belongs to the **caller**, not to the subagent: `tool` is the calling client and `agent_id` is empty. A second rollup of the same subagent therefore never deletes it.
+- Its metadata records `rolled_up_tool`, `rolled_up_agent_id` and `rolled_up_events`, the number of events deleted.
+
+```json
+{ "name": "traz_rollup", "arguments": { "agent_id": "planner", "summary": "Planned the auth refactor: ..." } }
+```
+
+Events written before client names were recorded (traz 0.1.0) carry whatever `tool` the model passed, such as `claude`. An MCP rollup does not match them. Roll them up from the CLI with `--target-tool claude`.
+
+### From the CLI
+
+- `traz checkpoint` is recorded as `cli`, unless you pass `--tool <name>` and, optionally, `--agent-id <id>`.
+- `traz rollback` takes the same `--tool` (default `cli`) and `--agent-id`, and rolls back that owner as described in [Rollbacks](#rollbacks). To return to a checkpoint made with `traz checkpoint --tool cursor`, run `traz rollback --tool cursor`.
+- `traz rollup` can roll up any client's subagent. The summary is recorded as `cli`, and `rolled_up_tool` records whose memory it was.
+- If only one tool has events for that agent ID on the branch, that tool is used. If several do, nothing is deleted and traz asks you to choose:
+
+```console
+$ traz rollup --agent-id planner --summary "Planned the auth refactor"
+Error: Pass --target-tool <tool> to choose which tool's subagent to roll up
+
+Caused by:
+    Agent 'planner' has events from more than one tool on this branch (claude-code, cursor); choose the target tool explicitly. Nothing was deleted.
+
+$ traz rollup --agent-id planner --target-tool cursor --summary "Planned the auth refactor"
+  ✓ Rolled up 2 events of 'cursor/planner' into summary event #11 (checkpoints kept).
+```
+
+Lifecycle hooks (`traz hook <platform> ...`) record the platform name.
+
+### Branches
+
+Every tool (`traz_add`, `traz_checkpoint`, `traz_rollback`, `traz_rollup`, their CLI commands, and `traz rewind` and the TUI's rewind) records and matches the branch the same way:
+
+| Situation | Branch recorded |
+|---|---|
+| Inside a repository, on a branch | the branch name, including on a new branch with no commits yet |
+| Detached HEAD | `(detached at <full commit ID>)`. It contains spaces, which git forbids in branch names, so it can never be mistaken for a real branch. Separate detached checkouts don't share memory. A commit made while detached starts a new scope. |
+| Outside a git repository | no branch |
+| Inside a repository, but git is missing or fails (for example an unreadable config file) | Writes (`traz_add`, `traz_checkpoint`, hooks) record no branch, as before. `traz_rollback`, `traz_rollup`, `traz rollback`, `traz rollup` and `traz rewind` (without `--all-branches`) **refuse** and delete nothing. Otherwise they would act on events that have no branch. |
+
+"Outside a git repository" is decided without running git. There must be no `.git` in the current directory or any parent, and `GIT_DIR` must be unset. A missing or broken git therefore can't make a repository look like no repository.
+
+Before this release, a detached HEAD and a repository with no commits were both recorded as `HEAD`. Outside git, checkpoints and rollbacks used `main`. A checkpoint recorded that way is not found by a rollback in the same place now. Make a new checkpoint.
+
+The global database (used when there is no `.traz/` directory) is shared by every repository, so branch names like `main` from different repositories share one scope. Use `traz init` in each repository to keep their memory apart.
+
 ## Connect your tool
 
-`traz setup <tool>` prints these steps. For Claude Code, Codex and Antigravity it also offers to run the command for you. Restart the tool afterwards.
+`traz init` connects every tool it finds, and `traz setup <tool>` connects one. They register traz by its full path and add the project rules. Restart the tool afterwards, and check with `traz doctor`. To do it by hand:
 
 ### Claude Code
 
@@ -66,7 +206,7 @@ args = ["mcp"]
 agy mcp add traz -- traz mcp
 ```
 
-Check it with `agy mcp list`.
+This writes `~/.gemini/config/mcp_config.json`, the global file the `agy` CLI and the Antigravity app read. Check it with `agy mcp list`. agy starts the server in the project folder, so each project uses its own `.traz/traz.db`.
 
 ### Cursor
 
@@ -83,9 +223,9 @@ Add to `~/.cursor/mcp.json`, or to `.cursor/mcp.json` in your project:
 }
 ```
 
-### Gemini CLI
+### Gemini CLI (paid plans)
 
-Add to `~/.gemini/settings.json`:
+Google stopped serving Gemini CLI to Google AI Pro, Ultra and free users on June 18, 2026; the Antigravity CLI (`agy`) replaces it. With Gemini Code Assist Standard or Enterprise, or a paid API key, run `traz setup gemini`, or add to `~/.gemini/settings.json`:
 
 ```json
 {
@@ -118,4 +258,4 @@ Add to `~/.config/opencode/opencode.jsonc`, or `opencode.jsonc` in your project:
 
 Configure a stdio server with the command `traz` and the argument `mcp`.
 
-Tools without MCP can use the REST API instead: run `traz serve` and use `http://localhost:4000/events`.
+Tools without MCP can use the REST API instead: run `traz serve` and call `http://127.0.0.1:4000/events` with the token from `api-token` (see [The REST API](./USER_GUIDE.md#the-rest-api)).

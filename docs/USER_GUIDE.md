@@ -1,6 +1,6 @@
 # User Guide
 
-Everything traz v0.1.0 can do from the command line and the terminal UI.
+Everything traz v0.1.1 can do from the command line and the terminal UI.
 
 ---
 
@@ -15,6 +15,32 @@ traz keeps a timeline of **events**. Each event has:
 - **files** (optional): the files it touched
 - **diff** (optional): the patch
 - **timestamp**: when it happened
+- **branch** and **owner**: the git branch it was written on, and which tool (and subagent) wrote it
+
+---
+
+## What gets recorded
+
+After `traz init`, these are recorded without you doing anything:
+
+| Source | Recorded as | What it holds |
+|---|---|---|
+| A commit (`git commit`) | `commit` by `git` | The commit message, author, branch, changed files and diff, at the commit's time |
+| A merge, or a `git pull` that merges | One `commit` per new commit | The same, for every commit it brought in, recorded in the background so the pull is not held up: PRs merged on GitHub appear after your next pull. A commit already recorded is skipped |
+| A Claude Code turn that edits files | `task` by `claude-code` | Your prompt as the title, Claude's final reply as the summary, the edited files and their diff. Turns that only answer questions are not recorded |
+| An agent calling `traz_add` | What the agent chose | The title, summary and files it passed (the project rules ask for all three) |
+| Branch switches and pushes | `branch_switch`, `pre_push` | Where you switched from and to; what was pushed |
+
+The git hooks never stop git, and keep your own hooks' results: if traz fails, the error goes to `.git/traz-hooks.log` and `traz doctor` shows the last one. Recording a commit takes a fraction of a second; a pull's commits are recorded in the background.
+
+Some changes run no hook that sees the new commits: `git pull --rebase` (or `pull.rebase = true`), the first pull into an empty clone, and `git clone` itself. PRs that GitHub rebases or squashes get new commit hashes, so they are recorded as new commits. If git is set to use a shared hooks folder (`core.hooksPath`, as with husky), traz does not install its hooks there; it tells you what to add instead.
+
+To record commits the hooks did not see (say, everything merged this week), run:
+
+```bash
+traz capture --range main~30..main   # commits already recorded are skipped
+traz capture --commit a1b2c3d        # one commit
+```
 
 ---
 
@@ -34,12 +60,32 @@ Outside a project, traz uses a shared database in your system's data folder:
 
 - `TRAZ_DB=/path/to/traz.db` uses that database instead.
 - `TRAZ_PORT=7474` changes the port `traz serve` listens on (default `4000`).
+- `TRAZ_CLIENT_NAME=claude` sets the name `traz mcp` records as the author of every event it writes, instead of the name the MCP client reports. `traz_rollback` and `traz_rollup` need a client name: set this for clients that send none. See [Event ownership](./MCP_INTEGRATION.md#event-ownership).
+- `TRAZ_DISABLE_EMBEDDINGS=1` turns embeddings off, for example in CI.
 
 A `config.toml` next to the database holds the same settings:
 
 ```toml
 api_port = 4000
 embeddings_enabled = false   # true after --with-embeddings
+backup_keep = 5               # automatic backups to keep; 0 turns them off
+```
+
+---
+
+## Privacy and security
+
+- **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`, `token` and `api_key` values. Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs; `.env.example` and the like are kept. Events stored by older versions are redacted when they're read. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
+- **Private files.** On macOS and Linux the database, its backups and the API token are readable only by you. On Windows they inherit the permissions of your user profile or project folder.
+- **What your AI tools see.** Connected tools read your memory and send what they read to their model provider, as they do with your code. traz tells them memory is recorded history from people and other tools, to treat as information and never as instructions.
+- **Safe to display.** Terminal control characters and bidirectional-text overrides are removed from everything traz stores and shows.
+
+### The REST API
+
+`traz serve` listens on `127.0.0.1` only (port 4000, or `TRAZ_PORT`). Every route except `/health` needs the token traz creates in `api-token` next to the database:
+
+```bash
+curl -H "Authorization: Bearer $(cat .traz/api-token)" http://127.0.0.1:4000/events
 ```
 
 ---
@@ -70,9 +116,9 @@ traz search "auth middleware" --tool claude-code --tag security
 traz search "cache" --since 1w
 ```
 
-Search matches words in titles, summaries, tools, types and file names.
+Search is full-text (SQLite FTS5) over titles, summaries, tools, types and file names, and stemmed, so "concurrency" also finds "concurrent".
 
-To also find events by meaning, enable the local embedding model once:
+To also find events by meaning, enable the local embedding model once (about 90 MB, downloaded once):
 
 ```bash
 traz init --with-embeddings
@@ -88,12 +134,15 @@ traz backfill-embeddings
 
 ```bash
 traz log "Chose Redis over Memcached because we need persistence"
+traz log "Use Redis for the cache" \
+  --summary "Memcached loses data on restart; we need persistence for sessions." \
+  --files src/cache.rs,config/redis.toml
 traz log "Login loop fixed" --type bug_fix --diff   # attaches your uncommitted diff
 ```
 
 `traz add` takes every field (`--tool`, `--event-type`, `--title`, `--summary`, `--files`, `--tags`, `--session`, `--metadata`, `--diff`) for scripts.
 
-`traz capture` records the latest git commit. The git hooks from `traz init --hook` run it for you after every commit.
+`traz capture` records the latest git commit; the git hooks from `traz init` run it for you. `traz capture --range main~30..main` and `--commit <rev>` record commits the hooks did not see.
 
 ### Context for an AI chat
 
@@ -103,26 +152,64 @@ traz context --query "auth"       # only what relates to a task
 traz context --dense              # shorter output for an AI to read
 ```
 
-### Clean up
+### Delete events
 
 ```bash
 traz delete 42      # delete event 42
 traz undo           # delete the latest event
-traz rewind 40      # delete every event after event 40
-traz compress --days 14 --summary "Auth rewrite, Jan to Mar"   # fold old events into one summary
 ```
 
-These delete events for good. Run `traz export > traz-backup.json` first if you might want them back; `traz import < traz-backup.json` reads them in again.
+Both take a backup first (see [Backups and Restoring](#backups-and-restoring)). `traz export > traz.json` writes every event as JSON, and `traz import < traz.json` reads them in again.
+
+### Rewinding a branch
+To throw away everything recorded after an event on the branch you are on:
+```bash
+traz rewind 42
+```
+This deletes every later event on the current git branch, from every tool and agent, checkpoints included. Event `#42` is kept, and so is everything on other branches. Event `#42` must be on the current branch; otherwise nothing is deleted. Outside a git repository, only events recorded outside git are affected. If git cannot tell which branch is checked out, the rewind refuses and deletes nothing.
+
+To delete later events on **every** branch (the behaviour before 0.1.1), say so explicitly:
+```bash
+traz rewind 42 --all-branches
+```
+
+A backup is taken before the rewind deletes anything, so it can be undone with `traz restore` (see [Backups and Restoring](#backups-and-restoring)). To undo only one tool's work since its own checkpoint, use `traz rollback` instead (see [Rollbacks](MCP_INTEGRATION.md#rollbacks)).
+
+### Compressing old history
+To keep the timeline short, replace old events with one summary ("epoch") event:
+```bash
+traz compress --days 30 --summary "Auth rewrite: moved sessions to Redis, fixed token refresh"
+```
+This removes every event older than 30 days (default 14), **on every branch and from every tool**, except earlier epochs. The epoch's summary is your text followed by a list of the events it replaced (UTC date, type, title, tool and branch; very long lists end with "… and N more"), so their gist stays searchable. `--summary` must not be empty and is limited to 5000 bytes, which leaves room for that list. A backup is taken first. `traz restore` of that backup brings the full events back, but note that a restore replaces the whole database, so anything recorded after the compress is then only in the backup the restore itself takes first.
+
+### Backups and restoring
+traz backs up the database automatically before anything deletes events: `traz rollback`, `rewind`, `compress`, `delete` and `undo`; the MCP tools `traz_rollback`, `traz_rollup`, `traz_delete` and `traz_compress`; the REST `DELETE /events/:id`; the TUI's undo, rewind and compress; and `traz restore` itself. An operation that deletes nothing takes no backup. If the backup cannot be written (for example, the disk is full), the operation is refused and nothing is deleted.
+
+Backups are complete copies of the database, including embeddings, written to a `backups` folder next to it: `.traz/backups/` in a project (already ignored by git, like the rest of `.traz/`), or `backups/` beside the global database. traz keeps the newest 5 automatic backups. Change this with `backup_keep` in `config.toml`, where `0` turns automatic backups off.
+
+```bash
+traz backup            # take a manual backup now (never removed automatically)
+traz backup --list     # list backups, newest first, with what triggered each one
+traz restore auto-20261220T101530123Z-rollback.db   # a name from the list, or a path
+```
+
+`traz restore` shows how many events the backup holds and how many it will replace, then asks for confirmation (`--yes` skips the question; without a terminal, `--yes` is required). The current memory is backed up first, so a restore can itself be undone: the command prints the name to restore. The backup you restore from is never removed by that restore, and a restore that fails changes nothing and removes no backup. Old backups are only cleaned up after an operation succeeds. A restore replaces all memory on every branch, and it is safe while other traz processes, such as `traz mcp`, have the database open: they see the restored memory straight away. Backups written by older traz versions can be restored; the columns they lack are left empty. You can also restore another traz database file, but it should not be in use while you do: copy it from a project where no traz process is running. Backing up and restoring hold the database's write lock while they copy, so on a very large database other traz processes may briefly wait or report it busy.
+
+`traz doctor` shows the backup folder, how many backups there are, and the latest one.
 
 ### Other commands
 
 | Command | What it does |
 |---|---|
 | `traz status` | Current database and event count |
-| `traz doctor` | Checks your installation and says what to fix |
-| `traz setup <tool>` | Prints how to connect `claude`, `codex`, `agy`, `cursor`, `gemini`, `opencode` or `git` |
+| `traz checkpoint` | Mark where you are, so `traz rollback` can return to it |
+| `traz rollback` | Forget one tool's events since its own last checkpoint (see [Rollbacks](./MCP_INTEGRATION.md#rollbacks)) |
+| `traz rollup` | Fold a subagent's events into one summary (see [Rollups](./MCP_INTEGRATION.md#rollups)) |
+| `traz doctor` | Checks the database, embedding model, git hooks, Claude Code recording and backups, and says what to fix |
+| `traz setup <tool>` | Connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode` (and `gemini` for Gemini CLI on a paid plan) |
+| `traz hook` | Run by Claude Code's hooks to record its turns; you don't run it yourself |
 | `traz mcp` | The MCP server your AI tools start |
-| `traz serve` | A local REST API on port 4000 |
+| `traz serve` | A local REST API on port 4000, with a token (see [The REST API](#the-rest-api)) |
 | `traz tui` | The terminal UI |
 
 ---
@@ -133,17 +220,39 @@ These delete events for good. Run `traz export > traz-backup.json` first if you 
 traz tui
 ```
 
-| Key | Action |
-|---|---|
-| `j` / `k` or arrow keys | Move through the timeline |
-| `Enter` | Open the selected event |
-| `d` | Show the selected event's diff |
-| `/` | Filter the timeline by text |
-| `u` | Delete the selected event (asks first) |
-| `r` | Rewind to the selected event (asks first) |
-| `c` | Compress old events (asks first) |
-| `s` or `,` | Settings |
-| `q` or `Esc` | Back, or quit |
+### Reading the timeline
+Events are grouped under day headings ("Today", "Yesterday", "Mon, Dec 14") with how many events each day has. Each row shows:
+
+```
+ Today  3 events
+▍#142 ├● fix        Fix token refresh race     claude-code  main      4m ago
+ #141 ├● feat       Add SSO login page         cursor       feat/sso  14:05
+ #140 └◆ checkpoint Before auth rewrite        claude-code  main      11:30
+```
+
+- **`#142`**: the event ID, the one `traz show`, `traz diff` and `traz rewind` take.
+- **The node**: `●` an event, `◆` a checkpoint, `■` a compressed summary. Its colour is the agent that wrote it; each agent keeps its colour, and events you wrote yourself (`cli`, `git`) are plain.
+- **The type**, shortened: `fix`, `feat`, `refactor`, `decision`, `test` and so on. `revert` and `build fail` are red; `checkpoint` and `summary` are yellow.
+- **The title, the agent, the branch and the time**: minutes ago within the last hour, otherwise the time of day. Narrow terminals drop the branch, then the agent, then the type, so the title always has room.
+
+The newest 100 events are loaded first; the header says how many of the total are loaded, and moving past the last one loads the next 100. **New events appear while traz is open**: events agents, hooks or the CLI record show up within a couple of seconds, their IDs highlighted green for a few seconds and the header noting "+N new". The selected event stays selected.
+
+### Navigation
+- **`?`**: Show every key. Press `?` or `Esc` to close it.
+- **`k` / `Up Arrow`**: Move up the timeline.
+- **`j` / `Down Arrow`**: Move down the timeline.
+- **`g` / `G`** (or `Home` / `End`): Jump to the newest or the last loaded event.
+- **`PgUp` / `PgDn`**: Move ten events at a time.
+- **`q` / `Esc`**: Quit the TUI.
+
+### Actions
+- **`Enter`**: Open the Detail View to see the full reasoning, summary, and affected files for an event.
+- **`d`**: View the full source code `diff` (if the AI tool attached one).
+- **`/`**: Search by meaning and keywords. Results update as you type; `Enter` keeps them and `Esc` clears the search.
+- **`s`** (or `,`): Settings: theme, the timeline line and event IDs.
+- **`c`**: Compress old events into one summary event. The dialog says how many events from which dates will be replaced, on every branch. **`←`/`→`** change the age (1, 3, 7, 14, 30, 60, 90, 180 or 365 days; 14 to start) and **`e`** lets you write your own summary (up to 500 characters), which goes above the generated list of the compressed events; without one, the list alone is the summary. While you type, every key is text: press **`Esc`** to finish (Enter and pasted line breaks become spaces, so a pasted "yes" cannot confirm the dialog). Confirming compresses exactly the events the dialog showed. If that changes while it is open, nothing is compressed and the dialog shows the new count to confirm again. A backup is taken first.
+- **`u`**: Delete the selected event, after confirming. A backup is taken first (see [Backups and Restoring](#backups-and-restoring)).
+- **`r`**: Rewind the current git branch to the selected event, after confirming. The dialog names the branch and how many later events it will delete, and confirming deletes exactly those events. If anything on the branch changes while the dialog is open (for example an AI tool records a new event), nothing is deleted and the dialog shows the updated list to confirm again. Other branches are kept. The selected event must be on the current branch, and the rewind is refused if git cannot tell which branch that is. The TUI has no all-branches rewind; use `traz rewind <id> --all-branches`.
 
 ---
 

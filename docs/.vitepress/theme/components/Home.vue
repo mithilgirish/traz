@@ -19,7 +19,7 @@ const installs = [
   {
     id: 'cargo',
     label: 'Cargo',
-    command: 'cargo install --git https://github.com/mithilgirish/traz.git --tag v0.1.0 traz',
+    command: 'cargo install --git https://github.com/mithilgirish/traz.git --tag v0.1.1 traz',
   },
 ]
 
@@ -54,7 +54,7 @@ async function copy(text, key) {
   }
 }
 
-const tools = ['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'Gemini CLI', 'OpenCode']
+const tools = ['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'OpenCode']
 </script>
 
 <template>
@@ -187,30 +187,28 @@ const tools = ['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'Gemini CLI', 'O
         <div class="prose setup-prose">
           <h2>Set up in a minute.</h2>
           <p>
-            Run <code>traz init --hook</code> in a project. It creates the timeline, offers to add
-            traz’s rules to the files your agents read, and installs git hooks that record commits,
-            branch switches and pushes.
+            Run <code>traz init</code> in a project. It creates the timeline, installs git hooks that
+            record your commits, and finds your AI coding tools.
           </p>
           <p>
-            Then <code>traz setup &lt;tool&gt;</code> connects each AI tool. For Claude Code, Codex
-            and Antigravity it runs the command for you.
+            Say yes once and it connects each of them: the MCP server, the rules its agent reads and,
+            for Claude Code, hooks that record every turn that edits files.
           </p>
         </div>
-        <pre class="terminal" aria-label="Output of traz init --hook and traz setup claude"><code><span class="prompt">$</span> traz init --hook
-<span class="ok">✓</span> Traz initialized
-  DB:   ~/code/app/.traz/traz.db
-Auto-inject Active Sync rules into current project (.cursorrules, CLAUDE.md, etc)? [Y/n] y
-<span class="ok">✓</span> Auto-configured Active Sync rules for Cursor, Claude, OpenCode, and agy!
-<span class="dim">…</span>
-<span class="ok">✓</span> Installed post-commit hook: .git/hooks/post-commit
-<span class="ok">✓</span> Installed post-checkout hook: .git/hooks/post-checkout
-<span class="ok">✓</span> Installed pre-push hook: .git/hooks/pre-push
+        <pre class="terminal" aria-label="Output of traz init"><code><span class="prompt">$</span> traz init
+  <span class="ok">✓</span> Traz initialized
+    DB:   ~/code/app/.traz/traz.db
+  <span class="ok">✓</span> Git hooks installed in .git/hooks: commits, merges and pulls
+    (including PRs merged on GitHub), branch switches and pushes are recorded.
 
-<span class="prompt">$</span> traz setup claude
-<span class="dim">…</span>
-<span class="ok">✓</span> claude CLI detected!
-Run `claude mcp add traz -- traz mcp` automatically? [Y/n] y
-<span class="ok">✓</span> traz successfully added to claude! Restart claude to activate.</code></pre>
+  Connect traz to Claude Code, Codex, Cursor? [Y/n] y
+
+  <span class="ok">✓</span> Claude Code  MCP server added, work recording hooks added, CLAUDE.md added
+  <span class="ok">✓</span> Codex        MCP server added, AGENTS.md added
+  <span class="ok">✓</span> Cursor       MCP server added, .cursorrules added
+
+    Restart Claude Code, Codex, Cursor so they load traz.
+    Check everything any time with traz doctor.</code></pre>
       </div>
     </section>
 
@@ -222,11 +220,11 @@ Run `claude mcp add traz -- traz mcp` automatically? [Y/n] y
         <dl class="records">
           <div>
             <dt>Commits</dt>
-            <dd>Every commit with its files and diff, from the git hooks <code>traz init --hook</code> installs.</dd>
+            <dd>Every commit with its files and diff, and the commits a <code>git pull</code> brings in, so PRs merged on GitHub show up too.</dd>
           </div>
           <div>
             <dt>Agent work</dt>
-            <dd>Fixes, decisions and refactors your agents record with <code>traz_add</code>, and the checkpoints they save when a chat gets long.</dd>
+            <dd>Each Claude Code turn that edits files, with your prompt, its reply and the diff. Other agents record fixes and decisions with <code>traz_add</code>.</dd>
           </div>
           <div>
             <dt>Your notes</dt>
@@ -234,7 +232,7 @@ Run `claude mcp add traz -- traz mcp` automatically? [Y/n] y
           </div>
           <div>
             <dt>Branches</dt>
-            <dd>Branch switches and pushes, so the timeline knows where work happened.</dd>
+            <dd>Every event knows its branch, so an agent’s context covers this branch and the ones it came from, not every branch.</dd>
           </div>
         </dl>
       </div>
@@ -247,15 +245,15 @@ Run `claude mcp add traz -- traz mcp` automatically? [Y/n] y
         <div class="facts">
           <div>
             <h3>One local file</h3>
-            <p>A SQLite database in your project’s <code>.traz</code> folder. No account, no server, works offline.</p>
+            <p>A SQLite database in your project’s <code>.traz</code> folder, with secrets redacted before they’re stored. No account, no cloud, works offline.</p>
           </div>
           <div>
             <h3>Yours to take</h3>
-            <p><code>traz export</code> writes every event as JSON, and <code>traz import</code> reads it back.</p>
+            <p>Backed up before anything is deleted, and <code>traz export</code> writes every event as JSON.</p>
           </div>
           <div>
             <h3>Search that understands</h3>
-            <p>Keyword search out of the box, plus search by meaning with an optional local model.</p>
+            <p>Full-text search out of the box, plus search by meaning with an optional local model.</p>
           </div>
         </div>
       </div>
@@ -298,7 +296,7 @@ Run `claude mcp add traz -- traz mcp` automatically? [Y/n] y
             {{ copied === 'install' ? 'Copied' : 'Copy' }}
           </button>
         </div>
-        <p class="next">Then run <code>traz init --hook</code> in your project, and <code>traz setup &lt;tool&gt;</code> for each AI tool.</p>
+        <p class="next">Then run <code>traz init</code> in your project. It connects your AI tools too.</p>
         <p class="next"><a class="link" href="/QUICKSTART">Read the quickstart</a></p>
       </div>
     </section>

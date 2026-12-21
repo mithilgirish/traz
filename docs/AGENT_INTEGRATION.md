@@ -1,6 +1,6 @@
 # Agent Integration
 
-How to get the most out of traz with each AI coding tool, for traz v0.1.0. To connect a tool in the first place, see [MCP Integration](./MCP_INTEGRATION.md).
+How to get the most out of traz with each AI coding tool, for traz v0.1.1. `traz init` connects every tool it finds; [MCP Integration](./MCP_INTEGRATION.md) has the manual steps.
 
 ---
 
@@ -10,7 +10,7 @@ How to get the most out of traz with each AI coding tool, for traz v0.1.0. To co
 2. **While working.** It calls `traz_add` to record fixes, decisions and refactors, with the files involved.
 3. **When the chat gets long.** It calls `traz_checkpoint` with a summary, and you start a new chat that picks up from it.
 
-traz's MCP server sends these instructions when the tool connects. Adding them to the project's rules file as well makes them hard to miss. `traz init` offers to add them to `CLAUDE.md`, `AGENTS.md`, `.cursorrules` and `.agents/rules/traz.md`, or you can paste the block below.
+traz's MCP server sends these instructions when the tool connects, and `traz init` adds them to the rules file each tool reads, so they're hard to miss. To add them by hand, paste this block:
 
 ```markdown
 ## Engineering memory (traz)
@@ -25,56 +25,70 @@ traz's MCP server sends these instructions when the tool connects. Adding them t
 ## Claude Code
 
 ```bash
-traz setup claude     # offers to run: claude mcp add traz -- traz mcp
+traz setup claude     # or traz init for every tool
 ```
 
-Rules file: `CLAUDE.md` in the project.
+Registers traz with `claude mcp add`, adds the rules to `CLAUDE.md`, and installs hooks that record each turn that edits files: your prompt, Claude's reply, the files and their diff. Claude Code doesn't need to call `traz_add` for that work to be recorded.
 
 ## OpenAI Codex CLI
 
 ```bash
-traz setup codex      # offers to run: codex mcp add traz -- traz mcp
+traz setup codex
 ```
 
-Rules file: `AGENTS.md` in the project.
+Registers traz with `codex mcp add` and adds the rules to `AGENTS.md`.
 
 ## Antigravity
 
 ```bash
-traz setup agy        # offers to run: agy mcp add traz -- traz mcp
+traz setup agy
 ```
 
-Rules file: `AGENTS.md` in the project. Check the connection with `agy mcp list`.
+Adds traz to `~/.gemini/config/mcp_config.json`, which the `agy` CLI and the app read, and the rules to `AGENTS.md`. Check it with `agy mcp list`.
 
 ## Cursor
 
 ```bash
-traz setup cursor     # prints the config for ~/.cursor/mcp.json
+traz setup cursor
 ```
 
-Rules file: `.cursorrules` in the project. Cursor's agent reads these rules on every request, so they're the most reliable way to have it check traz first.
+Adds traz to `~/.cursor/mcp.json` and the rules to `.cursorrules`. Cursor's agent reads these rules on every request, so they're the most reliable way to have it check traz first.
 
-## Gemini CLI
+## Gemini CLI (paid plans)
+
+Google stopped serving Gemini CLI to Google AI Pro, Ultra and free users on June 18, 2026; the Antigravity CLI (`agy`) replaces it. It still works with Gemini Code Assist Standard or Enterprise and paid API keys, so `traz init` doesn't offer it, but you can still connect it:
 
 ```bash
-traz setup gemini     # prints the config for ~/.gemini/settings.json
+traz setup gemini
 ```
 
-Rules file: `GEMINI.md` in the project.
+Adds traz to `~/.gemini/settings.json` and the rules to `GEMINI.md`.
 
 ## OpenCode
 
 ```bash
-traz setup opencode   # prints the config for opencode.jsonc
+traz setup opencode
 ```
 
-Rules file: `AGENTS.md` in the project.
+Adds traz to `~/.config/opencode/opencode.jsonc` (or your existing `opencode.json`) and the rules to `AGENTS.md`.
+
+---
+
+## Subagents
+
+An agent that runs subagents can keep their work apart and tidy it up afterwards:
+
+- Pass `agent_id` to `traz_add` and `traz_checkpoint` so each subagent's events are its own.
+- `traz_rollback` with `agent_id` forgets one subagent's work since its own last checkpoint, leaving the main agent and other tools alone.
+- `traz_rollup` folds a finished subagent's events into one summary.
+
+See [Rollbacks](./MCP_INTEGRATION.md#rollbacks) and [Rollups](./MCP_INTEGRATION.md#rollups) for exactly what each one deletes.
 
 ---
 
 ## Spending fewer tokens
 
-- **Use `format: "dense"`** for `traz_recent`, `traz_context` and `traz_recap`. It returns one compact line per event instead of markdown.
+- **Use `format: "dense"`** (or `"toon"`) for `traz_recent`, `traz_context` and `traz_recap`. It returns one compact line per event instead of markdown.
 - **Read history once per session**, not every turn. When the agent needs older context for a task, `traz_context` with a `query` returns only the related events.
 - **Cap the size** with `max_tokens`, and merge repeats with `deduplicate: true`.
 - **Checkpoint and restart** instead of letting a chat grow until the model loses track. The new chat costs one `traz_recent` call to catch up.
