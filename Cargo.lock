@@ -4481,7 +4481,7 @@ dependencies = [
 
 [[package]]
 name = "traz"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -4507,7 +4507,7 @@ dependencies = [
 
 [[package]]
 name = "traz-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -4525,7 +4525,7 @@ dependencies = [
 
 [[package]]
 name = "traz-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4541,7 +4541,7 @@ dependencies = [
 
 [[package]]
 name = "traz-db"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4559,7 +4559,7 @@ dependencies = [
 
 [[package]]
 name = "traz-embeddings"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -4568,7 +4568,7 @@ dependencies = [
 
 [[package]]
 name = "traz-integrations"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4582,7 +4582,7 @@ dependencies = [
 
 [[package]]
 name = "traz-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4597,7 +4597,7 @@ dependencies = [
 
 [[package]]
 name = "traz-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
