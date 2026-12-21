@@ -7,6 +7,12 @@ use traz_core::Event;
 impl Db {
     /// Insert an event and return its auto-generated ID.
     pub async fn insert_event(&self, event: &Event) -> Result<i64> {
+        // Secrets and terminal control characters are never stored, from
+        // any source (CLI, MCP, hooks, REST, import).
+        let mut clean = event.clone();
+        traz_core::redact::sanitize_event(&mut clean);
+        let event = &clean;
+
         // Input validation
         validate_field("tool", &event.tool, MAX_FIELD_LEN)?;
         validate_field("event_type", &event.event_type, MAX_FIELD_LEN)?;

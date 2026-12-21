@@ -256,7 +256,11 @@ impl Db {
         let prefix = note.map(|n| format!("{n}\n\n")).unwrap_or_default();
         let digest = digest(tx, cutoff, doomed.len(), MAX_SUMMARY_LEN - prefix.len()).await?;
         // A safety net only: the budget above already fits.
-        let summary = truncate(&format!("{prefix}{digest}"), MAX_SUMMARY_LEN);
+        // The digest lists stored titles, which may predate redaction.
+        let summary = truncate(
+            &traz_core::redact::sanitize_text(&format!("{prefix}{digest}")),
+            MAX_SUMMARY_LEN,
+        );
 
         let backup = self.backup_before_delete("compress").await?.map(|b| b.path);
         let (deleted, _relinked) =

@@ -675,8 +675,7 @@ async fn run_command(
             match db.get_event(id).await? {
                 Some(event) => {
                     if let Some(diff) = event.diff {
-                        use std::io::IsTerminal;
-                        let use_color = std::io::stdout().is_terminal();
+                        let use_color = display::use_color();
 
                         for line in diff.lines() {
                             if use_color && line.starts_with('+') && !line.starts_with("+++") {
@@ -968,8 +967,11 @@ async fn run_command(
                     "copilot" | "github-copilot" | "vscode" => {
                         Some(".github/copilot-instructions.md")
                     }
-                    "warp" => Some("Warp.md"),
-                    _ => Some("AI_INSTRUCTIONS.md"),
+                    // Warp reads AGENTS.md (or WARP.md, in capitals).
+                    "warp" => Some("AGENTS.md"),
+                    // An unknown name (often a typo): show the generic
+                    // steps, but write nothing no tool would read.
+                    _ => None,
                 };
                 if let Some(filename) = rule_file
                     && let Ok(cwd) = std::env::current_dir()
@@ -1098,12 +1100,19 @@ async fn run_command(
 
         // ── Server commands ─────────────────────────────────────────
         Commands::Serve { port } => {
-            let app = traz_api::create_router(db);
+            let token_path = traz_api::token::token_path(&config.db_path);
+            let token = traz_api::token::load_or_create(&token_path)?;
+            let app = traz_api::create_router(db, &token);
 
             let addr = format!("127.0.0.1:{}", port);
             let listener = TcpListener::bind(&addr).await?;
 
             eprintln!("🚀 traz API server listening on http://{}", addr);
+            eprintln!(
+                "   Every request except /health needs the token in {}:",
+                token_path.display()
+            );
+            eprintln!("   Authorization: Bearer <token>");
             eprintln!("   Press Ctrl+C to stop.\n");
             axum::serve(listener, app).await?;
         }
@@ -1166,7 +1175,7 @@ async fn run_interactive() -> Result<()> {
         match selection {
             0 => {
                 let tool: String = Input::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Which tool? (claude, cursor, gemini, opencode, aider, warp)")
+                    .with_prompt("Which tool? (claude, codex, cursor, agy, opencode)")
                     .interact_text()?;
                 run_command(
                     Commands::Setup {
@@ -1334,13 +1343,7 @@ fn shell_split(input: &str) -> Vec<String> {
 }
 
 fn should_use_color() -> bool {
-    if std::env::var("NO_COLOR").is_ok() {
-        return false;
-    }
-    if std::env::var("TERM").unwrap_or_default() == "dumb" {
-        return false;
-    }
-    std::io::stdout().is_terminal()
+    display::use_color()
 }
 
 fn highlight_term(title: &str, query: &str) -> String {

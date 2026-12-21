@@ -89,6 +89,40 @@ fn is_loopback_authority(authority: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
+/// Requests must carry the API token (`Authorization: Bearer <token>`).
+/// Binding to 127.0.0.1 keeps other machines out, but not other programs
+/// or other users on this one; the token, kept in a file only its owner can
+/// read, does. `/health` is open so a client can check the server is up; it
+/// shows nothing from memory.
+async fn require_token(
+    token: Arc<str>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, StatusCode> {
+    if req.uri().path() == "/health" {
+        return Ok(next.run(req).await);
+    }
+    let presented = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    match presented {
+        Some(p) if constant_time_eq(p.as_bytes(), token.as_bytes()) => Ok(next.run(req).await),
+        _ => Err(StatusCode::UNAUTHORIZED),
+    }
+}
+
+/// Compare without stopping at the first differing byte, so the time taken
+/// does not reveal how much of a guess was right.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// Returns true only for `http://<loopback>[:port]` origins.
 fn is_loopback_origin(origin: &[u8]) -> bool {
     std::str::from_utf8(origin)
@@ -97,9 +131,11 @@ fn is_loopback_origin(origin: &[u8]) -> bool {
         .is_some_and(is_loopback_authority)
 }
 
-/// Build the traz REST API router.
-pub fn create_router(db: Arc<Db>) -> Router {
+/// Build the traz REST API router. Every route except `/health` requires
+/// `Authorization: Bearer <api_token>` (see [`crate::token`]).
+pub fn create_router(db: Arc<Db>, api_token: &str) -> Router {
     let state = AppState { db };
+    let token: Arc<str> = Arc::from(api_token);
 
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _| {
@@ -119,6 +155,9 @@ pub fn create_router(db: Arc<Db>) -> Router {
         .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
         .layer(TraceLayer::new_for_http())
         .layer(cors)
+        .route_layer(axum::middleware::from_fn(move |req, next| {
+            require_token(token.clone(), req, next)
+        }))
         .route_layer(axum::middleware::from_fn(validate_host))
         .with_state(state)
 }
@@ -404,6 +443,9 @@ mod tests {
         (Arc::new(db), unique_dir)
     }
 
+    const TEST_TOKEN: &str = "test-token-0123456789abcdef0123456789abcdef";
+    const BEARER: &str = "Bearer test-token-0123456789abcdef0123456789abcdef";
+
     fn cleanup_test_env(unique_dir: std::path::PathBuf) {
         let _ = std::fs::remove_dir_all(unique_dir);
     }
@@ -411,13 +453,14 @@ mod tests {
     #[tokio::test]
     async fn test_api_health() {
         let (db, test_dir) = setup_test_env("health").await;
-        let app = create_router(db);
+        let app = create_router(db, TEST_TOKEN);
 
         let response = app
             .oneshot(
                 Request::builder()
                     .uri("/health")
                     .header(header::HOST, "localhost:3000")
+                    .header(header::AUTHORIZATION, BEARER)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -439,7 +482,7 @@ mod tests {
     #[tokio::test]
     async fn test_api_create_and_list_events() {
         let (db, test_dir) = setup_test_env("events").await;
-        let app = create_router(db);
+        let app = create_router(db, TEST_TOKEN);
 
         // 1. Create an event
         let payload = serde_json::json!({
@@ -458,6 +501,7 @@ mod tests {
                     .method("POST")
                     .uri("/events")
                     .header(header::HOST, "localhost:3000")
+                    .header(header::AUTHORIZATION, BEARER)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(serde_json::to_vec(&payload).unwrap()))
                     .unwrap(),
@@ -479,6 +523,7 @@ mod tests {
                 Request::builder()
                     .uri("/events")
                     .header(header::HOST, "localhost:3000")
+                    .header(header::AUTHORIZATION, BEARER)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -503,7 +548,7 @@ mod tests {
     #[tokio::test]
     async fn test_api_host_validation() {
         let (db, test_dir) = setup_test_env("host_val").await;
-        let app = create_router(db);
+        let app = create_router(db, TEST_TOKEN);
 
         // Host validation should block external domains like google.com
         let response = app
@@ -553,7 +598,7 @@ mod tests {
     #[tokio::test]
     async fn test_api_stats() {
         let (db, test_dir) = setup_test_env("stats").await;
-        let app = create_router(db.clone());
+        let app = create_router(db.clone(), TEST_TOKEN);
 
         // Insert mock event
         db.insert_event(&traz_core::Event::new(
@@ -572,6 +617,7 @@ mod tests {
                 Request::builder()
                     .uri("/stats")
                     .header(header::HOST, "localhost:3000")
+                    .header(header::AUTHORIZATION, BEARER)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -594,7 +640,7 @@ mod tests {
     #[tokio::test]
     async fn test_api_delete_event() {
         let (db, test_dir) = setup_test_env("delete").await;
-        let app = create_router(db.clone());
+        let app = create_router(db.clone(), TEST_TOKEN);
 
         let id = db
             .insert_event(&traz_core::Event::new(
@@ -616,6 +662,7 @@ mod tests {
                     .method("DELETE")
                     .uri(format!("/events/{}", id))
                     .header(header::HOST, "localhost:3000")
+                    .header(header::AUTHORIZATION, BEARER)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -637,6 +684,7 @@ mod tests {
                     .method("DELETE")
                     .uri(format!("/events/{}", id))
                     .header(header::HOST, "localhost:3000")
+                    .header(header::AUTHORIZATION, BEARER)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -651,7 +699,7 @@ mod tests {
     #[tokio::test]
     async fn test_api_search_events() {
         let (db, test_dir) = setup_test_env("search").await;
-        let app = create_router(db.clone());
+        let app = create_router(db.clone(), TEST_TOKEN);
 
         db.insert_event(&traz_core::Event::new(
             "cursor".to_string(),
@@ -671,6 +719,7 @@ mod tests {
                 Request::builder()
                     .uri("/search?search=Target")
                     .header(header::HOST, "localhost:3000")
+                    .header(header::AUTHORIZATION, BEARER)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -691,6 +740,7 @@ mod tests {
                 Request::builder()
                     .uri("/search")
                     .header(header::HOST, "localhost:3000")
+                    .header(header::AUTHORIZATION, BEARER)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -705,7 +755,7 @@ mod tests {
     #[tokio::test]
     async fn test_api_create_invalid_payload() {
         let (db, test_dir) = setup_test_env("invalid_payload").await;
-        let app = create_router(db);
+        let app = create_router(db, TEST_TOKEN);
 
         // Missing required fields (e.g. type/event_type, title, tool)
         let payload = serde_json::json!({
@@ -718,6 +768,7 @@ mod tests {
                     .method("POST")
                     .uri("/events")
                     .header(header::HOST, "localhost:3000")
+                    .header(header::AUTHORIZATION, BEARER)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(serde_json::to_vec(&payload).unwrap()))
                     .unwrap(),
@@ -734,7 +785,7 @@ mod tests {
     #[tokio::test]
     async fn test_api_context_summary() {
         let (db, test_dir) = setup_test_env("context").await;
-        let app = create_router(db.clone());
+        let app = create_router(db.clone(), TEST_TOKEN);
 
         db.insert_event(&traz_core::Event::new(
             "cursor".to_string(),
@@ -752,6 +803,7 @@ mod tests {
                 Request::builder()
                     .uri("/context?limit=5")
                     .header(header::HOST, "localhost:3000")
+                    .header(header::AUTHORIZATION, BEARER)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -773,5 +825,64 @@ mod tests {
         assert_eq!(body_json["format"], "markdown");
 
         cleanup_test_env(test_dir);
+    }
+
+    async fn status_for(app: Router, uri: &str, auth: Option<&str>) -> StatusCode {
+        let mut req = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:4000");
+        if let Some(auth) = auth {
+            req = req.header(header::AUTHORIZATION, auth);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn test_api_requires_the_token_except_for_health() {
+        let (db, test_dir) = setup_test_env("token").await;
+        let app = create_router(db, TEST_TOKEN);
+        for uri in ["/events", "/search?q=x", "/timeline", "/context", "/stats"] {
+            assert_eq!(
+                status_for(app.clone(), uri, None).await,
+                StatusCode::UNAUTHORIZED,
+                "{uri}"
+            );
+            assert_eq!(
+                status_for(app.clone(), uri, Some("Bearer wrong-token")).await,
+                StatusCode::UNAUTHORIZED,
+                "{uri}"
+            );
+            // The token in another scheme, or a prefix of it, is refused.
+            assert_eq!(
+                status_for(app.clone(), uri, Some(&format!("Basic {TEST_TOKEN}"))).await,
+                StatusCode::UNAUTHORIZED,
+                "{uri}"
+            );
+            assert_eq!(
+                status_for(app.clone(), uri, Some(&BEARER[..BEARER.len() - 1])).await,
+                StatusCode::UNAUTHORIZED,
+                "{uri}"
+            );
+        }
+        assert_eq!(
+            status_for(app.clone(), "/events", Some(BEARER)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_for(app.clone(), "/health", None).await,
+            StatusCode::OK
+        );
+        cleanup_test_env(test_dir);
+    }
+
+    #[test]
+    fn constant_time_eq_compares_whole_values() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(!constant_time_eq(b"", b"a"));
     }
 }

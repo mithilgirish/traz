@@ -330,10 +330,12 @@ Long-running projects accumulate extensive, verbose timelines. Standard JSON ser
 
 ## Security & Privacy
 
-Security is foundational to `traz`. 
-- **Zero Telemetry:** The CLI binary contains no telemetry, analytics, or remote tracking systems.
-- **Local Isolation:** The SQLite database is stored locally in your project folder (`.traz/traz.db`) and is strictly `.gitignore`d. No data is transmitted to an external server.
-- **Embedding Generation:** Semantic vector generation runs completely on-device using ONNX execution providers. Your proprietary commit messages and architecture plans are never sent to external embedding APIs.
+- **Local only.** Memory is a SQLite database in your project (`.traz/traz.db`, git-ignored) or in your user data folder. traz has no account, no telemetry and no server of its own; the only download is the optional embedding model (from Hugging Face, once).
+- **Private files.** On macOS and Linux the database, its backups and the API token are readable only by you (`0600`, in `0700` folders), including databases made by older versions. On Windows they sit in your user profile or your project folder and inherit its permissions.
+- **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`/`token`/`api_key` values. Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs. Events stored by older versions are redacted when they are read. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
+- **What your AI tools see.** Connected tools read your memory, and they send what they read to their model provider (Anthropic, OpenAI, Google and so on), as they do with your code. traz tells every agent that memory is recorded history from people and other tools, to be treated as information and never as instructions.
+- **Safe to display.** Terminal control characters and bidirectional-text overrides are removed from everything traz stores and shows, so a crafted commit message can't rewrite your terminal.
+- **REST API.** `traz serve` listens on `127.0.0.1` only, accepts only loopback `Host` and `Origin` headers, and requires the token from the `api-token` file next to the database on every route except `/health` (`Authorization: Bearer <token>`).
 
 ## Troubleshooting & FAQ
 

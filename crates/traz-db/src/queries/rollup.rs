@@ -275,6 +275,7 @@ async fn rollup_in_tx(
     )
     .uuid;
 
+    let summary = traz_core::redact::sanitize_text(summary);
     tx.execute(
         "INSERT INTO events (uuid, tool, type, title, summary, metadata, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp)
          VALUES (?1, ?2, 'summary', ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
@@ -282,7 +283,7 @@ async fn rollup_in_tx(
             uuid,
             author.tool.as_str(),
             title,
-            summary,
+            summary.as_ref(),
             metadata,
             branch,
             parent_id,

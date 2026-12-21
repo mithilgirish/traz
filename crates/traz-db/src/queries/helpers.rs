@@ -28,7 +28,15 @@ pub(crate) async fn collect_events(mut rows: libsql::Rows) -> Result<Vec<Event>>
     Ok(events)
 }
 
+/// An event read from the database, made safe to show: events stored
+/// before redaction existed are redacted as they are read.
 pub(crate) fn row_to_event(row: &libsql::Row) -> Result<Event> {
+    let mut event = raw_row_to_event(row)?;
+    traz_core::redact::sanitize_event(&mut event);
+    Ok(event)
+}
+
+fn raw_row_to_event(row: &libsql::Row) -> Result<Event> {
     let id: Option<i64> = row.get(0)?;
     let uuid: String = row.get::<Option<String>>(1)?.unwrap_or_default();
     let tool: String = row.get(2)?;
