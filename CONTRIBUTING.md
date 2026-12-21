@@ -43,6 +43,16 @@ To work on `traz`, you'll need the Rust toolchain installed.
     cargo test
     ```
 
+### Benchmarks
+
+If you change search, ranking or the queries behind them, compare search latency before and after:
+
+```bash
+cargo bench -p traz-db --bench search_bench
+```
+
+The suite seeds databases of 1,000 and 10,000 events and times keyword, semantic, hybrid and branch queries, plus the `traz_context` path. Set `TRAZ_BENCH_SCALES=1000,10000,50000` to choose the sizes. The semantic benchmarks need the embedding model (`traz init --with-embeddings`) and are skipped without it, or when `TRAZ_BENCH_SKIP_SEMANTIC=1` is set. Criterion compares each run with the previous one, so run it once on `main` and once on your branch.
+
 ## Style Guidelines
 
 *   Follow standard Rust naming conventions (snake_case for functions/variables, PascalCase for types).
