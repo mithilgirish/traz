@@ -7,8 +7,10 @@
 //! later operations can tell one client's memory from another's.
 
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt;
-use traz_core::EventOwner;
+use std::sync::{Mutex, PoisonError};
+use traz_core::{EventOwner, Note};
 
 /// Environment variable that pins the client name for this server process.
 ///
@@ -44,7 +46,7 @@ pub struct ClientInfo {
 }
 
 /// State for one MCP connection.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct McpSession {
     /// Whether experimental tools are exposed.
     pub experimental: bool,
@@ -52,6 +54,9 @@ pub struct McpSession {
     client: Option<ClientInfo>,
     /// Normalized `TRAZ_CLIENT_NAME`, which takes precedence over `client`.
     client_override: Option<String>,
+    /// The internal notes whose text this client knows, each with the revision
+    /// it knows.
+    notes_read: Mutex<HashMap<i64, i64>>,
 }
 
 impl McpSession {
@@ -63,6 +68,7 @@ impl McpSession {
             experimental,
             client: None,
             client_override: client_override.and_then(normalize_client_name),
+            notes_read: Mutex::default(),
         }
     }
 
@@ -87,6 +93,24 @@ impl McpSession {
             .map(|v| v.chars().take(MAX_CLIENT_NAME_CHARS).collect());
         self.client = Some(ClientInfo { name, version });
         self.client.as_ref()
+    }
+
+    /// Remember that the client has seen `note` as it is now.
+    pub fn note_was_read(&self, note: &Note) {
+        let mut read = self
+            .notes_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        read.insert(note.id, note.revision);
+    }
+
+    /// The revision in which the client last saw the note `id`, if it did.
+    pub fn revision_read(&self, id: i64) -> Option<i64> {
+        let read = self
+            .notes_read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        read.get(&id).copied()
     }
 
     /// The name this session writes events under, if the session knows it:

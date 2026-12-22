@@ -119,6 +119,12 @@ pub fn print_interactive_help() {
         println!("  {g}compress{r} {d}--summary <text>{r}        {s} Compress old events");
 
         println!("  {line}");
+        println!("  {y}Internal notes{r}");
+        println!("  {g}note{r} {d}<text>{r}                      {s} Write a note");
+        println!("  {g}notes{r}                             {s} Open the notes page");
+        println!("  {g}notes{r} {d}list, search, done, ...{r}   {s} Read and change notes");
+
+        println!("  {line}");
         println!("  {y}System{r}");
         println!("  {g}setup{r} {d}<tool>{r}                     {s} Show integration setup steps");
         println!("  {g}doctor{r}                            {s} Troubleshoot installation");
@@ -132,7 +138,7 @@ pub fn print_interactive_help() {
         println!();
     } else {
         println!(
-            "\n  Interactive Commands\n  ──────────────────────────────────────────────────────────\n  Query:   recent, timeline, search, show, diff, context, stats, status, cuby\n  Mutate:  log, add, capture, undo, delete, rewind, compress\n  System:  setup, doctor, import, export\n  Modes:   tui, clear, /exit\n"
+            "\n  Interactive Commands\n  ──────────────────────────────────────────────────────────\n  Query:   recent, timeline, search, show, diff, context, stats, status, cuby\n  Mutate:  log, add, capture, undo, delete, rewind, compress\n  Notes:   note, notes\n  System:  setup, doctor, import, export\n  Modes:   tui, clear, /exit\n"
         );
     }
 }

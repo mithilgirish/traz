@@ -299,6 +299,20 @@ async fn handle_cuby_key(app: &mut CubyAppState, code: KeyCode) -> Result<()> {
     Ok(())
 }
 
+/// Cuby as a drawing for another page, in colours that show on both a dark and
+/// a light background.
+pub(crate) fn cuby_art<'a>(expression: &str, theme: &crate::ui::Theme) -> Vec<Line<'a>> {
+    let mut lines = get_cuby_ascii_spans(expression, theme.blue);
+    for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+        match span.style.fg {
+            Some(Color::White) => span.style.fg = Some(theme.text_main),
+            Some(Color::DarkGray) => span.style.fg = Some(theme.text_muted),
+            _ => {}
+        }
+    }
+    lines
+}
+
 fn get_cuby_ascii_spans<'a>(expression: &str, cuby_color: Color) -> Vec<Line<'a>> {
     let screen_color = Color::DarkGray;
     let eye_color = Color::White;

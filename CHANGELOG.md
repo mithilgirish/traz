@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- **Internal notes**: a place for rough notes, ideas and to-dos, apart from the timeline, that you and your AI agents can both read and write. Each has a title, text and a number to point to, such as `n3` (#76).
+  - TUI: a notes page (`traz notes`, or `Tab` in `traz tui`) with an editor that saves by itself, lists and checkboxes, search, pinned, done and deleted notes, and undo. Notes written by agents appear while it is open.
+  - CLI: `traz note <text>` writes a note, also from a pipe or in the editor. `traz notes` has `list`, `search`, `show`, `edit`, `done`, `open`, `pin`, `unpin`, `delete` and `restore`.
+  - MCP: `traz_notes` reads notes and `traz_save_note` writes them. Agents are told to use them only when asked, cannot delete a note, and cannot replace a text they have not read.
+  - Deleted notes can be brought back for 30 days. Backups hold the notes, and `traz restore` adds missing ones without replacing later changes.
 - MCP: `traz_rollback`, `traz_rollup` and `traz_compress` accept `dry_run: true`, which lists the events they would delete and deletes nothing. Deleting more than 20 events needs `confirm: true`; without it the call is refused and says what it would delete. `confirm_above` in `config.toml` changes the limit (#38).
 - MCP: `traz_search` accepts `limit`, `format` (`markdown`, `dense` or `toon`) and `max_tokens` (#12).
 - `traz context`, `traz recent --dense`, the REST `/context` route and the MCP tools `traz_recent`, `traz_context` and `traz_recap` (`dense` or `toon`) show each event's ID, which `traz show` and `traz_show` take (#12).
@@ -18,6 +23,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `traz_compress` and `traz_delete` refuse arguments they do not know, as `traz_rollback` and `traz_rollup` already did, so a misspelled `dryRun` cannot delete anything (#38).
 
 ### Fixed
+- TUI: a search result that was older than the events loaded in the list could not be opened, and `Esc` quit traz instead of clearing a search kept with `Enter` (#76).
+- TUI on Windows: pasted text was read as keys, so a paste into the timeline could run commands such as deleting an event. It now goes only where text is typed, and is ignored elsewhere. Characters typed with AltGr, such as `@` on many keyboards, were ignored in the compress summary (#76).
+- TUI: event details, settings and dialogs had white text in the light theme, too pale to read (#76).
 - `max_tokens` (`--budget` on the CLI) now counts the whole list of events, including the notice that some were left out. The notice says how many, and `toon` output, which used to drop events silently, has it too (#12).
 - A line break in a stored title, summary, file name or tag could make one event look like several in markdown and `dense` output, and `dense` output swapped the tool and the event type when the budget was small (#12).
 - A `config.toml` that sets only some settings was ignored: it needed `db_path` and `api_port`. Settings left out now keep their defaults (#38).

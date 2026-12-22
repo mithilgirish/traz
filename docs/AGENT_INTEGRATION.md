@@ -9,6 +9,7 @@ How to get the most out of traz with each AI coding tool, for traz v0.1.1. `traz
 1. **Session start.** The agent calls `traz_recent` (or `traz_recap`) and reads where things stand, including the latest checkpoint.
 2. **While working.** It calls `traz_add` to record fixes, decisions and refactors, with the files involved.
 3. **When the chat gets long.** It calls `traz_checkpoint` with a summary, and you start a new chat that picks up from it.
+4. **When you ask for it.** From v0.1.2, it notes things down with `traz_save_note` and reads your notes with `traz_notes`. You can say "note that down for later", and in another chat "do n3".
 
 traz's MCP server sends these instructions when the tool connects, and `traz init` adds them to the rules file each tool reads, so they're hard to miss. To add them by hand, paste this block:
 
@@ -18,6 +19,14 @@ traz's MCP server sends these instructions when the tool connects, and `traz ini
   If there is a checkpoint, read it: it says where we left off.
 - Record each significant fix, decision or refactor with traz_add.
 - When the conversation gets long, call traz_checkpoint, then ask me to start a new chat.
+```
+
+From v0.1.2, add this for your [internal notes](./USER_GUIDE.md#internal-notes):
+
+```markdown
+- n1, n2, ... are my internal notes. Read one with traz_notes when I point to it,
+  and write one with traz_save_note when I ask you to note something down.
+  Mark it as done when you did what it asks. Never start on one by yourself.
 ```
 
 ---

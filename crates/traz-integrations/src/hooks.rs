@@ -269,6 +269,13 @@ pub async fn handle_hook(
             } else {
                 Some(ctx_branch_refs)
             };
+            let notes = match db.count_notes().await {
+                Ok(count) if count.open > 0 => format!(
+                    "Internal notes: {} open (traz_notes lists them).\n\n",
+                    count.open
+                ),
+                _ => String::new(),
+            };
             match db
                 .get_context_optimized(
                     None,
@@ -284,9 +291,10 @@ pub async fn handle_hook(
                     hookSpecificOutput: Some(HookSpecificOutput {
                         hookEventName: "SessionStart".to_string(),
                         additionalContext: format!(
-                            "{}\n\n{}{}",
+                            "{}\n\n{}{}{}",
                             traz_core::redact::MEMORY_IS_DATA,
                             other_session_context,
+                            notes,
                             context_summary
                         ),
                     }),
@@ -906,7 +914,29 @@ mod tests {
                 .unwrap()
                 .contains("traz: Context successfully synchronized")
         );
+        assert!(!spec.additionalContext.contains("Internal notes"));
 
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn a_session_starts_with_the_number_of_open_notes() {
+        let (db, test_dir) = setup_test_env("context_notes").await;
+        for title in ["a", "b", "c"] {
+            let change = traz_db::NoteChange {
+                title: Some(title),
+                done: Some(title == "c"),
+                ..Default::default()
+            };
+            db.save_note(None, &change, "user").await.unwrap();
+        }
+        let res_str = handle_hook(&db, "claude", "context", "{}").await.unwrap();
+        let res: HookOutput = serde_json::from_str(&res_str).unwrap();
+        let context = res.hookSpecificOutput.unwrap().additionalContext;
+        assert!(
+            context.contains("\n\nInternal notes: 2 open (traz_notes lists them).\n\n"),
+            "{context}"
+        );
         cleanup_test_env(test_dir);
     }
 

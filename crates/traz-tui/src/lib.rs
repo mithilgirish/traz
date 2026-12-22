@@ -1,16 +1,22 @@
 use anyhow::Result;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crossterm::event::Event;
+use traz_core::Note;
 
 pub mod app;
 pub mod cuby_tui;
 pub mod diff;
+pub mod editor;
 pub mod input;
+pub mod notes;
+mod notes_view;
 pub mod timeline;
 pub mod ui;
 
-use app::App;
-use input::handle_input;
+use app::{App, AppMode};
 use ui::draw;
 
 /// RAII Guard that ensures raw mode is disabled and alternate screen is left on drop/panic.
@@ -42,9 +48,9 @@ impl Drop for RawModeGuard {
     }
 }
 
-/// Run the TUI timeline explorer dashboard.
+/// Run the TUI on the timeline.
 pub async fn run(db_path: PathBuf) -> Result<()> {
-    // 1. Startup Sequence: Print experimental guide to plain stdout
+    // Say what is about to open, on the plain terminal.
     println!();
     println!(
         "  \x1b[38;5;51m◆\x1b[0m \x1b[1mtraz-tui\x1b[0m \x1b[38;5;240m•\x1b[0m interactive timeline explorer \x1b[38;5;245m(v{})\x1b[0m",
@@ -55,67 +61,99 @@ pub async fn run(db_path: PathBuf) -> Result<()> {
         "  \x1b[38;5;240m├─\x1b[0m \x1b[38;5;245mnavigate:  \x1b[1mj\x1b[0m/\x1b[1mk\x1b[0m or \x1b[1m↑\x1b[0m/\x1b[1m↓\x1b[0m  │  select: \x1b[1mEnter\x1b[0m  │  settings: \x1b[1ms\x1b[0m or \x1b[1m,\x1b[0m"
     );
     println!(
-        "  \x1b[38;5;240m└─\x1b[0m \x1b[38;5;245mcommands:  \x1b[1md\x1b[0m diff      │  \x1b[1mu\x1b[0m undo     │  \x1b[1mr\x1b[0m rewind    │  \x1b[1mq\x1b[0m quit"
+        "  \x1b[38;5;240m└─\x1b[0m \x1b[38;5;245mcommands:  \x1b[1md\x1b[0m diff      │  \x1b[1mn\x1b[0m notes    │  \x1b[1mr\x1b[0m rewind    │  \x1b[1mq\x1b[0m quit"
     );
     println!();
     println!("  \x1b[38;5;208m⚡ Entering visual workspace...\x1b[0m");
     let _ = std::io::stdout().flush();
-
-    // Sleep 1800ms
-    tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
-
-    // Clear lines programmatically
+    tokio::time::sleep(Duration::from_millis(1800)).await;
     for _ in 0..8 {
         print!("\x1b[1A\x1b[2K");
     }
     let _ = std::io::stdout().flush();
 
-    // 2. Open DB directly
-    let db = traz_db::Db::open(&db_path).await?;
+    let mut app = load_app(&db_path).await?;
+    run_app(&mut app).await
+}
 
-    let custom_theme_path = db_path
+/// Run the TUI on the notes page.
+pub async fn run_notes(db_path: PathBuf) -> Result<()> {
+    let mut app = load_app(&db_path).await?;
+    app.home = AppMode::Notes;
+    app.mode = AppMode::Notes;
+    run_app(&mut app).await
+}
+
+/// Open the note editor for `note`, or for a new one. Returns the note as it
+/// was saved, or `None` if nothing was.
+pub async fn edit_note(db_path: PathBuf, note: Option<Note>) -> Result<Option<Note>> {
+    let mut app = load_app(&db_path).await?;
+    notes::open_single(&mut app, note);
+    run_app(&mut app).await?;
+    Ok(app.notes.written)
+}
+
+/// Open the database and load the newest page of events (all branches, hook
+/// events included) and the notes.
+async fn load_app(db_path: &Path) -> Result<App> {
+    let db = traz_db::Db::open(db_path).await?;
+    let theme = db_path
         .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .unwrap_or(Path::new("."))
         .join("theme.json");
-
-    // 3. Load the newest page of events (all branches, hook events included)
     let events = db.get_latest_events(timeline::PAGE_SIZE).await?;
     let total_count = db.count_events().await.unwrap_or(0);
-    let mut app = App::new(db, events, total_count, custom_theme_path);
+    let mut app = App::new(db, events, total_count, theme);
+    notes::reload(&mut app).await?;
+    Ok(app)
+}
 
-    // 4. Enter raw mode using the RAII guard
+/// Take over the terminal until the user quits.
+async fn run_app(app: &mut App) -> Result<()> {
     let _guard = RawModeGuard::new()?;
-
-    // Setup Ratatui terminal
     let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
     let mut terminal = ratatui::Terminal::new(backend)?;
 
-    // 5. Enter main event loop
+    let result = event_loop(app, &mut terminal).await;
+    // Only an error leaves a note open: keep what was written.
+    notes::keep_draft(app).await;
+    result
+}
+
+async fn event_loop(
+    app: &mut App,
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+) -> Result<()> {
     loop {
         // Periodically clear transient status message
         app.check_status_message();
-        // Pick up events agents and hooks write while traz is open. A failed
-        // check is not worth interrupting the user for; the next one retries.
+        // Pick up events and notes that agents, hooks and other commands write
+        // while traz is open. A failed check is not worth interrupting the
+        // user for; the next one retries.
         let _ = app.poll_for_changes().await;
+        notes::autosave(app).await;
 
-        terminal.draw(|f| {
-            draw(f, &mut app);
-        })?;
+        terminal.draw(|f| draw(f, app))?;
 
-        if crossterm::event::poll(std::time::Duration::from_millis(50))? {
-            match crossterm::event::read()? {
-                crossterm::event::Event::Key(key)
-                    if key.kind != crossterm::event::KeyEventKind::Release
-                        && handle_input(&mut app, key).await? =>
-                {
-                    break;
-                }
-                crossterm::event::Event::Paste(text) => input::handle_paste(&mut app, &text),
-                _ => {}
-            }
+        if input::handle_events(app, read_events()?, cfg!(windows)).await? {
+            return Ok(());
         }
     }
+}
 
-    Ok(())
+/// Everything that arrives until there is a pause: usually one key, but where
+/// pasted text comes as single keys, all of it.
+fn read_events() -> Result<Vec<Event>> {
+    /// More than a whole note, so that a paste is one step.
+    const MOST: usize = 100_000;
+    let mut events = Vec::new();
+    let mut wait = Duration::from_millis(50);
+    while events.len() < MOST && crossterm::event::poll(wait)? {
+        events.push(crossterm::event::read()?);
+        // A long paste arrives in pieces, with short gaps between them.
+        let mut keys = events.iter().rev().take(2 * input::PASTED_KEYS);
+        let pasting = keys.len() == 2 * input::PASTED_KEYS && keys.all(input::is_text_key);
+        wait = Duration::from_millis(if pasting { 20 } else { 0 });
+    }
+    Ok(events)
 }

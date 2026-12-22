@@ -11,6 +11,9 @@ pub use queries::compress::{
     MAX_COMPRESS_SUMMARY, check_compress_summary,
 };
 pub use queries::helpers::MAX_FIELD_LEN;
+pub use queries::notes::{
+    NOTE_TRASH_DAYS, NoteChange, NoteCounts, NoteError, SavedNote, note_time_left,
+};
 pub use queries::read::SearchFilters;
 pub use queries::rewind::{
     RewindError, RewindOutcome, RewindPreview, RewindScope, describe_branch,

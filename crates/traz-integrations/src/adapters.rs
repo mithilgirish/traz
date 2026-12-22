@@ -23,8 +23,13 @@ pub fn active_sync_prompt() -> &'static str {
     ### CHECKPOINT (Do this before risky operations)\n\
     - Before major refactors: call `traz_checkpoint` to mark a safe restore point.\n\
     \n\
+    ### INTERNAL NOTES (Only when the user asks)\n\
+    - `n3` is the user's internal note 3, an idea or a to-do: read it with `traz_notes`.\n\
+    - When the user wants something noted down: call `traz_save_note`.\n\
+    - Do NOT start on a note by yourself. When you did one for the user, tick it off with `done: true`.\n\
+    \n\
     ### Available MCP Tools\n\
-    `traz_recent` · `traz_search` · `traz_add` · `traz_context` · `traz_recap` · `traz_checkpoint` · `traz_show` · `traz_diff` · `traz_stats`"
+    `traz_recent` · `traz_search` · `traz_add` · `traz_context` · `traz_recap` · `traz_checkpoint` · `traz_show` · `traz_diff` · `traz_stats` · `traz_notes` · `traz_save_note`"
 }
 
 /// Returns the content of the traz skill file for AI agents.

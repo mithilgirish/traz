@@ -16,3 +16,6 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 traz-embeddings = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

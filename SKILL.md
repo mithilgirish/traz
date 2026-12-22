@@ -20,6 +20,7 @@ These apply to every agent that connects to traz, regardless of which tool is ho
 3. **Understand before restructuring.** Before modifying core logic or doing anything cross-cutting, call `traz_context` to get a synthesized view of the architecture and the decisions behind it. Acting on a partial mental model is how regressions happen.
 4. **Checkpoint before risk.** Before a large refactor, a migration, or any change that's hard to undo, call `traz_checkpoint` to mark a restore point in the timeline.
 5. **Record after substantive work.** After completing a feature, bug fix, refactor, or notable decision, call `traz_add` exactly once. Write 1–3 sentences. State what changed and why — not just what was done. Skip this for trivial or exploratory work; see "What not to log" below.
+6. **Leave internal notes to the user.** `n1`, `n2`, … are the user's internal notes: ideas, to-dos and reminders. Read one when the user points to it ("do n3"), write or change one when the user asks for it, and tick it off once you did what it asks. Never start on a note by yourself.
 
 ---
 
@@ -36,9 +37,11 @@ Use this to figure out which tool applies to the moment you're in:
 | Just finished meaningful work | `traz_add` |
 | Found a relevant past event and need full detail | `traz_show` |
 | Need to see the actual code change behind a past event | `traz_diff` |
+| User points to an internal note ("look at n3") or asks what is noted | `traz_notes` |
+| User asks you to note something down or to change a note, or you finished what a note asks | `traz_save_note` |
 | Memory layer behaving oddly, or want a sanity check | `traz_stats` |
 
-All tools except `traz_add` and `traz_checkpoint` are read-only — call them freely; there's no cost to checking first.
+All tools except `traz_add`, `traz_checkpoint` and `traz_save_note` are read-only — call them freely; there's no cost to checking first.
 
 ---
 
@@ -55,6 +58,8 @@ All tools except `traz_add` and `traz_checkpoint` are read-only — call them fr
 | `traz_show` | Full detail of a single event by ID. | After locating an event via `traz_search` or `traz_recent`. |
 | `traz_diff` | Git diff associated with a past event. | Reviewing how a past bug was actually fixed in code. |
 | `traz_stats` | Database statistics: event count, date range, type breakdown. | Diagnosing the health of the memory layer. |
+| `traz_notes` | Lists the user's internal notes, one line each, or shows a whole note by its `id`, such as `n3`. `query` and `state` (`open`, `done`, `all`) narrow the list. | When the user points to a note or asks about their notes. |
+| `traz_save_note` | Writes an internal note (`title`, `text`, `pinned`), or changes the one with this `id`: `append` adds to its text, `text` replaces it, `done` ticks it off. | Only when the user asks for it, or to tick off a note you did for the user. |
 
 ---
 
@@ -114,6 +119,16 @@ User: "Let's refactor the payment module."
 → traz_add(tool="Gemini", type="refactor", title="Refactor payment module", summary="Restructured classes...").
 ```
 
+**Working with internal notes**
+```
+User: "Note down that the login test is flaky on Windows."
+→ traz_save_note(title="Login test is flaky on Windows"), then tell the user its number.
+
+User: "Do n3."
+→ traz_notes(id="n3") to read it, then do what it says.
+→ After finishing: traz_add for the work, and traz_save_note(id="n3", done=true).
+```
+
 **Ending a session**
 ```
 → traz_recap to confirm what got captured.
@@ -154,6 +169,8 @@ traz recent                  # Show recent events
 traz search "<query>"        # Search event history
 traz add --event-type <type> --title "<title>" --summary "<text>"
 traz recap                   # Summarize today's events
+traz note "<text>"           # Write an internal note
+traz notes                   # Open the internal notes
 traz context                 # High-level project context
 traz doctor                  # Check health of the local database
 traz serve                   # Start the REST API on :4000
