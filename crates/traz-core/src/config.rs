@@ -205,7 +205,15 @@ mod tests {
     use super::*;
     use std::env;
     use std::fs;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::SystemTime;
+
+    /// Every test here reads environment variables, and some set them. Tests
+    /// run in parallel in one process, so each must hold this while it runs.
+    fn environment() -> MutexGuard<'static, ()> {
+        static ENVIRONMENT: Mutex<()> = Mutex::new(());
+        ENVIRONMENT.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     fn get_unique_temp_db_path(name: &str) -> (PathBuf, PathBuf) {
         let ts = SystemTime::now()
@@ -220,6 +228,7 @@ mod tests {
 
     #[test]
     fn test_config_default_values() {
+        let _environment = environment();
         let db_path = PathBuf::from("/tmp/traz.db");
         let config = TrazConfig::default_with_paths(db_path.clone());
         assert_eq!(config.db_path, db_path);
@@ -230,6 +239,7 @@ mod tests {
 
     #[test]
     fn test_config_env_db_override() {
+        let _environment = environment();
         let (db_path, test_dir) = get_unique_temp_db_path("env_db");
         unsafe {
             env::set_var("TRAZ_DB", &db_path);
@@ -246,6 +256,7 @@ mod tests {
 
     #[test]
     fn test_config_env_port_override() {
+        let _environment = environment();
         let (db_path, test_dir) = get_unique_temp_db_path("env_port");
         unsafe {
             env::set_var("TRAZ_PORT", "8888");
@@ -264,6 +275,7 @@ mod tests {
     /// It used to be ignored for lacking `db_path`.
     #[test]
     fn test_config_file_may_set_only_some_settings() {
+        let _environment = environment();
         let (db_path, test_dir) = get_unique_temp_db_path("partial");
         fs::write(
             test_dir.join("config.toml"),
@@ -289,6 +301,7 @@ mod tests {
 
     #[test]
     fn test_config_save_and_load() {
+        let _environment = environment();
         let (db_path, test_dir) = get_unique_temp_db_path("save_load");
 
         let mut config = TrazConfig::default_with_paths(db_path.clone());
