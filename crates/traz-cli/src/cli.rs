@@ -63,7 +63,7 @@ pub enum Commands {
         #[arg(long, default_value_t = false, conflicts_with = "tools")]
         no_tools: bool,
 
-        /// Set up the AI tools without asking first
+        /// Set up the AI tools, and bring back a lost memory, without asking
         #[arg(short, long, default_value_t = false)]
         yes: bool,
 
@@ -295,6 +295,10 @@ pub enum Commands {
     /// config.toml, 0 turns them off). Manual backups are kept until you
     /// delete them. Backups are stored in a `backups` folder next to the
     /// database.
+    ///
+    /// Every day, a safety copy of a project's memory also goes to your user
+    /// data folder, for when the project's `.traz` folder gets deleted. --list
+    /// shows those too, and `traz init` brings the latest one back.
     Backup {
         /// List the backups, newest first, instead of taking one
         #[arg(long)]

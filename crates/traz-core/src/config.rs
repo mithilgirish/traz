@@ -25,6 +25,15 @@ pub struct TrazConfig {
     /// unless it passes `confirm: true`. `0` means every such call needs it.
     #[serde(default = "default_confirm_above")]
     pub confirm_above: usize,
+    /// How many safety copies of a project's memory to keep outside of the
+    /// project, one a day. `0` turns them off.
+    #[serde(default = "default_safety_copies")]
+    pub safety_copies: usize,
+    /// Where the safety copies of all projects go: `$TRAZ_SAFETY_DIR`, or a
+    /// folder in the user's data folder. Not in `config.toml`, because that
+    /// file gets lost together with the memory.
+    #[serde(skip)]
+    pub safety_dir: Option<PathBuf>,
 }
 
 /// Port of the REST API when neither `api_port` nor `$TRAZ_PORT` is set.
@@ -37,6 +46,9 @@ pub const DEFAULT_BACKUP_KEEP: usize = 5;
 /// `confirm_above` is not set.
 pub const DEFAULT_CONFIRM_ABOVE: usize = 20;
 
+/// Safety copies kept when `safety_copies` is not set.
+pub const DEFAULT_SAFETY_COPIES: usize = 3;
+
 fn default_api_port() -> u16 {
     DEFAULT_API_PORT
 }
@@ -47,6 +59,15 @@ fn default_backup_keep() -> usize {
 
 fn default_confirm_above() -> usize {
     DEFAULT_CONFIRM_ABOVE
+}
+
+fn default_safety_copies() -> usize {
+    DEFAULT_SAFETY_COPIES
+}
+
+/// traz's folder in the user's data folder.
+fn shared_dir() -> Option<PathBuf> {
+    dirs::data_dir().map(|dir| dir.join("traz"))
 }
 
 impl TrazConfig {
@@ -78,10 +99,8 @@ impl TrazConfig {
         }
 
         // 3. Fallback to Global
-        let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        path.push("traz");
-        path.push("traz.db");
-        Self::load_or_default(path)
+        let dir = shared_dir().unwrap_or_else(|| PathBuf::from("traz"));
+        Self::load_or_default(dir.join("traz.db"))
     }
 
     fn load_or_default(db_path: PathBuf) -> Self {
@@ -119,6 +138,11 @@ impl TrazConfig {
         // Final enforcement of the resolved db_path
         config.db_path = db_path;
 
+        config.safety_dir = match std::env::var_os("TRAZ_SAFETY_DIR") {
+            Some(dir) if !dir.is_empty() => Some(dir.into()),
+            _ => shared_dir().map(|dir| dir.join("safety")),
+        };
+
         // Environment port override
         if let Ok(port_str) = std::env::var("TRAZ_PORT")
             && let Ok(p) = port_str.parse()
@@ -144,6 +168,8 @@ impl TrazConfig {
             embeddings_model_path: None,
             backup_keep: DEFAULT_BACKUP_KEEP,
             confirm_above: DEFAULT_CONFIRM_ABOVE,
+            safety_copies: DEFAULT_SAFETY_COPIES,
+            safety_dir: None,
         }
     }
 

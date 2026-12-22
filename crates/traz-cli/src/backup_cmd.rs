@@ -16,17 +16,31 @@ pub async fn run_backup(db: &Db, list: bool) -> Result<()> {
                  run `traz backup` to take one now.",
                 backup_dir_label(db)
             ));
-            return Ok(());
+        } else {
+            print_info(&format!(
+                "{} backup(s) in {}, newest first:",
+                backups.len(),
+                backup_dir_label(db)
+            ));
+            for backup in &backups {
+                println!("    {}", describe(backup));
+            }
         }
-        print_info(&format!(
-            "{} backup(s) in {}, newest first:",
-            backups.len(),
-            backup_dir_label(db)
-        ));
-        for backup in &backups {
-            println!("    {}", describe(backup));
+        let copies = db.safety_copies()?;
+        if let Some(dir) = db.safety_dir().filter(|_| !copies.is_empty()) {
+            print_info(&format!(
+                "{} safety cop{} outside the project, in {}:",
+                copies.len(),
+                if copies.len() == 1 { "y" } else { "ies" },
+                dir.display()
+            ));
+            for copy in &copies {
+                println!("    {}", describe(copy));
+            }
         }
-        println!("    Restore one with: traz restore <file name>");
+        if !backups.is_empty() || !copies.is_empty() {
+            println!("    Restore one with: traz restore <file name>");
+        }
         return Ok(());
     }
 
@@ -129,6 +143,7 @@ pub fn describe(backup: &Backup) -> String {
         (BackupKind::Automatic, Some(reason)) => format!("before {reason}"),
         (BackupKind::Automatic, None) => "automatic".to_owned(),
         (BackupKind::Manual, _) => "manual".to_owned(),
+        (BackupKind::Daily, _) => "daily".to_owned(),
     };
     format!(
         "{}  {:<16} {:>9}  {}",

@@ -6,6 +6,7 @@ mod cuby;
 mod delete_cmd;
 mod display;
 mod note_cmd;
+mod safety_cmd;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -82,7 +83,15 @@ async fn run() -> Result<()> {
 
             let db_existed = config.db_path.exists();
             let db = Arc::new(Db::open(&config.db_path).await?);
-            run_command(command, &config, db, db_existed).await?;
+            safety_cmd::warn_about_loss(&command, &config);
+            let meanwhile = safety_cmd::runs_for_hours(&command);
+            if meanwhile {
+                safety_cmd::save_meanwhile(&db);
+            }
+            run_command(command, &config, db.clone(), db_existed).await?;
+            if !meanwhile {
+                safety_cmd::save(&db).await;
+            }
         }
         None => {
             run_interactive().await?;
@@ -122,6 +131,17 @@ async fn run_command(
                 println!("  {GREEN}✓{RESET} {BOLD}Traz initialized{RESET}");
                 println!("    {DIM}DB:{RESET}   {}", config.db_path.display());
             }
+            if let Some(dir) = db.safety_dir() {
+                println!("    {DIM}Copy:{RESET} {} (every day)", dir.display());
+            }
+            let confirmation = if yes {
+                Confirmation::Given
+            } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                Confirmation::Ask(&confirm_prompt)
+            } else {
+                Confirmation::Unavailable
+            };
+            safety_cmd::offer_lost_memory(&db, confirmation).await?;
 
             if with_embeddings {
                 println!("  Downloading embedding model (all-MiniLM-L6-v2, ~90MB)...");
@@ -1029,6 +1049,7 @@ async fn run_command(
                     }
 
                     print_doctor_backups(&database);
+                    safety_cmd::print_doctor_safety(&database);
                     print_doctor_capture();
                 }
                 Err(e) => {
@@ -1109,7 +1130,15 @@ async fn run_command(
         }
 
         Commands::Mcp => {
-            traz_mcp::run_mcp_server(db).await?;
+            let lost = safety_cmd::lost_memory(config);
+            let notice = lost.map(|lost| {
+                format!(
+                    "Tell the user: {} Until then you see the memory shared by all folders \
+                     without one of their own.",
+                    safety_cmd::describe_loss(&lost)
+                )
+            });
+            traz_mcp::run_mcp_server(db, notice).await?;
         }
 
         Commands::Hook { platform, event } => {
@@ -1143,6 +1172,7 @@ async fn run_command(
 async fn run_interactive() -> Result<()> {
     let config = TrazConfig::resolve();
     let db = Arc::new(Db::open(&config.db_path).await?);
+    safety_cmd::save_meanwhile(&db);
 
     let is_first_run = db.count_events().await.unwrap_or(0) == 0;
 

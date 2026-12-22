@@ -59,7 +59,7 @@ The database is `.traz/traz.db` in your project, or a shared one in your system'
 
 Each event also records its git branch, its parent event, and which tool and subagent wrote it, which is what rollbacks, rollups and rewinds scope by. Opening a v0.1.0 database adds the new columns and index in place.
 
-Anything that deletes events first copies the database to `.traz/backups/` (the newest 5 automatic backups are kept). A restore replaces the events and merges the notes: it adds missing ones and keeps the later version of each.
+Anything that deletes events first copies the database to `.traz/backups/` (the newest 5 automatic backups are kept). A restore replaces the events and merges the notes: it adds missing ones and keeps the later version of each. From v0.1.2, a [safety copy](./USER_GUIDE.md#safety-copies) of each project's memory also goes to the user data folder every day, written with the same `VACUUM INTO` as the backups.
 
 Every event and note passes through `traz_core::redact` when it is written and when it is read: recognisable secrets are replaced with `[REDACTED]`, diffs of secrets files are dropped, and terminal control characters are removed. Doing it on write covers every source (CLI, MCP, hooks, git capture, REST, import); doing it on read covers events stored before it existed.
 

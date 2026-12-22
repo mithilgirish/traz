@@ -36,8 +36,9 @@ const MAX_LINE_LEN: usize = 10 * 1024 * 1024;
 const SEARCH_LIMIT: u64 = 10;
 const SEARCH_MAX_TOKENS: u64 = 2000;
 
-/// Run the MCP (Model Context Protocol) stdio server.
-pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
+/// Run the MCP (Model Context Protocol) stdio server. `notice` is something
+/// that the agent should know from the start.
+pub async fn run_mcp_server(db: Arc<Db>, notice: Option<String>) -> Result<()> {
     eprintln!("🚀 traz MCP server is running and listening on stdio.");
     eprintln!("   (Note: this mode is for AI clients. Press Ctrl+C to exit.)");
 
@@ -163,7 +164,7 @@ pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
                 Use traz_recap for a quick summary of what happened in the last 24h instead of reading the full timeline. \
                 n1, n2, ... are the user's internal notes, such as ideas and to-dos: read them with traz_notes, start on one only when the user asks, \
                 and write one with traz_save_note when the user wants something noted down. \
-                {}", traz_core::redact::MEMORY_IS_DATA)
+                {}{}", traz_core::redact::MEMORY_IS_DATA, notice.iter().map(|n| format!(" {n}")).collect::<String>())
                 }
                 })
             }

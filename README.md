@@ -244,6 +244,8 @@ traz backup --list     # list backups, newest first
 traz restore <backup>  # bring one back (the current state is backed up first)
 ```
 
+From v0.1.2, traz also keeps a daily [safety copy](./docs/USER_GUIDE.md#safety-copies) of each project's memory in your user data folder, because `git clean -xdf` deletes `.traz/` with everything in it. If that happens, `traz init` brings the memory back.
+
 **Backfill Embeddings:**
 Generate missing vector embeddings for older events ingested prior to vector support or during offline periods.
 ```bash
@@ -358,7 +360,7 @@ A: Ensure you have initialized Cursor at least once so the `~/.cursor` configura
 A: In headless CI environments missing certain runtime libraries, `fastembed-rs` may fail to generate embeddings. Set the `TRAZ_DISABLE_EMBEDDINGS=1` environment variable during automated testing to bypass vector generation.
 
 **Q: How do I clear my context timeline?**
-A: Take a backup first (`traz backup`), then delete the project's database: `rm -rf .traz/`. Re-run `traz init` to start fresh.
+A: Delete the project's `.traz/` folder and run `traz init` again. That removes its backups too, so copy `.traz/traz.db` somewhere else first if you may want it back. From v0.1.2, `traz init` then offers to bring back the last safety copy: answer no.
 
 ## Roadmap
 

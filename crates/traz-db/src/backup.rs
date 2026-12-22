@@ -64,6 +64,7 @@ use crate::queries::notes::{MergedNotes, merge_notes};
 const BACKUP_DIR: &str = "backups";
 const AUTO_PREFIX: &str = "auto-";
 const MANUAL_PREFIX: &str = "manual-";
+const DAILY_PREFIX: &str = "daily-";
 const EXTENSION: &str = ".db";
 const PARTIAL_SUFFIX: &str = ".partial";
 const STAGING_PREFIX: &str = ".restore-";
@@ -75,11 +76,15 @@ const SOURCE: &str = "traz_restore_src";
 /// Columns a backup's `events` table must have to be restorable.
 const REQUIRED_EVENT_COLUMNS: [&str; 5] = ["id", "tool", "type", "title", "timestamp"];
 
-/// Whether a backup was taken automatically before a delete or on request.
+/// Why a backup was taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackupKind {
+    /// Something was about to be deleted.
     Automatic,
+    /// Somebody asked for it.
     Manual,
+    /// It is a safety copy; see [`Db::save_safety_copy`].
+    Daily,
 }
 
 /// A backup file.
@@ -111,6 +116,8 @@ impl Backup {
         let stem = name.strip_suffix(EXTENSION)?;
         let (kind, rest) = if let Some(rest) = stem.strip_prefix(AUTO_PREFIX) {
             (BackupKind::Automatic, rest)
+        } else if let Some(rest) = stem.strip_prefix(DAILY_PREFIX) {
+            (BackupKind::Daily, rest)
         } else {
             (BackupKind::Manual, stem.strip_prefix(MANUAL_PREFIX)?)
         };
@@ -319,13 +326,14 @@ impl Db {
         Ok(value)
     }
 
-    /// Find a backup given as a path, or as a file name in the backup folder.
+    /// Find a backup given as a path, or as a file name in the backup folder
+    /// or among the safety copies.
     pub fn resolve_backup(&self, name_or_path: &str) -> Result<PathBuf> {
         let given = PathBuf::from(name_or_path);
         if given.is_file() {
             return Ok(given);
         }
-        if let Some(dir) = self.backup_dir() {
+        for dir in [self.backup_dir(), self.safety_dir()].into_iter().flatten() {
             let in_dir = dir.join(&given);
             if given.components().count() == 1 && in_dir.is_file() {
                 return Ok(in_dir);
@@ -548,7 +556,7 @@ impl Db {
     }
 
     /// Write a consistent snapshot of the committed database into `dir`.
-    async fn write_snapshot(
+    pub(crate) async fn write_snapshot(
         &self,
         dir: &Path,
         kind: BackupKind,
@@ -697,7 +705,7 @@ async fn table_exists(conn: &libsql::Connection, schema: &str, table: &str) -> R
 }
 
 /// Backups in `dir`, newest first.
-fn list_backups(dir: &Path) -> Result<Vec<Backup>> {
+pub(crate) fn list_backups(dir: &Path) -> Result<Vec<Backup>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -776,6 +784,7 @@ fn unique_paths(dir: &Path, kind: BackupKind, reason: Option<&str>) -> Result<(P
     let prefix = match kind {
         BackupKind::Automatic => AUTO_PREFIX,
         BackupKind::Manual => MANUAL_PREFIX,
+        BackupKind::Daily => DAILY_PREFIX,
     };
     let stamp = Utc::now().format(STAMP_FORMAT).to_string();
     let reason = match (kind, reason) {
@@ -822,7 +831,7 @@ fn unique_paths(dir: &Path, kind: BackupKind, reason: Option<&str>) -> Result<(P
 }
 
 /// `path` with `suffix` appended to its file name (`traz.db` -> `traz.db-wal`).
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
@@ -847,7 +856,7 @@ fn path_str(path: &Path) -> Result<&str> {
 
 /// Create `dir`, readable only by the owner on Unix: backups hold the same
 /// data as the database.
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)
         .with_context(|| format!("Failed to create the backup folder {}", dir.display()))?;
     #[cfg(unix)]
