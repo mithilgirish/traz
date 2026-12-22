@@ -17,6 +17,9 @@
 //! `semantic/search` minus `semantic/embed_query`. Random vectors fall below
 //! hybrid search's similarity cutoff, so `hybrid/*` measures the semantic
 //! scan but not the merging of semantic hits.
+//!
+//! A query that fails stops the run: an error comes back quickly, so timing it
+//! would look like a speedup.
 
 use criterion::{BenchmarkId, Criterion, SamplingMode, criterion_group, criterion_main};
 use std::path::Path;
@@ -28,16 +31,18 @@ use traz_db::{Db, SearchFilters};
 /// Dimensions of all-MiniLM-L6-v2, the model traz uses.
 const EMBEDDING_DIM: usize = 384;
 const DEFAULT_SCALES: &[usize] = &[1_000, 10_000];
-/// Results asked for, matching the MCP and CLI defaults.
+/// Results asked for: the default of `traz search` and of `traz_context`.
 const LIMIT: u32 = 10;
 
 const TOOLS: &[&str] = &["claude-code", "git", "cursor", "codex", "cli"];
 const TYPES: &[&str] = &[
     "commit", "bug_fix", "feature", "refactor", "decision", "debug", "test",
 ];
-const BRANCHES: &[&str] = &[
-    "main",
-    "feature/search",
+/// The branch the branch-scoped benchmarks query: an active feature branch,
+/// cut from main after three quarters of the history.
+const BENCH_BRANCH: &str = "feature/search";
+/// Feature branches with events throughout the history.
+const OTHER_BRANCHES: &[&str] = &[
     "feature/mcp-tools",
     "fix/windows-paths",
     "feature/tui",
@@ -45,8 +50,13 @@ const BRANCHES: &[&str] = &[
     "docs/site",
     "feature/embeddings",
 ];
-/// The branch the branch-scoped benchmarks query: an active feature branch.
-const BENCH_BRANCH: &str = "feature/search";
+/// Benchmark name, query, and whether the query finds anything.
+const KEYWORD_QUERIES: &[(&str, &str, bool)] = &[
+    ("one_term", "authentication", true),
+    ("two_terms", "token refresh", true),
+    ("rare_term", "#42", true),
+    ("no_match", "kubernetes", false),
+];
 const SUBJECTS: &[&str] = &[
     "authentication",
     "token refresh",
@@ -148,11 +158,13 @@ fn make_event(rng: &mut Rng, i: usize, n: usize) -> Event {
     ];
     // One event every ten minutes, ending now, oldest first.
     let timestamp = chrono::Utc::now() - chrono::Duration::minutes(10 * (n - i) as i64);
-    // Half of history on main, the rest spread over feature branches.
-    let branch = if rng.next().is_multiple_of(2) {
-        "main"
-    } else {
-        rng.pick(&BRANCHES[1..])
+    // Half of history on main, the rest on feature branches. The benchmarked
+    // branch starts late, so finding its ancestors walks through the events on
+    // main before it, as it does for a real branch.
+    let branch = match rng.next() % 4 {
+        0 | 1 => "main",
+        2 if i >= n / 4 * 3 => BENCH_BRANCH,
+        _ => rng.pick(OTHER_BRANCHES),
     };
     Event::new(
         rng.pick(TOOLS).to_string(),
@@ -237,30 +249,40 @@ fn bench_search(c: &mut Criterion) {
 
         let mut g = c.benchmark_group("keyword");
         g.sampling_mode(SamplingMode::Flat);
-        for (name, query) in [
-            ("one_term", "authentication"),
-            ("two_terms", "token refresh"),
-            ("rare_term", "#42"),
-            ("no_match", "kubernetes"),
-        ] {
+        for &(name, query, has_hits) in KEYWORD_QUERIES {
+            // A search that wrongly finds nothing is fast too. Histories below
+            // 1,000 events may not contain every term.
+            let hits = rt.block_on(db.search_events(query, &all, LIMIT)).unwrap();
+            assert!(
+                n < 1_000 || hits.is_empty() != has_hits,
+                "keyword/{name}: {} hits for {query:?} in {n} events",
+                hits.len()
+            );
             g.bench_with_input(BenchmarkId::new(name, n), &query, |b, q| {
-                b.to_async(&rt).iter(|| db.search_events(q, &all, LIMIT))
+                b.to_async(&rt)
+                    .iter(|| async { db.search_events(q, &all, LIMIT).await.unwrap() })
             });
         }
         g.bench_with_input(BenchmarkId::new("one_term_branch", n), &n, |b, _| {
-            b.to_async(&rt)
-                .iter(|| db.search_events("authentication", &branch_only, LIMIT))
+            b.to_async(&rt).iter(|| async {
+                db.search_events("authentication", &branch_only, LIMIT)
+                    .await
+                    .unwrap()
+            })
         });
         g.finish();
 
         let mut g = c.benchmark_group("branch");
         g.bench_with_input(BenchmarkId::new("recent", n), &n, |b, _| {
-            b.to_async(&rt)
-                .iter(|| db.get_recent_events_for_branch(LIMIT, BENCH_BRANCH))
+            b.to_async(&rt).iter(|| async {
+                db.get_recent_events_for_branch(LIMIT, BENCH_BRANCH)
+                    .await
+                    .unwrap()
+            })
         });
         g.bench_with_input(BenchmarkId::new("ancestors", n), &n, |b, _| {
             b.to_async(&rt)
-                .iter(|| db.get_ancestor_branches(BENCH_BRANCH))
+                .iter(|| async { db.get_ancestor_branches(BENCH_BRANCH).await.unwrap() })
         });
         g.finish();
 
@@ -268,18 +290,27 @@ fn bench_search(c: &mut Criterion) {
         g.sampling_mode(SamplingMode::Flat);
         db.config.embeddings_enabled = false;
         g.bench_with_input(BenchmarkId::new("keyword_only", n), &n, |b, _| {
-            b.to_async(&rt)
-                .iter(|| db.hybrid_search("token refresh", &all, LIMIT))
+            b.to_async(&rt).iter(|| async {
+                db.hybrid_search("token refresh", &all, LIMIT)
+                    .await
+                    .unwrap()
+            })
         });
         if semantic {
             db.config.embeddings_enabled = true;
             g.bench_with_input(BenchmarkId::new("with_semantic", n), &n, |b, _| {
-                b.to_async(&rt)
-                    .iter(|| db.hybrid_search("token refresh", &all, LIMIT))
+                b.to_async(&rt).iter(|| async {
+                    db.hybrid_search("token refresh", &all, LIMIT)
+                        .await
+                        .unwrap()
+                })
             });
             g.bench_with_input(BenchmarkId::new("with_semantic_branch", n), &n, |b, _| {
-                b.to_async(&rt)
-                    .iter(|| db.hybrid_search("token refresh", &branch_only, LIMIT))
+                b.to_async(&rt).iter(|| async {
+                    db.hybrid_search("token refresh", &branch_only, LIMIT)
+                        .await
+                        .unwrap()
+                })
             });
         }
         g.finish();
@@ -288,27 +319,43 @@ fn bench_search(c: &mut Criterion) {
             let mut g = c.benchmark_group("semantic");
             g.sampling_mode(SamplingMode::Flat);
             g.bench_with_input(BenchmarkId::new("search", n), &n, |b, _| {
-                b.to_async(&rt)
-                    .iter(|| db.semantic_search("token refresh", &all, LIMIT as usize))
+                b.to_async(&rt).iter(|| async {
+                    db.semantic_search("token refresh", &all, LIMIT as usize)
+                        .await
+                        .unwrap()
+                })
             });
             g.finish();
         }
 
-        // What the MCP traz_context tool runs for a query on a feature branch.
+        // What the MCP traz_context tool runs for a query on a feature branch,
+        // without and with embeddings. They have their own names because
+        // Criterion compares runs by name.
         let mut g = c.benchmark_group("context");
         g.sampling_mode(SamplingMode::Flat);
-        g.bench_with_input(BenchmarkId::new("rag_dense_2k", n), &n, |b, _| {
-            b.to_async(&rt).iter(|| {
-                db.get_context_optimized(
-                    Some("token refresh"),
-                    LIMIT,
-                    OutputFormat::Dense,
-                    Some(2_000),
-                    true,
-                    Some(vec![BENCH_BRANCH, "main"]),
-                )
-            })
-        });
+        for (name, embeddings) in [
+            ("rag_dense_2k_keyword_only", false),
+            ("rag_dense_2k_with_semantic", true),
+        ] {
+            if embeddings && !semantic {
+                continue;
+            }
+            db.config.embeddings_enabled = embeddings;
+            g.bench_with_input(BenchmarkId::new(name, n), &n, |b, _| {
+                b.to_async(&rt).iter(|| async {
+                    db.get_context_optimized(
+                        Some("token refresh"),
+                        LIMIT,
+                        OutputFormat::Dense,
+                        Some(2_000),
+                        true,
+                        Some(vec![BENCH_BRANCH, "main"]),
+                    )
+                    .await
+                    .unwrap()
+                })
+            });
+        }
         g.finish();
     }
 }
