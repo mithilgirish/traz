@@ -273,13 +273,17 @@ fn bench_search(c: &mut Criterion) {
         g.finish();
 
         let mut g = c.benchmark_group("branch");
-        g.bench_with_input(BenchmarkId::new("recent", n), &n, |b, _| {
-            b.to_async(&rt).iter(|| async {
-                db.get_recent_events_for_branch(LIMIT, BENCH_BRANCH)
-                    .await
-                    .unwrap()
-            })
-        });
+        // main holds half of the history, so its newest events take longest to
+        // find. Every insert on main does the same lookup for its parent.
+        for (name, branch) in [("recent", BENCH_BRANCH), ("recent_main", "main")] {
+            g.bench_with_input(BenchmarkId::new(name, n), &branch, |b, branch| {
+                b.to_async(&rt).iter(|| async {
+                    db.get_recent_events_for_branch(LIMIT, branch)
+                        .await
+                        .unwrap()
+                })
+            });
+        }
         g.bench_with_input(BenchmarkId::new("ancestors", n), &n, |b, _| {
             b.to_async(&rt)
                 .iter(|| async { db.get_ancestor_branches(BENCH_BRANCH).await.unwrap() })
