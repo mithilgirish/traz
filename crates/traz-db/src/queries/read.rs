@@ -21,7 +21,7 @@ const SEMANTIC_MIN_SIMILARITY: f32 = 0.35;
 impl Db {
     /// Get a single event by its ID.
     pub async fn get_event(&self, id: i64) -> Result<Option<Event>> {
-        let mut stmt = self.conn.prepare(
+        let stmt = self.conn.prepare(
             "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
              FROM events WHERE id = ?1",
         ).await?;
@@ -36,7 +36,7 @@ impl Db {
     /// Return the `limit` most recent events, newest first.
     pub async fn get_recent_events(&self, limit: u32) -> Result<Vec<Event>> {
         let limit = limit.min(MAX_RESULTS);
-        let mut stmt = self.conn.prepare(
+        let stmt = self.conn.prepare(
             "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
              FROM events ORDER BY timestamp DESC LIMIT ?1",
         ).await?;
@@ -49,7 +49,7 @@ impl Db {
     /// with the same timestamp come in a fixed order (newest ID first), so
     /// loading a longer list keeps the shorter one as its start.
     pub async fn get_latest_events(&self, limit: u32) -> Result<Vec<Event>> {
-        let mut stmt = self.conn.prepare(
+        let stmt = self.conn.prepare(
             "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
              FROM events ORDER BY timestamp DESC, id DESC LIMIT ?1",
         ).await?;
@@ -105,7 +105,7 @@ impl Db {
         branch_name: &str,
     ) -> Result<Vec<Event>> {
         let limit = limit.min(MAX_RESULTS);
-        let mut stmt = self.conn.prepare(
+        let stmt = self.conn.prepare(
             "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
              FROM events 
              WHERE branch_name = ?1
@@ -159,7 +159,7 @@ impl Db {
             params.push(libsql::Value::from(limit));
         }
 
-        let mut stmt = self.conn.prepare(&sql).await?;
+        let stmt = self.conn.prepare(&sql).await?;
         let rows = stmt.query(params).await?;
         collect_events(rows).await
     }
@@ -213,7 +213,7 @@ impl Db {
         }
         params.push(libsql::Value::from(limit));
 
-        let mut stmt = self.conn.prepare(&sql).await?;
+        let stmt = self.conn.prepare(&sql).await?;
         let rows = stmt.query(params).await?;
         collect_events(rows).await
     }
@@ -221,7 +221,7 @@ impl Db {
     /// Return events ordered chronologically (oldest first).
     pub async fn get_timeline(&self, limit: u32) -> Result<Vec<Event>> {
         let limit = limit.min(MAX_RESULTS);
-        let mut stmt = self.conn.prepare(
+        let stmt = self.conn.prepare(
             "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
              FROM events ORDER BY timestamp ASC LIMIT ?1",
         ).await?;
@@ -232,7 +232,7 @@ impl Db {
     /// Return every event, oldest first, with no result cap. Used by `traz export`
     /// so backups are never silently truncated at `MAX_RESULTS`.
     pub async fn get_all_events(&self) -> Result<Vec<Event>> {
-        let mut stmt = self.conn.prepare(
+        let stmt = self.conn.prepare(
             "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
              FROM events ORDER BY timestamp ASC, id ASC",
         ).await?;
@@ -242,7 +242,7 @@ impl Db {
 
     /// Get a single event by its UUID.
     pub async fn get_event_by_uuid(&self, uuid: &str) -> Result<Option<Event>> {
-        let mut stmt = self.conn.prepare(
+        let stmt = self.conn.prepare(
             "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
              FROM events WHERE uuid = ?1",
         ).await?;
@@ -257,7 +257,7 @@ impl Db {
     /// Get events for a specific session.
     pub async fn get_session_events(&self, session_id: &str, limit: u32) -> Result<Vec<Event>> {
         let limit = limit.min(MAX_RESULTS);
-        let mut stmt = self.conn.prepare(
+        let stmt = self.conn.prepare(
             "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
              FROM events WHERE session_id = ?1 ORDER BY timestamp DESC LIMIT ?2",
         ).await?;
@@ -288,7 +288,7 @@ impl Db {
             SELECT DISTINCT branch_name FROM ancestor_events WHERE branch_name IS NOT NULL;
         "#;
 
-        let mut stmt = self.conn.prepare(sql).await?;
+        let stmt = self.conn.prepare(sql).await?;
         let mut rows = stmt.query(libsql::params![branch_name]).await?;
         let mut branches = Vec::new();
 
@@ -507,7 +507,7 @@ impl Db {
 
             append_filter_predicates(&mut sql, &mut params, &mut param_idx, filters, "e");
 
-            let mut stmt = self.conn.prepare(&sql).await?;
+            let stmt = self.conn.prepare(&sql).await?;
             let mut rows = stmt.query(libsql::params_from_iter(params)).await?;
 
             while let Some(row) = rows.next().await? {
@@ -550,7 +550,7 @@ impl Db {
             placeholders
         );
 
-        let mut stmt = self.conn.prepare(&sql).await?;
+        let stmt = self.conn.prepare(&sql).await?;
         let mut rows = stmt.query(()).await?;
         let mut events_map = std::collections::HashMap::new();
 

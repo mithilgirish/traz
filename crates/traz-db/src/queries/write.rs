@@ -90,7 +90,7 @@ impl Db {
         let mut final_parent_event_id = event.parent_event_id;
         if let Some(pid) = final_parent_event_id {
             // Validate the provided parent event exists
-            let mut stmt = tx.prepare("SELECT 1 FROM events WHERE id = ?1").await?;
+            let stmt = tx.prepare("SELECT 1 FROM events WHERE id = ?1").await?;
             let mut rows = stmt.query(libsql::params![pid]).await?;
             if rows.next().await?.is_none() {
                 tx.rollback().await?;
@@ -99,7 +99,7 @@ impl Db {
         } else {
             if let Some(branch) = event.branch_name.as_deref() {
                 // Try to find the latest event on the same branch
-                let mut stmt = tx
+                let stmt = tx
                     .prepare(
                         "SELECT id FROM events WHERE branch_name = ?1 ORDER BY timestamp DESC LIMIT 1",
                     )
@@ -110,7 +110,7 @@ impl Db {
                     final_parent_event_id = row.get::<i64>(0).ok();
                 } else if branch != "main" && branch != "master" {
                     // Fallback to main branch as ancestor if this is a new branch
-                    let mut stmt_main = tx.prepare("SELECT id FROM events WHERE branch_name IN ('main', 'master') ORDER BY timestamp DESC LIMIT 1").await?;
+                    let stmt_main = tx.prepare("SELECT id FROM events WHERE branch_name IN ('main', 'master') ORDER BY timestamp DESC LIMIT 1").await?;
                     let mut rows_main = stmt_main.query(libsql::params![]).await?;
                     if let Some(row) = rows_main.next().await? {
                         final_parent_event_id = row.get::<i64>(0).ok();
@@ -118,7 +118,7 @@ impl Db {
                 }
             } else {
                 // Unbranched event, look for latest unbranched event
-                let mut stmt = tx
+                let stmt = tx
                     .prepare(
                         "SELECT id FROM events WHERE branch_name IS NULL ORDER BY timestamp DESC LIMIT 1",
                     )
@@ -255,7 +255,7 @@ impl Db {
 
         let mut missing_ids = Vec::new();
         {
-            let mut stmt = self
+            let stmt = self
                 .conn
                 .prepare(
                     "SELECT id FROM events 
@@ -282,7 +282,7 @@ impl Db {
 
             let mut batch = Vec::new();
             {
-                let mut stmt = self.conn.prepare(&sql).await?;
+                let stmt = self.conn.prepare(&sql).await?;
                 let params: Vec<libsql::Value> =
                     chunk.iter().map(|&id| libsql::Value::from(id)).collect();
                 let mut rows = stmt.query(params).await?;
