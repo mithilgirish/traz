@@ -308,6 +308,47 @@ async fn every_delete_path_backs_up_first() {
     );
 }
 
+/// Showing what would be deleted takes no backup: a few dry runs would
+/// otherwise push every useful backup out of the retention window.
+#[tokio::test]
+async fn previews_take_no_backup() {
+    let db = test_db().await;
+    let cli = EventOwner::new("cli");
+    let sub = cli.clone().with_agent(Some("sub".into()));
+    let checkpoint = db.mark_checkpoint(None, None, &cli).await.unwrap();
+    add(&db, "cli", "after").await;
+    db.mark_checkpoint(None, None, &sub).await.unwrap();
+    db.insert_event(&event("cli", "sub work").with_agent("sub".into()))
+        .await
+        .unwrap();
+
+    let rollback = db.preview_rollback(&cli, None).await.unwrap();
+    assert_eq!(rollback.event_ids().len(), 1);
+    let scope = RollupScope::Exact {
+        tool: "cli",
+        agent_id: "sub",
+    };
+    let rollup = db.preview_rollup(scope, None, &cli).await.unwrap();
+    assert_eq!(rollup.event_ids().len(), 1);
+    let rewind = db
+        .preview_rewind(checkpoint, RewindScope::Branch(None))
+        .await
+        .unwrap();
+    assert_eq!(rewind.event_ids().len(), 3);
+    db.preview_compress(0).await.unwrap();
+    assert!(db.backups().unwrap().is_empty());
+
+    // Refusing a confirmation that no longer matches takes none either.
+    add(&db, "cli", "meanwhile").await;
+    assert!(db.rollback_previewed(&rollback).await.is_err());
+    assert!(db.rewind_previewed(&rewind).await.is_err());
+    assert!(db.backups().unwrap().is_empty());
+
+    // Going ahead does.
+    db.rollup_previewed(&rollup, "done", &cli).await.unwrap();
+    assert_eq!(db.backups().unwrap().len(), 1);
+}
+
 /// A delete that removes nothing takes no backup, so it cannot push a
 /// useful backup out of the retention window.
 #[tokio::test]

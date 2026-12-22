@@ -33,6 +33,26 @@ impl Db {
         }
     }
 
+    /// The newest `max` of the events `ids` (ascending, as a preview gives
+    /// them), newest first, for showing what an operation would delete. The
+    /// second value counts the others and gives their ID range, for example
+    /// "… and 37 more (#101 to #137)".
+    ///
+    /// Events deleted since the preview are left out.
+    pub async fn newest_of(&self, ids: &[i64], max: usize) -> Result<(Vec<Event>, Option<String>)> {
+        let (others, newest) = ids.split_at(ids.len().saturating_sub(max));
+        let mut events = Vec::with_capacity(newest.len());
+        for &id in newest.iter().rev() {
+            events.extend(self.get_event(id).await?);
+        }
+        let more = match others {
+            [] => None,
+            [only] => Some(format!("… and 1 more (#{only})")),
+            [first, .., last] => Some(format!("… and {} more (#{first} to #{last})", others.len())),
+        };
+        Ok((events, more))
+    }
+
     /// Return the `limit` most recent events, newest first.
     pub async fn get_recent_events(&self, limit: u32) -> Result<Vec<Event>> {
         let limit = limit.min(MAX_RESULTS);

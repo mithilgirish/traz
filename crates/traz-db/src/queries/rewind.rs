@@ -23,14 +23,13 @@
 //! still exactly the set, so an event written while the user was reading the
 //! prompt is never deleted unseen. No lock is held in between.
 
-use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::Result;
 use libsql::Value;
 
 use crate::database::Db;
-use crate::queries::dag::{finish, relink_and_delete, select_doomed, text};
+use crate::queries::dag::{finish, relink_and_delete, select_doomed, sorted_ids, text};
 use crate::queries::helpers::{MAX_FIELD_LEN, validate_field};
 
 /// Events after the anchor on one branch, given `?1 = anchor id` and
@@ -147,7 +146,8 @@ pub enum RewindError {
     },
 }
 
-fn describe_branch(branch: Option<&str>) -> String {
+/// Where events were recorded: "on branch 'x'", or "outside a git branch".
+pub fn describe_branch(branch: Option<&str>) -> String {
     match branch {
         Some(branch) => format!("on branch '{branch}'"),
         None => "outside a git branch".to_string(),
@@ -277,12 +277,6 @@ impl Db {
         .await;
         self.finish_delete(tx, result, "rewind", None).await
     }
-}
-
-fn sorted_ids(doomed: &HashMap<i64, Option<i64>>) -> Vec<i64> {
-    let mut ids: Vec<i64> = doomed.keys().copied().collect();
-    ids.sort_unstable();
-    ids
 }
 
 /// Fail unless the anchor exists and, for a branch rewind, is on that branch.

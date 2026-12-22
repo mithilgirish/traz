@@ -69,7 +69,10 @@ A `config.toml` next to the database holds the same settings:
 api_port = 4000
 embeddings_enabled = false   # true after --with-embeddings
 backup_keep = 5               # automatic backups to keep; 0 turns them off
+confirm_above = 20            # from v0.1.2: AI tools must confirm deleting more events than this
 ```
+
+From v0.1.2 every setting is optional, and those you leave out keep their defaults. v0.1.1 ignores the file unless it sets both `db_path` (the database file) and `api_port`.
 
 ---
 
@@ -87,6 +90,8 @@ backup_keep = 5               # automatic backups to keep; 0 turns them off
 ```bash
 curl -H "Authorization: Bearer $(cat .traz/api-token)" http://127.0.0.1:4000/events
 ```
+
+`DELETE /events/<id>` deletes one event, after a backup, and answers 404 if there is no such event. No other route deletes anything, so the API has no bulk delete to preview or confirm.
 
 ---
 
@@ -159,7 +164,25 @@ traz delete 42      # delete event 42
 traz undo           # delete the latest event
 ```
 
-Both take a backup first (see [Backups and Restoring](#backups-and-restoring)). `traz export > traz.json` writes every event as JSON, and `traz import < traz.json` reads them in again.
+Both take a backup first (see [Backups and Restoring](#backups-and-restoring)).
+
+**From v0.1.2, every command that deletes events lists them and asks first**: `delete`, `undo`, `rewind`, `rollback`, `rollup` and `compress`.
+
+```console
+$ traz rollback --tool cursor
+  ℹ Rolling cursor back to checkpoint #40 on branch 'main' deletes 2 of its event(s):
+    #42 [bug_fix] Fix token refresh race (cursor, main, 4m ago)
+    #41 [note] Tried Redis sessions (cursor, main, 2h ago)
+  Delete these 2 event(s)? [y/N]
+```
+
+- `--yes` (`-y`) skips the list and the question. Without a terminal, as in a script or when an AI agent runs the command, `--yes` is required: without it, nothing is deleted and the command fails.
+- The newest 20 events are listed, and the others are counted.
+- Only those events are deleted. If the list changes before you answer, for example because an AI tool records another event, nothing is deleted and you can run the command again.
+
+AI tools connected over MCP can't answer a question, so they have a dry run and a `confirm` argument instead (see [Dry runs and confirmation](MCP_INTEGRATION.md#dry-runs-and-confirmation)).
+
+`traz export > traz.json` writes every event as JSON, and `traz import < traz.json` reads them in again.
 
 ### Rewinding a branch
 To throw away everything recorded after an event on the branch you are on:

@@ -13,7 +13,12 @@
 //! with their events through `ON DELETE CASCADE` and the full-text index
 //! through its triggers, both inside the same transaction, so a failure at any
 //! point leaves the database exactly as it was.
+//!
+//! To show what a rollback would delete first, take a [`RollbackPreview`] with
+//! [`Db::preview_rollback`] and pass it to [`Db::rollback_previewed`], which
+//! deletes exactly those events or refuses. No lock is held in between.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::Result;
@@ -21,7 +26,7 @@ use libsql::Value;
 use traz_core::EventOwner;
 
 use crate::database::Db;
-use crate::queries::dag::{count, relink_and_delete, select_doomed, text};
+use crate::queries::dag::{count, finish, relink_and_delete, select_doomed, sorted_ids, text};
 use crate::queries::helpers::{MAX_FIELD_LEN, validate_field};
 
 /// The owner's events after its checkpoint, given `?1 = tool`,
@@ -32,6 +37,32 @@ use crate::queries::helpers::{MAX_FIELD_LEN, validate_field};
 /// branch, so the owner has none after it, and other owners' rows are
 /// excluded by `tool` and `agent_id`.
 const AFTER_CHECKPOINT: &str = "tool = ?1 AND agent_id IS ?2 AND branch_name IS ?3 AND id > ?4";
+
+/// Exactly what a rollback would delete, captured so it can be shown first.
+///
+/// Pass it to [`Db::rollback_previewed`] once confirmed. That deletes these
+/// events and nothing else, or fails with [`RollbackError::SelectionChanged`]
+/// if the checkpoint or the events after it have changed since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackPreview {
+    owner: EventOwner,
+    branch: Option<String>,
+    checkpoint_id: i64,
+    /// Sorted IDs of the events that would be deleted.
+    event_ids: Vec<i64>,
+}
+
+impl RollbackPreview {
+    /// The checkpoint memory would be rolled back to.
+    pub fn checkpoint_id(&self) -> i64 {
+        self.checkpoint_id
+    }
+
+    /// IDs of the events that would be deleted, in ascending order.
+    pub fn event_ids(&self) -> &[i64] {
+        &self.event_ids
+    }
+}
 
 /// What a successful rollback did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +89,9 @@ pub enum RollbackError {
         branch: Option<String>,
         other_checkpoints: u64,
     },
+    /// The owner's latest checkpoint, or the events after it, changed after
+    /// the rollback was previewed, so it no longer deletes what was shown.
+    SelectionChanged { previewed: u64, now: u64 },
 }
 
 impl fmt::Display for RollbackError {
@@ -82,6 +116,12 @@ impl fmt::Display for RollbackError {
                 }
                 Ok(())
             }
+            RollbackError::SelectionChanged { previewed, now } => write!(
+                f,
+                "Memory changed while the rollback was waiting for confirmation ({previewed} \
+                 event(s) to delete then, {now} now); nothing was deleted. Review the new list \
+                 and confirm again"
+            ),
         }
     }
 }
@@ -103,13 +143,53 @@ impl Db {
         owner: &EventOwner,
         branch: Option<&str>,
     ) -> Result<RollbackOutcome> {
-        validate_field("tool", &owner.tool, MAX_FIELD_LEN)?;
-        if let Some(ref agent) = owner.agent_id {
-            validate_field("agent_id", agent, MAX_FIELD_LEN)?;
-        }
-        if let Some(branch) = branch {
-            validate_field("branch_name", branch, MAX_FIELD_LEN)?;
-        }
+        self.rollback(owner, branch, None).await
+    }
+
+    /// Record exactly which events [`Db::rollback_to_checkpoint`] would
+    /// delete right now, without changing anything. Fails as the rollback
+    /// itself would, for example if `owner` has no checkpoint on `branch`.
+    pub async fn preview_rollback(
+        &self,
+        owner: &EventOwner,
+        branch: Option<&str>,
+    ) -> Result<RollbackPreview> {
+        validate_target(owner, branch)?;
+        // One transaction, so the checkpoint and the events after it come
+        // from the same snapshot.
+        let _write_guard = self.write_lock.lock().await;
+        let tx = self
+            .conn
+            .transaction_with_behavior(libsql::TransactionBehavior::Deferred)
+            .await?;
+        let result = select_rollback(&tx, owner, branch).await;
+        let (checkpoint_id, doomed) = finish(tx, result, "rollback preview").await?;
+        Ok(RollbackPreview {
+            owner: owner.clone(),
+            branch: branch.map(str::to_owned),
+            checkpoint_id,
+            event_ids: sorted_ids(&doomed),
+        })
+    }
+
+    /// Perform a rollback confirmed from `preview`.
+    ///
+    /// Deletes exactly the previewed events. If the owner's latest checkpoint
+    /// or the events after it have changed since the preview, fails with
+    /// [`RollbackError::SelectionChanged`] and deletes nothing: take a new
+    /// preview and ask again.
+    pub async fn rollback_previewed(&self, preview: &RollbackPreview) -> Result<RollbackOutcome> {
+        self.rollback(&preview.owner, preview.branch.as_deref(), Some(preview))
+            .await
+    }
+
+    async fn rollback(
+        &self,
+        owner: &EventOwner,
+        branch: Option<&str>,
+        expected: Option<&RollbackPreview>,
+    ) -> Result<RollbackOutcome> {
+        validate_target(owner, branch)?;
 
         let _write_guard = self.write_lock.lock().await;
         // IMMEDIATE takes SQLite's write lock up front, so no other process
@@ -120,26 +200,49 @@ impl Db {
             .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
             .await?;
 
-        let result = rollback_in_tx(self, &tx, owner, branch).await;
+        let result = rollback_in_tx(self, &tx, owner, branch, expected).await;
         self.finish_delete(tx, result, "rollback", None).await
     }
 }
 
-async fn rollback_in_tx(
-    db: &Db,
+fn validate_target(owner: &EventOwner, branch: Option<&str>) -> Result<()> {
+    validate_field("tool", &owner.tool, MAX_FIELD_LEN)?;
+    if let Some(ref agent) = owner.agent_id {
+        validate_field("agent_id", agent, MAX_FIELD_LEN)?;
+    }
+    if let Some(branch) = branch {
+        validate_field("branch_name", branch, MAX_FIELD_LEN)?;
+    }
+    Ok(())
+}
+
+/// The parameters of [`AFTER_CHECKPOINT`].
+fn after_checkpoint(owner: &EventOwner, branch: Option<&str>, checkpoint_id: i64) -> [Value; 4] {
+    [
+        Value::from(owner.tool.as_str()),
+        text(owner.agent_id.as_deref()),
+        text(branch),
+        Value::from(checkpoint_id),
+    ]
+}
+
+/// `owner`'s latest checkpoint on `branch`, and the events after it that a
+/// rollback deletes.
+async fn select_rollback(
     tx: &libsql::Transaction,
     owner: &EventOwner,
     branch: Option<&str>,
-) -> Result<RollbackOutcome> {
-    let tool = owner.tool.as_str();
-    let agent_id = owner.agent_id.as_deref();
-
+) -> Result<(i64, HashMap<i64, Option<i64>>)> {
     let checkpoint_id: Option<i64> = {
         let mut rows = tx
             .query(
                 "SELECT id FROM events WHERE tool = ?1 AND agent_id IS ?2 AND branch_name IS ?3 \
                  AND COALESCE(is_checkpoint, 0) <> 0 ORDER BY id DESC LIMIT 1",
-                vec![Value::from(tool), text(agent_id), text(branch)],
+                vec![
+                    Value::from(owner.tool.as_str()),
+                    text(owner.agent_id.as_deref()),
+                    text(branch),
+                ],
             )
             .await?;
         match rows.next().await? {
@@ -164,17 +267,36 @@ async fn rollback_in_tx(
         .into());
     };
 
-    let params = [
-        Value::from(tool),
-        text(agent_id),
-        text(branch),
-        Value::from(checkpoint_id),
-    ];
+    let params = after_checkpoint(owner, branch, checkpoint_id);
     let doomed = select_doomed(tx, AFTER_CHECKPOINT, &params).await?;
+    Ok((checkpoint_id, doomed))
+}
+
+/// The rollback itself. With `expected`, refuses unless it returns to the
+/// previewed checkpoint and deletes exactly the previewed events.
+async fn rollback_in_tx(
+    db: &Db,
+    tx: &libsql::Transaction,
+    owner: &EventOwner,
+    branch: Option<&str>,
+    expected: Option<&RollbackPreview>,
+) -> Result<RollbackOutcome> {
+    let (checkpoint_id, doomed) = select_rollback(tx, owner, branch).await?;
+    if let Some(expected) = expected {
+        let selected = sorted_ids(&doomed);
+        if checkpoint_id != expected.checkpoint_id || selected != expected.event_ids {
+            return Err(RollbackError::SelectionChanged {
+                previewed: expected.event_ids.len() as u64,
+                now: selected.len() as u64,
+            }
+            .into());
+        }
+    }
     let (deleted_events, relinked_events) = if doomed.is_empty() {
         (0, 0)
     } else {
         db.backup_before_delete("rollback").await?;
+        let params = after_checkpoint(owner, branch, checkpoint_id);
         relink_and_delete(tx, &doomed, AFTER_CHECKPOINT, &params).await?
     };
 

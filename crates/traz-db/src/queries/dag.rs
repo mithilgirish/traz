@@ -34,6 +34,14 @@ pub(crate) async fn select_doomed(
     Ok(doomed)
 }
 
+/// The IDs of `doomed`, ascending. A preview records them, and the operation
+/// confirmed from it compares them with what it is about to delete.
+pub(crate) fn sorted_ids(doomed: &HashMap<i64, Option<i64>>) -> Vec<i64> {
+    let mut ids: Vec<i64> = doomed.keys().copied().collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Re-link every surviving child of a doomed event to its nearest surviving
 /// ancestor (or to no parent), then delete the doomed events and their
 /// embeddings.

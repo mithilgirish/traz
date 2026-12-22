@@ -1,17 +1,19 @@
 mod backup_cmd;
 mod banner;
 mod cli;
+mod confirm;
 mod cuby;
+mod delete_cmd;
 mod display;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use cli::{Cli, Commands};
+use confirm::Confirmation;
 use display::{
     print_context, print_empty, print_event_detail, print_events, print_events_json, print_header,
-    print_info, print_success, print_warning,
+    print_success, print_warning,
 };
-use std::io::IsTerminal;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use traz_core::{Event, TrazConfig};
@@ -513,54 +515,23 @@ async fn run_command(
             );
         }
 
-        Commands::Delete { id } => {
-            if db.delete_event(id).await? {
-                print_success(&format!("Event #{} deleted.", id));
-            } else {
-                print_empty(&format!("Event #{} not found.", id));
-            }
+        Commands::Delete { id, yes } => {
+            delete_cmd::run_delete(&db, id, Confirmation::from_yes(yes)).await?;
         }
 
-        Commands::Undo => {
-            if let Some(id) = db.get_last_event_id().await? {
-                let event = db.get_event(id).await?;
-                if db.delete_event(id).await? {
-                    if let Some(e) = event {
-                        print_success(&format!(
-                            "Undone event #{}: \"{}\" [{}]",
-                            id, e.title, e.tool
-                        ));
-                    } else {
-                        print_success(&format!("Undone event #{}.", id));
-                    }
-                }
-            } else {
-                print_empty("No events to undo.");
-            }
+        Commands::Undo { yes } => {
+            delete_cmd::run_undo(&db, Confirmation::from_yes(yes)).await?;
         }
 
-        Commands::Compress { days, summary } => {
-            let outcome = db.compress_events(days, &summary).await?;
-            match outcome.epoch_event_id {
-                Some(epoch) => print_success(&format!(
-                    "Compressed {} events older than {} days into epoch event #{}. {}",
-                    outcome.compressed_events,
-                    days,
-                    epoch,
-                    if outcome.backup.is_some() {
-                        "A backup was taken first (`traz restore` undoes this)."
-                    } else {
-                        "Automatic backups are off, so no backup was taken."
-                    }
-                )),
-                None => print_info(&format!(
-                    "No events older than {} days found. Nothing was compressed.",
-                    days
-                )),
-            }
+        Commands::Compress { days, summary, yes } => {
+            delete_cmd::run_compress(&db, days, &summary, Confirmation::from_yes(yes)).await?;
         }
 
-        Commands::Rewind { id, all_branches } => {
+        Commands::Rewind {
+            id,
+            all_branches,
+            yes,
+        } => {
             // Detect the branch only when the rewind is limited to it, so
             // `--all-branches` still works where git is broken.
             let branch = if all_branches {
@@ -573,8 +544,7 @@ async fn run_command(
             } else {
                 traz_db::RewindScope::Branch(branch.as_deref())
             };
-            let outcome = db.rewind_to(id, scope).await?;
-            print_rewind_outcome(&outcome, scope);
+            delete_cmd::run_rewind(&db, id, scope, Confirmation::from_yes(yes)).await?;
         }
 
         Commands::Backup { list } => {
@@ -582,15 +552,7 @@ async fn run_command(
         }
 
         Commands::Restore { backup, yes } => {
-            let ask = |prompt: &str| confirm_default_no(prompt);
-            let confirmation = if yes {
-                backup_cmd::Confirmation::Given
-            } else if std::io::stdin().is_terminal() {
-                backup_cmd::Confirmation::Ask(&ask)
-            } else {
-                backup_cmd::Confirmation::Unavailable
-            };
-            backup_cmd::run_restore(&db, &backup, confirmation).await?;
+            backup_cmd::run_restore(&db, &backup, Confirmation::from_yes(yes)).await?;
         }
 
         Commands::Checkpoint {
@@ -605,56 +567,39 @@ async fn run_command(
                 .await?;
             print_success(&format!(
                 "Memory checkpoint created {} by {} (Event #{})",
-                branch_label(branch.as_deref()),
+                traz_db::describe_branch(branch.as_deref()),
                 owner,
                 id
             ));
         }
 
-        Commands::Rollback { tool, agent_id } => {
+        Commands::Rollback {
+            tool,
+            agent_id,
+            yes,
+        } => {
             let owner = cli_owner(&tool, agent_id)?;
             let branch = traz_integrations::git::branch_for_deletion()?;
-            let outcome = db.rollback_to_checkpoint(&owner, branch.as_deref()).await?;
-            if outcome.deleted_events > 0 {
-                print_success(&format!(
-                    "Rolled back {} to checkpoint #{} {}. Deleted {} of its events; \
-                     other tools' and agents' events were kept.",
-                    owner,
-                    outcome.checkpoint_id,
-                    branch_label(branch.as_deref()),
-                    outcome.deleted_events
-                ));
-            } else {
-                print_info(&format!(
-                    "{} is already at checkpoint #{} {}. Nothing was deleted.",
-                    owner,
-                    outcome.checkpoint_id,
-                    branch_label(branch.as_deref())
-                ));
-            }
+            let confirmation = Confirmation::from_yes(yes);
+            delete_cmd::run_rollback(&db, &owner, branch.as_deref(), confirmation).await?;
         }
 
         Commands::Rollup {
             agent_id,
             summary,
             target_tool,
+            yes,
         } => {
             let branch = traz_integrations::git::branch_for_deletion()?;
-            let outcome = run_rollup(
+            delete_cmd::run_rollup(
                 &db,
                 &agent_id,
                 target_tool.as_deref(),
                 &summary,
                 branch.as_deref(),
+                Confirmation::from_yes(yes),
             )
             .await?;
-            print_success(&format!(
-                "Rolled up {} events of '{}/{}' into summary event #{} (checkpoints kept).",
-                outcome.rolled_up_events,
-                outcome.rolled_up_tool,
-                agent_id,
-                outcome.summary_event_id
-            ));
         }
 
         Commands::Show { id, json } => match db.get_event(id).await? {
@@ -1524,16 +1469,6 @@ fn print_doctor_backups(db: &Db) {
     }
 }
 
-/// Ask a yes/no question that defaults to no, for destructive actions.
-fn confirm_default_no(prompt_msg: &str) -> bool {
-    use std::io::Write;
-    print!("{} [y/N] ", prompt_msg);
-    std::io::stdout().flush().ok();
-    let mut response = String::new();
-    std::io::stdin().read_line(&mut response).ok();
-    matches!(response.trim().to_lowercase().as_str(), "y" | "yes")
-}
-
 /// Helper to prompt the user for a Yes/No confirmation interactively.
 /// Set up each of `tools` and print one line per tool saying what was
 /// done, with any step it could not do and what to do instead.
@@ -1631,8 +1566,6 @@ pub async fn do_import(db: &traz_db::Db, input: &str) -> anyhow::Result<(usize, 
     Ok((imported, skipped))
 }
 
-/// Run `traz rollup`: roll up `agent_id` of `target_tool` (or of the only
-/// tool that has events for it) on `branch`, with the summary owned by `cli`.
 /// The owner given by `--tool` and `--agent-id`.
 fn cli_owner(tool: &str, agent_id: Option<String>) -> Result<traz_core::EventOwner> {
     let tool = tool.trim();
@@ -1640,64 +1573,6 @@ fn cli_owner(tool: &str, agent_id: Option<String>) -> Result<traz_core::EventOwn
         anyhow::bail!("--tool must not be empty");
     }
     Ok(traz_core::EventOwner::new(tool).with_agent(agent_id))
-}
-
-/// Where a rewind applied: a branch label, or every branch.
-fn rewind_scope_label(scope: traz_db::RewindScope<'_>) -> String {
-    match scope {
-        traz_db::RewindScope::Branch(branch) => branch_label(branch),
-        traz_db::RewindScope::AllBranches => "on every branch".to_string(),
-    }
-}
-
-fn print_rewind_outcome(outcome: &traz_db::RewindOutcome, scope: traz_db::RewindScope<'_>) {
-    let label = rewind_scope_label(scope);
-    let kept = match scope {
-        traz_db::RewindScope::Branch(_) => " Events on other branches were kept.",
-        traz_db::RewindScope::AllBranches => "",
-    };
-    if outcome.deleted_events > 0 {
-        print_success(&format!(
-            "Rewound to event #{} {}. Deleted {} later event(s).{}",
-            outcome.anchor_id, label, outcome.deleted_events, kept
-        ));
-    } else {
-        print_info(&format!(
-            "Already at event #{} {}. Nothing was deleted.",
-            outcome.anchor_id, label
-        ));
-    }
-}
-
-/// "on branch 'x'", or a note that there is no git branch.
-fn branch_label(branch: Option<&str>) -> String {
-    match branch {
-        Some(branch) => format!("on branch '{branch}'"),
-        None => "outside a git branch".to_string(),
-    }
-}
-
-async fn run_rollup(
-    db: &Db,
-    agent_id: &str,
-    target_tool: Option<&str>,
-    summary: &str,
-    branch: Option<&str>,
-) -> Result<traz_db::RollupOutcome> {
-    let scope = match target_tool.map(str::trim) {
-        Some("") => anyhow::bail!("--target-tool must not be empty"),
-        Some(tool) => traz_db::RollupScope::Exact { tool, agent_id },
-        None => traz_db::RollupScope::UniqueTool { agent_id },
-    };
-    let author = traz_core::EventOwner::new(CLI_TOOL);
-    db.rollup_agent_memory(scope, branch, summary, &author)
-        .await
-        .map_err(|e| match e.downcast_ref::<traz_db::RollupError>() {
-            Some(traz_db::RollupError::AmbiguousTarget { .. }) => {
-                e.context("Pass --target-tool <tool> to choose which tool's subagent to roll up")
-            }
-            _ => e,
-        })
 }
 
 #[cfg(test)]
@@ -1769,7 +1644,7 @@ mod tests {
     fn test_rollback_owner_defaults_to_cli() {
         let cli = Cli::try_parse_from(["traz", "rollback"]).unwrap();
         match cli.command {
-            Some(Commands::Rollback { tool, agent_id }) => {
+            Some(Commands::Rollback { tool, agent_id, .. }) => {
                 assert_eq!(tool, CLI_TOOL);
                 assert_eq!(agent_id, None);
             }
@@ -1789,7 +1664,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Some(Commands::Rollback { tool, agent_id }) => {
+            Some(Commands::Rollback { tool, agent_id, .. }) => {
                 assert_eq!(tool, "claude-code");
                 assert_eq!(agent_id.as_deref(), Some("planner"));
             }
@@ -1844,7 +1719,9 @@ mod tests {
             .unwrap()
             .command
         {
-            Some(Commands::Rewind { id, all_branches }) => {
+            Some(Commands::Rewind {
+                id, all_branches, ..
+            }) => {
                 assert_eq!(id, 7);
                 assert!(!all_branches);
             }
@@ -1860,118 +1737,31 @@ mod tests {
     }
 
     #[test]
-    fn test_rewind_scope_labels() {
-        use traz_db::RewindScope;
-        assert_eq!(
-            rewind_scope_label(RewindScope::Branch(Some("feature-a"))),
-            "on branch 'feature-a'"
-        );
-        assert_eq!(
-            rewind_scope_label(RewindScope::Branch(None)),
-            branch_label(None)
-        );
-        assert_eq!(
-            rewind_scope_label(RewindScope::AllBranches),
-            "on every branch"
-        );
-    }
-
-    async fn rollup_db() -> (tempfile::TempDir, Db) {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&temp_dir.path().join("traz.db")).await.unwrap();
-        for tool in ["cursor", "claude-code"] {
-            let e = Event::new(
-                tool.into(),
-                "note".into(),
-                format!("{tool} sub"),
-                None,
-                None,
-                None,
-            )
-            .with_branch(Some("main".into()))
-            .with_agent("planner".into());
-            db.insert_event(&e).await.unwrap();
+    fn test_commands_that_delete_take_yes() {
+        for command in [
+            vec!["delete", "7"],
+            vec!["undo"],
+            vec!["rewind", "7"],
+            vec!["rollback"],
+            vec!["rollup", "-a", "planner", "-s", "done"],
+            vec!["compress", "-s", "done"],
+        ] {
+            for (flag, expected) in [(None, false), (Some("--yes"), true), (Some("-y"), true)] {
+                let arguments = ["traz"].into_iter().chain(command.clone()).chain(flag);
+                let given = match Cli::try_parse_from(arguments).unwrap().command {
+                    Some(
+                        Commands::Delete { yes, .. }
+                        | Commands::Undo { yes }
+                        | Commands::Rewind { yes, .. }
+                        | Commands::Rollback { yes, .. }
+                        | Commands::Rollup { yes, .. }
+                        | Commands::Compress { yes, .. },
+                    ) => yes,
+                    _ => panic!("parsed as another command: {command:?}"),
+                };
+                assert_eq!(given, expected, "{command:?} {flag:?}");
+            }
         }
-        (temp_dir, db)
-    }
-
-    #[tokio::test]
-    async fn test_rollup_targets_another_tool_and_is_owned_by_cli() {
-        let (_dir, db) = rollup_db().await;
-        let out = run_rollup(
-            &db,
-            "planner",
-            Some(" cursor "),
-            "Cursor planner done",
-            Some("main"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(out.rolled_up_tool, "cursor");
-        assert_eq!(out.rolled_up_events, 1);
-
-        let summary = db.get_event(out.summary_event_id).await.unwrap().unwrap();
-        assert_eq!(summary.tool, CLI_TOOL);
-        assert_eq!(summary.metadata.unwrap()["rolled_up_tool"], "cursor");
-        let titles: Vec<String> = db
-            .get_all_events()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|e| e.title)
-            .collect();
-        assert!(titles.contains(&"claude-code sub".to_string()));
-        assert!(!titles.contains(&"cursor sub".to_string()));
-    }
-
-    #[tokio::test]
-    async fn test_rollup_ambiguous_target_asks_for_target_tool() {
-        let (_dir, db) = rollup_db().await;
-        let err = run_rollup(&db, "planner", None, "s", Some("main"))
-            .await
-            .unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("--target-tool"), "{msg}");
-        assert!(
-            msg.contains("claude-code") && msg.contains("cursor"),
-            "{msg}"
-        );
-        assert!(matches!(
-            err.downcast_ref::<traz_db::RollupError>(),
-            Some(traz_db::RollupError::AmbiguousTarget { .. })
-        ));
-        assert_eq!(
-            db.get_all_events().await.unwrap().len(),
-            2,
-            "nothing deleted"
-        );
-
-        assert!(
-            run_rollup(&db, "planner", Some("  "), "s", Some("main"))
-                .await
-                .is_err()
-        );
-        assert_eq!(db.get_all_events().await.unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn test_rollup_infers_the_only_matching_tool() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&temp_dir.path().join("traz.db")).await.unwrap();
-        let e = Event::new(
-            "cursor".into(),
-            "note".into(),
-            "only".into(),
-            None,
-            None,
-            None,
-        )
-        .with_agent("planner".into());
-        db.insert_event(&e).await.unwrap();
-
-        // Outside git (no branch) the rollup matches only events with no branch.
-        let out = run_rollup(&db, "planner", None, "s", None).await.unwrap();
-        assert_eq!(out.rolled_up_tool, "cursor");
     }
 
     #[test]

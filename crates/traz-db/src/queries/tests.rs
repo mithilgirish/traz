@@ -21,6 +21,7 @@ mod tests {
                 embeddings_enabled,
                 embeddings_model_path: None,
                 backup_keep: traz_core::config::DEFAULT_BACKUP_KEEP,
+                confirm_above: traz_core::config::DEFAULT_CONFIRM_ABOVE,
             },
             write_lock: tokio::sync::Mutex::new(()),
             pending_backup: std::sync::Mutex::new(None),
@@ -934,6 +935,107 @@ mod tests {
             }
         }
 
+        #[tokio::test]
+        async fn preview_lists_exactly_what_the_rollup_deletes() {
+            let db = test_db().await;
+            let a = note(&db, "claude-code", "planner", MAIN, "step 1").await;
+            checkpoint(&db, "claude-code", "planner", MAIN, "cp").await;
+            let b = note(&db, "claude-code", "planner", MAIN, "step 2").await;
+            note(&db, "claude-code", "coder", MAIN, "coder work").await;
+            note(&db, "claude-code", "planner", None, "outside git").await;
+            let before = titles(&db).await;
+
+            let author = EventOwner::new("cli");
+            for scope in [
+                exact("claude-code", "planner"),
+                RollupScope::UniqueTool {
+                    agent_id: "planner",
+                },
+            ] {
+                let preview = db.preview_rollup(scope, MAIN, &author).await.unwrap();
+                assert_eq!(preview.tool(), "claude-code");
+                assert_eq!(preview.event_ids(), &[a, b]);
+            }
+            assert_eq!(titles(&db).await, before, "previewing deletes nothing");
+            assert!(db.conn.is_autocommit(), "transaction left open");
+
+            // The confirmed rollup stays with the tool that was shown, even
+            // if another tool has used the same agent ID since.
+            let scope = RollupScope::UniqueTool {
+                agent_id: "planner",
+            };
+            let preview = db.preview_rollup(scope, MAIN, &author).await.unwrap();
+            note(&db, "cursor", "planner", MAIN, "cursor's planner").await;
+            let out = db
+                .rollup_previewed(&preview, "Planned", &author)
+                .await
+                .unwrap();
+            assert_eq!(out.rolled_up_tool, "claude-code");
+            assert_eq!(out.rolled_up_events, 2);
+            let left = titles(&db).await;
+            assert!(!left.contains("step 1") && !left.contains("step 2"));
+            for kept in ["cp", "coder work", "outside git", "cursor's planner"] {
+                assert!(left.contains(kept), "{kept}: {left:?}");
+            }
+            assert_no_dangling_parents(&db).await;
+        }
+
+        #[tokio::test]
+        async fn confirmed_rollup_refuses_if_the_events_changed_since_the_preview() {
+            let db = test_db().await;
+            let author = EventOwner::new("cli");
+            let scope = exact("claude-code", "planner");
+            let shown = note(&db, "claude-code", "planner", MAIN, "shown").await;
+
+            let preview = db.preview_rollup(scope, MAIN, &author).await.unwrap();
+            assert!(db.delete_event(shown).await.unwrap());
+            note(&db, "claude-code", "planner", MAIN, "replacement").await;
+            let err = db
+                .rollup_previewed(&preview, "Planned", &author)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("nothing was deleted"), "{err}");
+            assert_eq!(
+                rollup_error(err),
+                RollupError::SelectionChanged {
+                    previewed: 1,
+                    now: 1
+                }
+            );
+            // No summary was written either.
+            assert_eq!(titles(&db).await, HashSet::from(["replacement".into()]));
+            assert!(db.conn.is_autocommit(), "transaction left open");
+        }
+
+        #[tokio::test]
+        async fn preview_fails_as_the_rollup_would() {
+            let db = test_db().await;
+            note(&db, "claude-code", "planner", MAIN, "a").await;
+            note(&db, "cursor", "planner", MAIN, "b").await;
+            checkpoint(&db, "cursor", "coder", MAIN, "only a checkpoint").await;
+            let itself = EventOwner::new("cursor").with_agent(Some("planner".into()));
+
+            for (scope, author) in [
+                (
+                    RollupScope::UniqueTool {
+                        agent_id: "planner",
+                    },
+                    EventOwner::new("cli"),
+                ),
+                (exact("cursor", "coder"), EventOwner::new("cli")),
+                (exact("cursor", "nobody"), EventOwner::new("cli")),
+                (exact("cursor", "planner"), itself),
+            ] {
+                let previewed = db.preview_rollup(scope, MAIN, &author).await.unwrap_err();
+                let performed = db
+                    .rollup_agent_memory(scope, MAIN, "s", &author)
+                    .await
+                    .unwrap_err();
+                assert_eq!(rollup_error(previewed), rollup_error(performed));
+            }
+            assert_eq!(titles(&db).await.len(), 3);
+        }
+
         // 1, 14, 15, 16
         #[tokio::test]
         async fn same_agent_id_under_two_tools_only_target_tool_is_removed() {
@@ -1686,6 +1788,129 @@ mod tests {
             let t = titles(&db).await;
             assert_eq!(t, HashSet::from(["before".into(), "cp".into()]));
             assert_no_dangling_parents(&db).await;
+        }
+
+        #[tokio::test]
+        async fn preview_lists_exactly_what_the_rollback_deletes() {
+            let db = test_db().await;
+            note(&db, "claude-code", None, MAIN, "before").await;
+            let cp = checkpoint(&db, "claude-code", None, MAIN, "cp").await;
+            let a = note(&db, "claude-code", None, MAIN, "wrong 1").await;
+            note(&db, "cursor", None, MAIN, "cursor work").await;
+            note(&db, "claude-code", Some("planner"), MAIN, "planner work").await;
+            note(&db, "claude-code", None, Some("feature"), "feature work").await;
+            let b = note(&db, "claude-code", None, MAIN, "wrong 2").await;
+            let before = snapshot(&db).await;
+
+            let me = owner("claude-code", None);
+            let preview = db.preview_rollback(&me, MAIN).await.unwrap();
+            assert_eq!(preview.checkpoint_id(), cp);
+            assert_eq!(preview.event_ids(), &[a, b]);
+            assert_eq!(snapshot(&db).await, before, "previewing deletes nothing");
+            assert!(db.conn.is_autocommit(), "transaction left open");
+
+            // Other owners and branches carrying on does not change it.
+            note(&db, "cursor", None, MAIN, "cursor meanwhile").await;
+            note(&db, "claude-code", None, None, "outside meanwhile").await;
+            let out = db.rollback_previewed(&preview).await.unwrap();
+            assert_eq!((out.checkpoint_id, out.deleted_events), (cp, 2));
+            let left = titles(&db).await;
+            assert_eq!(left.len(), before.len(), "two added, two deleted");
+            assert!(!left.contains("wrong 1") && !left.contains("wrong 2"));
+            assert_no_dangling_parents(&db).await;
+        }
+
+        #[tokio::test]
+        async fn confirmed_rollback_refuses_if_the_events_changed_since_the_preview() {
+            let db = test_db().await;
+            let me = owner("claude-code", None);
+            checkpoint(&db, "claude-code", None, MAIN, "cp").await;
+            let shown = note(&db, "claude-code", None, MAIN, "shown").await;
+
+            // One more event than was shown.
+            let preview = db.preview_rollback(&me, MAIN).await.unwrap();
+            note(&db, "claude-code", None, MAIN, "meanwhile").await;
+            let before = snapshot(&db).await;
+            let err = db.rollback_previewed(&preview).await.unwrap_err();
+            assert!(err.to_string().contains("nothing was deleted"), "{err}");
+            assert_eq!(
+                rollback_error(err),
+                RollbackError::SelectionChanged {
+                    previewed: 1,
+                    now: 2
+                }
+            );
+            assert_eq!(snapshot(&db).await, before);
+            assert!(db.conn.is_autocommit(), "transaction left open");
+
+            // As many events as were shown, but not the same ones.
+            let preview = db.preview_rollback(&me, MAIN).await.unwrap();
+            assert!(db.delete_event(shown).await.unwrap());
+            note(&db, "claude-code", None, MAIN, "replacement").await;
+            let err = db.rollback_previewed(&preview).await.unwrap_err();
+            assert_eq!(
+                rollback_error(err),
+                RollbackError::SelectionChanged {
+                    previewed: 2,
+                    now: 2
+                }
+            );
+
+            // A fresh preview goes through.
+            let preview = db.preview_rollback(&me, MAIN).await.unwrap();
+            let out = db.rollback_previewed(&preview).await.unwrap();
+            assert_eq!(out.deleted_events, 2);
+            assert_eq!(titles(&db).await, HashSet::from(["cp".into()]));
+        }
+
+        #[tokio::test]
+        async fn confirmed_rollback_refuses_if_its_checkpoint_changed_since_the_preview() {
+            let db = test_db().await;
+            let me = owner("claude-code", None);
+            checkpoint(&db, "claude-code", None, MAIN, "cp 1").await;
+            let second = checkpoint(&db, "claude-code", None, MAIN, "cp 2").await;
+            note(&db, "claude-code", None, MAIN, "after").await;
+
+            // Without the second checkpoint the same event would be deleted,
+            // but memory would return to an older point than was shown.
+            let preview = db.preview_rollback(&me, MAIN).await.unwrap();
+            assert_eq!(preview.checkpoint_id(), second);
+            assert!(db.delete_event(second).await.unwrap());
+            let err = db.rollback_previewed(&preview).await.unwrap_err();
+            assert_eq!(
+                rollback_error(err),
+                RollbackError::SelectionChanged {
+                    previewed: 1,
+                    now: 1
+                }
+            );
+
+            // A new checkpoint keeps what was about to be forgotten.
+            let preview = db.preview_rollback(&me, MAIN).await.unwrap();
+            checkpoint(&db, "claude-code", None, MAIN, "cp 3").await;
+            let err = db.rollback_previewed(&preview).await.unwrap_err();
+            assert!(matches!(
+                rollback_error(err),
+                RollbackError::SelectionChanged {
+                    previewed: 1,
+                    now: 0
+                }
+            ));
+            assert!(titles(&db).await.contains("after"));
+        }
+
+        #[tokio::test]
+        async fn preview_fails_as_the_rollback_would() {
+            let db = test_db().await;
+            note(&db, "claude-code", None, MAIN, "work").await;
+            checkpoint(&db, "cursor", None, MAIN, "cursor cp").await;
+            let me = owner("claude-code", None);
+
+            let previewed = db.preview_rollback(&me, MAIN).await.unwrap_err();
+            let performed = db.rollback_to_checkpoint(&me, MAIN).await.unwrap_err();
+            assert_eq!(rollback_error(previewed), rollback_error(performed));
+            assert!(db.conn.is_autocommit(), "transaction left open");
+            assert!(db.preview_rollback(&owner(" ", None), MAIN).await.is_err());
         }
 
         // Issue #8: a rollback by one agent does not delete another's events.
@@ -2969,6 +3194,38 @@ mod tests {
 
 mod timeline_reads {
     use crate::Db;
+    use traz_core::Event;
+
+    #[tokio::test]
+    async fn newest_of_lists_some_and_counts_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        let mut ids = Vec::new();
+        for i in 1..=5 {
+            let title = format!("event {i}");
+            let event = Event::new("cli".into(), "note".into(), title, None, None, None);
+            ids.push(db.insert_event(&event).await.unwrap());
+        }
+        let titles =
+            |events: Vec<Event>| -> Vec<String> { events.into_iter().map(|e| e.title).collect() };
+
+        let (events, more) = db.newest_of(&ids, 2).await.unwrap();
+        assert_eq!(titles(events), ["event 5", "event 4"]);
+        assert_eq!(more.unwrap(), "… and 3 more (#1 to #3)");
+        let (events, more) = db.newest_of(&ids, 4).await.unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(more.unwrap(), "… and 1 more (#1)");
+        for max in [5, 6, usize::MAX] {
+            let (events, more) = db.newest_of(&ids, max).await.unwrap();
+            assert_eq!((events.len(), more), (5, None));
+        }
+        assert_eq!(db.newest_of(&[], 5).await.unwrap().1, None);
+
+        // One of them is deleted before it can be shown.
+        assert!(db.delete_event(5).await.unwrap());
+        let (events, _) = db.newest_of(&ids, 2).await.unwrap();
+        assert_eq!(titles(events), ["event 4"]);
+    }
 
     #[tokio::test]
     async fn latest_events_has_no_cap_and_a_stable_order() {
