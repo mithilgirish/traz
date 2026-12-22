@@ -69,7 +69,7 @@ Every event passes through `traz_core::redact` when it is written and when it is
 1. A full-text match from the FTS5 index, ranked by relevance.
 2. When embeddings are on, the events whose vectors are closest to the query's, by cosine similarity computed in memory.
 
-The two rankings are merged with reciprocal rank fusion, so an event that ranks well in both comes first.
+The two rankings are merged with reciprocal rank fusion, so an event that ranks well in both comes first. `traz_search` then cuts the list to a token budget, best matches first.
 
 ## Dense format
 

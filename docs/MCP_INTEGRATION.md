@@ -34,6 +34,14 @@ Three more are off by default because they may change: `traz_timeline`, `traz_de
 
 `traz_recent`, `traz_context` and `traz_recap` take `format: "dense"`, which returns one compact line per event instead of markdown, or `format: "toon"` (TOON encoding). Agents that read history often should use it. `max_tokens` cuts the output to a budget, and `deduplicate: true` merges near-duplicate events.
 
+From v0.1.2, `traz_search` takes `limit`, `format` and `max_tokens` too. Without them it returns the 10 best matches in about 2,000 tokens at most. The best match comes first, long summaries are shortened, and the output says when more events match and how many did not fit the budget. Every event is listed with its ID, so an agent can pick one and read all of it with `traz_show`:
+
+```json
+{ "name": "traz_search", "arguments": { "query": "token refresh", "limit": 5, "format": "dense", "max_tokens": 500 } }
+```
+
+Token counts are estimates (3.5 bytes per token), so treat a budget as approximate.
+
 ### Checkpoints
 
 When a chat gets long, the agent calls `traz_checkpoint` with a summary of where things stand, and you start a new chat. The new session calls `traz_recent`, finds the checkpoint, and carries on from it.

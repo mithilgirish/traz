@@ -27,6 +27,11 @@ const EXPERIMENTAL_TOOLS: &[&str] = &["traz_timeline", "traz_delete", "traz_comp
 /// Maximum line length accepted from stdin (10 MB).
 const MAX_LINE_LEN: usize = 10 * 1024 * 1024;
 
+/// What `traz_search` returns when the caller sets no limit or budget. The best
+/// matches come first, so a short answer rarely misses the one that matters.
+const SEARCH_LIMIT: u64 = 10;
+const SEARCH_MAX_TOKENS: u64 = 2000;
+
 /// Run the MCP (Model Context Protocol) stdio server.
 pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
     eprintln!("🚀 traz MCP server is running and listening on stdio.");
@@ -239,14 +244,17 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
         }),
         json!({
             "name": "traz_search",
-            "description": "Search the traz engineering timeline for events matching a keyword. Searches across titles, summaries, tools, types, and filenames.",
+            "description": "Search the traz engineering timeline for events matching a keyword. Searches across titles, summaries, tools, types, and filenames. Returns the best matches first, each with its event ID and a shortened summary: pass the ID to traz_show for the whole event. Use format='dense' for ~50-70% fewer tokens.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "The search term" },
                     "tool": { "type": "string", "description": "Filter by tool" },
                     "type": { "type": "string", "description": "Filter by event type" },
-                    "tag": { "type": "string", "description": "Filter by tag" }
+                    "tag": { "type": "string", "description": "Filter by tag" },
+                    "limit": { "type": "number", "description": format!("Number of matches to return (default {SEARCH_LIMIT}, max 100)") },
+                    "format": { "type": "string", "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (AI-optimized, ~50-70% fewer tokens), or 'toon' (TOON encoding, maximally token-efficient)" },
+                    "max_tokens": { "type": "number", "description": format!("Token budget (default {SEARCH_MAX_TOKENS}). Output is truncated to fit within this many tokens, and says how many matches were left out.") }
                 },
                 "required": ["query"]
             }
@@ -680,6 +688,18 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             let type_filter = args.get("type").and_then(|v| v.as_str());
             let tag_filter = args.get("tag").and_then(|v| v.as_str());
 
+            let limit = args
+                .get("limit")
+                .and_then(|l| l.as_u64())
+                .unwrap_or(SEARCH_LIMIT)
+                .clamp(1, 100) as usize;
+            let format =
+                traz_core::OutputFormat::from_str_opt(args.get("format").and_then(|f| f.as_str()));
+            let max_tokens = args
+                .get("max_tokens")
+                .and_then(|m| m.as_u64())
+                .unwrap_or(SEARCH_MAX_TOKENS) as usize;
+
             let search_branch = traz_integrations::git::get_current_branch_normalized()
                 .filter(|b| !b.trim().is_empty());
             let branch_names_owned: Vec<String> = if let Some(ref bn) = search_branch {
@@ -703,25 +723,27 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                 },
             };
 
-            match db.hybrid_search(query, &filters, 100).await {
+            // One more than asked for tells whether the limit hides any match.
+            match db.hybrid_search(query, &filters, limit as u32 + 1).await {
                 Ok(results) if results.is_empty() => {
                     tool_ok(&format!("[search] No events found matching \"{}\"", query))
                 }
                 Ok(results) => {
-                    let mut output = String::new();
-                    output.push_str("[search]\n");
                     // Results are already ordered by RRF score. Raw RRF values (~0.01–0.03)
-                    // are not percentages, so only the rank is shown.
-                    for (idx, (event, _)) in results.iter().enumerate() {
-                        output.push_str(&format!(
-                            "{}. {} - {} (tool: {}, type: {})\n",
-                            idx + 1,
-                            event.title,
-                            event.summary.as_deref().unwrap_or_default(),
-                            event.tool,
-                            event.event_type
-                        ));
-                    }
+                    // are not percentages, so only the order is kept.
+                    let header = if results.len() > limit {
+                        format!("Search Results (best {limit}, more match: raise limit)")
+                    } else {
+                        "Search Results (best match first)".to_string()
+                    };
+                    let events = results.into_iter().take(limit).map(|(event, _)| event);
+                    let output = traz_core::build_optimized_context(
+                        events.collect(),
+                        format,
+                        &mut traz_core::TokenBudget::new(max_tokens),
+                        false,
+                        Some(&header),
+                    );
                     tool_ok(&output)
                 }
                 Err(e) => tool_err(&e.to_string()),
@@ -1314,6 +1336,120 @@ mod tests {
         assert!(text.contains("aider"));
 
         cleanup_test_env(test_dir);
+    }
+
+    /// The text `traz_search` returns for these arguments.
+    async fn search_text(db: &Db, arguments: Value) -> String {
+        let req = json!({ "params": { "name": "traz_search", "arguments": arguments } });
+        let res = handle_tool_call(db, &req, &McpSession::new(false, None)).await;
+        assert!(res.get("isError").is_none(), "{res}");
+        res["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    /// 30 events that match "parser", with summaries far longer than an agent
+    /// needs to pick one. Event 7 also matches "tokenizer".
+    async fn seed_parser_events(db: &Db) {
+        for n in 1..=30 {
+            let what = if n == 7 { "tokenizer" } else { "grammar" };
+            let event = Event::new(
+                "aider".to_string(),
+                "bug_fix".to_string(),
+                format!("Parser fix {n} in the {what}"),
+                Some("The parser dropped the last line of the input. ".repeat(40)),
+                Some(vec!["src/parser.rs".to_string()]),
+                None,
+            )
+            .with_branch(Some("main".to_string()));
+            assert_eq!(db.insert_event(&event).await.unwrap(), n);
+        }
+    }
+
+    #[tokio::test]
+    async fn search_returns_ten_matches_in_two_thousand_tokens_by_default() {
+        let (db, test_dir) = setup_test_env("search_defaults").await;
+        seed_parser_events(&db).await;
+
+        let text = search_text(&db, json!({ "query": "parser" })).await;
+        assert_eq!(text.matches("### #").count(), 10, "{text}");
+        assert!(!text.contains("truncated"), "{text}");
+        assert!(text.contains("best 10, more match"), "{text}");
+        assert!(traz_core::estimate_tokens(&text) <= 2000, "{text}");
+
+        // Exactly as many matches as the limit: there are no more.
+        let text = search_text(&db, json!({ "query": "parser", "limit": 30 })).await;
+        assert!(!text.contains("more match"), "{text}");
+
+        // More matches than fit: the budget wins and says so.
+        let text = search_text(&db, json!({ "query": "parser", "limit": 100 })).await;
+        let shown = text.matches("### #").count();
+        assert!(traz_core::estimate_tokens(&text) <= 2000, "{text}");
+        assert!(
+            shown > 10 && text.contains(&format!("token budget: {} more", 30 - shown)),
+            "{text}"
+        );
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn search_follows_limit_format_and_max_tokens() {
+        let (db, test_dir) = setup_test_env("search_params").await;
+        seed_parser_events(&db).await;
+
+        let dense = json!({ "query": "parser", "limit": 3, "format": "dense" });
+        let text = search_text(&db, dense).await;
+        assert_eq!(text.matches("aider|bf|Parser fix").count(), 3, "{text}");
+
+        let toon = json!({ "query": "tokenizer", "format": "toon" });
+        let text = search_text(&db, toon).await;
+        assert!(
+            text.contains("id: 7") || text.contains("\n  7,"),
+            "no event ID for traz_show in {text}"
+        );
+
+        // A limit of 0 must not claim that nothing matches.
+        let text = search_text(&db, json!({ "query": "parser", "limit": 0 })).await;
+        assert_eq!(text.matches("### #").count(), 1, "{text}");
+
+        for format in ["markdown", "dense", "toon"] {
+            for max_tokens in [30, 60, 120] {
+                let args = json!({ "query": "parser", "format": format, "max_tokens": max_tokens });
+                let text = search_text(&db, args).await;
+                assert!(
+                    traz_core::estimate_tokens(&text) <= max_tokens,
+                    "{format} with {max_tokens} tokens: {text}"
+                );
+                assert!(text.contains("truncated"), "{format}: {text}");
+            }
+        }
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn search_keeps_the_best_match_when_the_budget_is_tight() {
+        let (db, test_dir) = setup_test_env("search_best").await;
+        seed_parser_events(&db).await;
+        let args = json!({ "query": "parser tokenizer", "limit": 30, "max_tokens": 60 });
+        let text = search_text(&db, args).await;
+        assert!(text.contains("### #7 Parser fix 7"), "{text}");
+        cleanup_test_env(test_dir);
+    }
+
+    #[test]
+    fn search_schema_describes_limit_format_and_max_tokens() {
+        let tools = build_tool_definitions(false, 20);
+        let search = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "traz_search")
+            .unwrap();
+        let schema = &search["inputSchema"];
+        for param in ["limit", "format", "max_tokens"] {
+            assert!(schema["properties"][param]["type"].is_string(), "{param}");
+        }
+        assert_eq!(schema["required"], json!(["query"]));
     }
 
     #[tokio::test]
