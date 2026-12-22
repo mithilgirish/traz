@@ -1,5 +1,5 @@
 {
-  "cleanUrls": true,
+  "rewrites": [{ "source": "/:page([\\w-]+)", "destination": "/:page.html" }],
   "buildCommand": "cd docs && npm run docs:build",
   "installCommand": "cd docs && npm install",
   "outputDirectory": "docs/.vitepress/dist",

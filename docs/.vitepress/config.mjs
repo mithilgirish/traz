@@ -5,7 +5,8 @@ export default defineConfig({
   title: "traz",
   titleTemplate: false,
   description: "traz records your commits and your agents' work, keeps it on your machine, and hands it to whichever AI coding tool you open next.",
-  // Vercel needs `cleanUrls` in vercel.json too, or these addresses are 404s.
+  // vercel.json serves /PAGE from PAGE.html. Its own `cleanUrls` would also redirect
+  // public/google*.html, and Search Console wants that file without a redirect.
   cleanUrls: true,
   transformPageData,
 
