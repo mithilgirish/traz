@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Windows: traz could crash with an access violation, or fail with "bad parameter or other API misuse", after closing a database connection, as it does after every backup. libSQL closed each connection twice; libSQL 0.10.0 closes it once, and traz now uses it (#68).
+
 ## [0.1.1] — 2026-12-21
 
 The first release since v0.1.0. Databases from v0.1.0 upgrade in place and keep every event.

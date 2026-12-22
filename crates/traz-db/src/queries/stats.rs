@@ -4,7 +4,7 @@ use anyhow::Result;
 impl Db {
     /// Return aggregate counts grouped by tool.
     pub async fn get_stats(&self) -> Result<Vec<(String, i64)>> {
-        let mut stmt = self
+        let stmt = self
             .conn
             .prepare("SELECT tool, COUNT(*) as cnt FROM events GROUP BY tool ORDER BY cnt DESC")
             .await?;
@@ -28,7 +28,7 @@ impl Db {
 
     /// Return the ID of the most recently inserted event.
     pub async fn get_last_event_id(&self) -> Result<Option<i64>> {
-        let mut stmt = self
+        let stmt = self
             .conn
             .prepare("SELECT id FROM events ORDER BY id DESC LIMIT 1")
             .await?;
@@ -42,7 +42,7 @@ impl Db {
 
     /// Return distinct session IDs with their event counts.
     pub async fn get_sessions(&self) -> Result<Vec<(String, i64)>> {
-        let mut stmt = self.conn.prepare(
+        let stmt = self.conn.prepare(
             "SELECT session_id, COUNT(*) as cnt FROM events WHERE session_id IS NOT NULL GROUP BY session_id ORDER BY MAX(timestamp) DESC",
         ).await?;
         let mut rows = stmt.query(()).await?;
