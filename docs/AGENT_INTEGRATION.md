@@ -92,6 +92,7 @@ See [Rollbacks](./MCP_INTEGRATION.md#rollbacks) and [Rollups](./MCP_INTEGRATION.
 - **Use `format: "dense"`** (or `"toon"`) for `traz_recent`, `traz_context` and `traz_recap`. It returns one compact line per event instead of markdown.
 - **Read history once per session**, not every turn. When the agent needs older context for a task, `traz_context` with a `query` returns only the related events.
 - **Cap the size** with `max_tokens`, and merge repeats with `deduplicate: true`.
+- **Search small, then open one event.** From v0.1.2, `traz_search` returns the 10 best matches in about 2,000 tokens at most, each with its ID. `traz_show` with that ID returns the whole event.
 - **Checkpoint and restart** instead of letting a chat grow until the model loses track. The new chat costs one `traz_recent` call to catch up.
 
 ---

@@ -48,7 +48,7 @@ All tools except `traz_add` and `traz_checkpoint` are read-only — call them fr
 |---|---|---|
 | `traz_recent` | Returns the N most recent timeline events. | Session start; catching up after time away. |
 | `traz_recap` | Summarizes today's or the current session's events. | End-of-session handoff; quick re-orientation. |
-| `traz_search` | Hybrid keyword + semantic search over all events. | Before fixing a bug; looking for prior art on a problem. |
+| `traz_search` | Hybrid keyword + semantic search over all events. Returns the best matches with their IDs; `limit`, `format` and `max_tokens` control the size. | Before fixing a bug; looking for prior art on a problem. |
 | `traz_context` | Synthesized high-level summary of architecture and key decisions. | Before touching core logic or unfamiliar areas. |
 | `traz_checkpoint` | Marks a stable restore point/checkpoint. Requires `summary` summarizing current achievements and next steps so you can restart chat cleanly. | Before a major refactor or risky operation. |
 | `traz_add` | Records a new event. You MUST call this after completing significant work. Requires `tool` (your AI tool name), `type` (event category), and `title` (short description). Optionally accepts `summary`, `files` (array), and `diff`. | After completing significant work. |
