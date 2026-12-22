@@ -54,7 +54,13 @@ async function copy(text, key) {
   }
 }
 
-const tools = ['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'OpenCode']
+const tools = [
+  { name: 'Claude Code', link: '/AGENT_INTEGRATION#claude-code' },
+  { name: 'Codex', link: '/AGENT_INTEGRATION#openai-codex-cli' },
+  { name: 'Cursor', link: '/AGENT_INTEGRATION#cursor' },
+  { name: 'Antigravity', link: '/AGENT_INTEGRATION#antigravity' },
+  { name: 'OpenCode', link: '/AGENT_INTEGRATION#opencode' },
+]
 </script>
 
 <template>
@@ -65,8 +71,8 @@ const tools = ['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'OpenCode']
       <div class="wrap">
         <h1 class="hero-title">One memory for every AI coding tool.</h1>
         <p class="hero-lede">
-          traz records your commits and your agents’ work, keeps it on your machine, and
-          hands it to whichever tool you open next.
+          traz is an open-source MCP server that records your commits and your agents’ work,
+          keeps it on your machine, and hands it to whichever tool you open next.
         </p>
 
         <div class="hero-actions">
@@ -264,9 +270,12 @@ const tools = ['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'OpenCode']
       <div class="wrap">
         <h2>Works with the tools you already use.</h2>
         <ul class="tools">
-          <li v-for="tool in tools" :key="tool">{{ tool }}</li>
+          <li v-for="tool in tools" :key="tool.name"><a :href="tool.link">{{ tool.name }}</a></li>
         </ul>
         <p class="section-lede">And any other tool that supports MCP.</p>
+        <p class="next">
+          <a class="link" href="/SHARED_MEMORY">How to share memory between Claude Code, Cursor and Codex</a>
+        </p>
       </div>
     </section>
 
@@ -999,6 +1008,13 @@ code {
   font-weight: 500;
   letter-spacing: -0.012em;
   color: var(--vp-c-text-1);
+}
+.tools a {
+  color: inherit;
+  text-decoration: none;
+}
+.tools a:hover {
+  color: var(--vp-c-brand-1);
 }
 .tools + .section-lede {
   margin-top: 24px;

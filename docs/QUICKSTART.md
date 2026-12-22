@@ -101,6 +101,7 @@ Checks the database and its search index, the embedding model, git hooks, Claude
 
 ## Next
 
+- [Shared memory](./SHARED_MEMORY.md): hand work from one AI tool to the next
 - [User Guide](./USER_GUIDE.md): every command
 - [MCP Integration](./MCP_INTEGRATION.md): connecting each AI tool
 - [Architecture](./ARCHITECTURE.md): how it works

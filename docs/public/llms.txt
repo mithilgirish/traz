@@ -32,4 +32,11 @@ traz (v0.1.1) is a local-first engineering memory layer and MCP server. It keeps
 ## MCP tools
 traz_recent, traz_recap, traz_context, traz_search, traz_show, traz_diff, traz_stats, traz_add, traz_checkpoint, traz_rollback, traz_rollup. With `TRAZ_EXPERIMENTAL=1`: traz_timeline, traz_delete, traz_compress. Output formats: markdown, `dense`, `toon`.
 
-Docs: https://traz.mithilgirish.dev
+## Docs
+- [Quickstart](https://traz.mithilgirish.dev/QUICKSTART): install and set up
+- [Shared memory](https://traz.mithilgirish.dev/SHARED_MEMORY): hand work between Claude Code, Cursor and Codex
+- [User guide](https://traz.mithilgirish.dev/USER_GUIDE): every command, settings, privacy
+- [MCP integration](https://traz.mithilgirish.dev/MCP_INTEGRATION): the server, its tools, manual setup per client
+- [Agent integration](https://traz.mithilgirish.dev/AGENT_INTEGRATION): rules, checkpoints, subagents, fewer tokens
+- [Architecture](https://traz.mithilgirish.dev/ARCHITECTURE): how it works inside
+- [Source code](https://github.com/mithilgirish/traz): MIT license
