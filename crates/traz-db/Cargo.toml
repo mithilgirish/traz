@@ -21,3 +21,8 @@ tokio = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 uuid = { workspace = true, features = ["v4"] }
 tempfile = "3.27.0"
+criterion = { version = "0.8", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
+
+[[bench]]
+name = "search_bench"
+harness = false
