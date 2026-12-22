@@ -21,7 +21,7 @@ use chrono::{DateTime, Duration, Utc};
 use libsql::Value;
 
 use crate::database::Db;
-use crate::queries::dag::{relink_and_delete, select_doomed};
+use crate::queries::dag::{relink_and_delete, select_doomed, sorted_ids};
 use crate::queries::helpers::MAX_SUMMARY_LEN;
 
 /// The window `traz compress` and the TUI start with.
@@ -137,7 +137,7 @@ impl Db {
         older_than_days: u32,
         summary: &str,
     ) -> Result<CompressOutcome> {
-        let summary = checked_summary(summary)?;
+        let summary = check_compress_summary(summary)?;
         let cutoff = cutoff(older_than_days)?;
         self.compress(older_than_days, &cutoff, Some(summary), None)
             .await
@@ -189,7 +189,7 @@ impl Db {
         note: Option<&str>,
     ) -> Result<CompressOutcome> {
         let note = match note.map(str::trim).filter(|n| !n.is_empty()) {
-            Some(note) => Some(checked_summary(note)?),
+            Some(note) => Some(check_compress_summary(note)?),
             None => None,
         };
         self.compress(
@@ -233,8 +233,7 @@ impl Db {
         let doomed: HashMap<i64, Option<i64>> =
             select_doomed(tx, OLDER_THAN_CUTOFF, &params).await?;
         if let Some(expected) = expected {
-            let mut selected: Vec<i64> = doomed.keys().copied().collect();
-            selected.sort_unstable();
+            let selected = sorted_ids(&doomed);
             if selected != expected {
                 return Err(CompressError::SelectionChanged {
                     previewed: expected.len(),
@@ -302,7 +301,10 @@ fn cutoff(days: u32) -> Result<String> {
     Ok(cutoff.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
-fn checked_summary(summary: &str) -> Result<&str> {
+/// `summary`, trimmed, if a compress accepts it: not blank and at most
+/// [`MAX_COMPRESS_SUMMARY`] bytes. Lets a caller check it before showing a
+/// preview.
+pub fn check_compress_summary(summary: &str) -> Result<&str> {
     let summary = summary.trim();
     if summary.is_empty() {
         return Err(CompressError::EmptySummary.into());
@@ -408,9 +410,9 @@ mod tests {
     #[test]
     fn blank_summaries_are_refused() {
         for blank in ["", "   ", "\n\t"] {
-            let err = checked_summary(blank).unwrap_err();
+            let err = check_compress_summary(blank).unwrap_err();
             assert_eq!(err.downcast_ref(), Some(&CompressError::EmptySummary));
         }
-        assert_eq!(checked_summary("  work  ").unwrap(), "work");
+        assert_eq!(check_compress_summary("  work  ").unwrap(), "work");
     }
 }

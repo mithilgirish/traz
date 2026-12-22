@@ -215,13 +215,27 @@ pub enum Commands {
     },
 
     /// Delete an event by its ID
+    ///
+    /// Shows the event and asks before deleting it, unless --yes is given.
+    /// Without a terminal (a script or an AI agent), --yes is required.
     Delete {
         /// Event ID to delete
         id: i64,
+
+        /// Delete without asking for confirmation
+        #[arg(short, long)]
+        yes: bool,
     },
 
     /// Undo the last event (deletes the most recent entry)
-    Undo,
+    ///
+    /// Shows the event and asks before deleting it, unless --yes is given.
+    /// Without a terminal (a script or an AI agent), --yes is required.
+    Undo {
+        /// Delete without asking for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
 
     /// Compress older events into a single summary epoch to save context size
     ///
@@ -230,6 +244,9 @@ pub enum Commands {
     /// --summary followed by a list of the events it replaced. A backup is
     /// taken first; restoring it with `traz restore` brings the events back
     /// (a restore replaces the whole database).
+    ///
+    /// Shows the events and asks before deleting them, unless --yes is given.
+    /// Without a terminal (a script or an AI agent), --yes is required.
     Compress {
         /// Number of days old an event must be to be compressed (at most 36500)
         #[arg(short, long, default_value_t = 14)]
@@ -238,6 +255,10 @@ pub enum Commands {
         /// What the compressed work was (not empty, at most 5000 bytes)
         #[arg(short, long)]
         summary: String,
+
+        /// Delete without asking for confirmation
+        #[arg(short, long)]
+        yes: bool,
     },
 
     /// Rewind the current branch to an event (deletes later events on this branch)
@@ -247,6 +268,9 @@ pub enum Commands {
     /// kept. <ID> must be on the current branch. Outside a git repository only
     /// events recorded outside git are affected. Refuses, deleting nothing, if
     /// git cannot tell which branch is checked out.
+    ///
+    /// Shows the events and asks before deleting them, unless --yes is given.
+    /// Without a terminal (a script or an AI agent), --yes is required.
     Rewind {
         /// The event to rewind to (this event is kept)
         id: i64,
@@ -254,6 +278,10 @@ pub enum Commands {
         /// Delete later events on every branch, not just the current one
         #[arg(long)]
         all_branches: bool,
+
+        /// Delete without asking for confirmation
+        #[arg(short, long)]
+        yes: bool,
     },
 
     /// Back up the memory database, or list its backups
@@ -306,6 +334,9 @@ pub enum Commands {
     /// (or, outside git, among events with no branch). Other tools' and agents'
     /// events, other branches and all checkpoints are kept. Use the same
     /// `--tool` and `--agent-id` as the `traz checkpoint` you are returning to.
+    ///
+    /// Shows the events and asks before deleting them, unless --yes is given.
+    /// Without a terminal (a script or an AI agent), --yes is required.
     Rollback {
         /// Tool whose memory to roll back (defaults to cli)
         #[arg(long, default_value = "cli")]
@@ -314,6 +345,10 @@ pub enum Commands {
         /// Subagent whose memory to roll back; omit for the tool's main agent
         #[arg(long)]
         agent_id: Option<String>,
+
+        /// Delete without asking for confirmation
+        #[arg(short, long)]
+        yes: bool,
     },
 
     /// Rollup subagent memory into a single summary event and delete the subagent's episodic memory
@@ -321,6 +356,9 @@ pub enum Commands {
     /// Only the subagent's events on the current branch (or, outside git, events
     /// with no branch) are deleted. Checkpoints are always kept. The summary event
     /// is recorded as written by `cli`.
+    ///
+    /// Shows the events and asks before deleting them, unless --yes is given.
+    /// Without a terminal (a script or an AI agent), --yes is required.
     Rollup {
         /// The agent ID to rollup
         #[arg(short, long)]
@@ -334,6 +372,10 @@ pub enum Commands {
         /// more than one tool has events for this agent ID; otherwise inferred.
         #[arg(long)]
         target_tool: Option<String>,
+
+        /// Delete without asking for confirmation
+        #[arg(short, long)]
+        yes: bool,
     },
 
     /// Show full details of a specific event

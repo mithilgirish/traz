@@ -81,6 +81,7 @@ An agent that runs subagents can keep their work apart and tidy it up afterwards
 - Pass `agent_id` to `traz_add` and `traz_checkpoint` so each subagent's events are its own.
 - `traz_rollback` with `agent_id` forgets one subagent's work since its own last checkpoint, leaving the main agent and other tools alone.
 - `traz_rollup` folds a finished subagent's events into one summary.
+- From v0.1.2, `dry_run: true` makes either of them only list what it would delete, and deleting more than 20 events needs `confirm: true` (see [Dry runs and confirmation](./MCP_INTEGRATION.md#dry-runs-and-confirmation)).
 
 See [Rollbacks](./MCP_INTEGRATION.md#rollbacks) and [Rollups](./MCP_INTEGRATION.md#rollups) for exactly what each one deletes.
 

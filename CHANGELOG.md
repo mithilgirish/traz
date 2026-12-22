@@ -7,7 +7,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- MCP: `traz_rollback`, `traz_rollup` and `traz_compress` accept `dry_run: true`, which lists the events they would delete and deletes nothing. Deleting more than 20 events needs `confirm: true`; without it the call is refused and says what it would delete. `confirm_above` in `config.toml` changes the limit (#38).
+
+### Changed
+- `traz delete`, `undo`, `rewind`, `rollback`, `rollup` and `compress` list the events they will delete and ask first. `--yes` skips the question. **Scripts, and AI agents that run these commands, must now pass `--yes`**: without a terminal and without `--yes`, nothing is deleted and the command fails (#38).
+- `traz_compress` and `traz_delete` refuse arguments they do not know, as `traz_rollback` and `traz_rollup` already did, so a misspelled `dryRun` cannot delete anything (#38).
+
 ### Fixed
+- A `config.toml` that sets only some settings was ignored: it needed `db_path` and `api_port`. Settings left out now keep their defaults (#38).
 - Windows: traz could crash with an access violation, or fail with "bad parameter or other API misuse", after closing a database connection, as it does after every backup. libSQL closed each connection twice; libSQL 0.10.0 closes it once, and traz now uses it (#68).
 
 ## [0.1.1] — 2026-12-21

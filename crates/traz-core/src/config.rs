@@ -4,9 +4,12 @@ use std::path::{Path, PathBuf};
 /// Global configuration for a traz instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrazConfig {
-    /// Path to the SQLite database file.
+    /// Path to the SQLite database file. Always the database traz resolved,
+    /// whatever `config.toml` says, so the file may leave it out.
+    #[serde(default)]
     pub db_path: PathBuf,
     /// Default API port.
+    #[serde(default = "default_api_port")]
     pub api_port: u16,
     /// Whether semantic search embeddings are enabled.
     #[serde(default)]
@@ -18,13 +21,32 @@ pub struct TrazConfig {
     /// `0` turns automatic backups off. Manual backups are never removed.
     #[serde(default = "default_backup_keep")]
     pub backup_keep: usize,
+    /// An MCP tool call that would delete more events than this is refused
+    /// unless it passes `confirm: true`. `0` means every such call needs it.
+    #[serde(default = "default_confirm_above")]
+    pub confirm_above: usize,
 }
+
+/// Port of the REST API when neither `api_port` nor `$TRAZ_PORT` is set.
+pub const DEFAULT_API_PORT: u16 = 4000;
 
 /// Automatic backups kept when `backup_keep` is not set.
 pub const DEFAULT_BACKUP_KEEP: usize = 5;
 
+/// Events an MCP tool call may delete without `confirm: true` when
+/// `confirm_above` is not set.
+pub const DEFAULT_CONFIRM_ABOVE: usize = 20;
+
+fn default_api_port() -> u16 {
+    DEFAULT_API_PORT
+}
+
 fn default_backup_keep() -> usize {
     DEFAULT_BACKUP_KEEP
+}
+
+fn default_confirm_above() -> usize {
+    DEFAULT_CONFIRM_ABOVE
 }
 
 impl TrazConfig {
@@ -117,10 +139,11 @@ impl TrazConfig {
     fn default_with_paths(db_path: PathBuf) -> Self {
         Self {
             db_path,
-            api_port: 4000,
+            api_port: DEFAULT_API_PORT,
             embeddings_enabled: false,
             embeddings_model_path: None,
             backup_keep: DEFAULT_BACKUP_KEEP,
+            confirm_above: DEFAULT_CONFIRM_ABOVE,
         }
     }
 
@@ -208,6 +231,33 @@ mod tests {
         unsafe {
             env::remove_var("TRAZ_PORT");
         }
+        let _ = fs::remove_dir_all(test_dir);
+    }
+
+    /// The user guide shows a `config.toml` with only the settings to change.
+    /// It used to be ignored for lacking `db_path`.
+    #[test]
+    fn test_config_file_may_set_only_some_settings() {
+        let (db_path, test_dir) = get_unique_temp_db_path("partial");
+        fs::write(
+            test_dir.join("config.toml"),
+            "backup_keep = 2\nconfirm_above = 5\n",
+        )
+        .unwrap();
+
+        let config = TrazConfig::load_or_default(db_path.clone());
+        assert_eq!(config.backup_keep, 2);
+        assert_eq!(config.confirm_above, 5);
+        assert_eq!(config.db_path, db_path);
+        assert!(!config.embeddings_enabled);
+
+        // A file written before a setting existed gets that setting's default.
+        fs::write(test_dir.join("config.toml"), "db_path = \"x\"\n").unwrap();
+        let config = TrazConfig::load_or_default(db_path.clone());
+        assert_eq!(config.db_path, db_path, "the resolved path wins");
+        assert_eq!(config.backup_keep, DEFAULT_BACKUP_KEEP);
+        assert_eq!(config.confirm_above, DEFAULT_CONFIRM_ABOVE);
+
         let _ = fs::remove_dir_all(test_dir);
     }
 

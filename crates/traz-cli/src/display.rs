@@ -1,6 +1,6 @@
 use std::io::IsTerminal;
 use std::sync::OnceLock;
-use traz_core::Event;
+use traz_core::{Event, EventOwner};
 
 static COLOR_SUPPORTED: OnceLock<bool> = OnceLock::new();
 
@@ -145,6 +145,43 @@ pub fn print_event(event: &Event) {
             line_count
         );
     }
+}
+
+/// Print an event on one line, for lists of what is about to be deleted.
+pub fn print_event_line(event: &Event) {
+    println!("    {}", event_line(event));
+}
+
+/// Longest title in such a list, in characters.
+const LINE_TITLE_LEN: usize = 100;
+
+/// An event's ID, type and title, and in brackets who wrote it, on which
+/// branch and how long ago.
+fn event_line(event: &Event) -> String {
+    #[allow(non_snake_case, unused_variables)]
+    let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = get_colors();
+    let mut title = one_line(&event.title);
+    if let Some((end, _)) = title.char_indices().nth(LINE_TITLE_LEN) {
+        title.truncate(end);
+        title.push('…');
+    }
+    let owner = EventOwner::new(event.tool.as_str()).with_agent(event.agent_id.clone());
+    let mut origin = vec![owner.to_string()];
+    origin.extend(event.branch_name.clone());
+    origin.push(relative_time(&event.timestamp));
+    format!(
+        "{CYAN}#{}{RESET} {DIM}[{RESET}{MAGENTA}{}{RESET}{DIM}]{RESET} {title} {DIM}({}){RESET}",
+        event.id.unwrap_or_default(),
+        one_line(&event.event_type),
+        one_line(&origin.join(", ")),
+    )
+}
+
+/// `text` without line breaks: stored text can hold them, and an event must not
+/// be able to fake an entry of a list. (Terminal codes are already removed when
+/// events are read.)
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn print_events_json(events: &[Event]) {
@@ -341,6 +378,31 @@ mod tests {
         // 4 days ago -> "4d ago"
         let days_ago = now - Duration::days(4);
         assert_eq!(relative_time(&days_ago), "4d ago");
+    }
+
+    #[test]
+    fn event_line_stays_on_one_line() {
+        let mut event = Event::new(
+            "cursor".into(),
+            "note".into(),
+            "Tried Redis\r\n    #1 [note] not an entry\u{2028}end".into(),
+            None,
+            None,
+            None,
+        )
+        .with_agent("planner".into())
+        .with_branch(Some("main".into()));
+        event.id = Some(15);
+        assert_eq!(
+            event_line(&event),
+            "#15 [note] Tried Redis #1 [note] not an entry end (cursor/planner, main, just now)"
+        );
+
+        event.title = "é".repeat(101);
+        let cut = format!("] {}… (", "é".repeat(100));
+        assert!(event_line(&event).contains(&cut));
+        event.title = "é".repeat(100);
+        assert!(!event_line(&event).contains('…'));
     }
 
     #[test]

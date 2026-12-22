@@ -77,6 +77,25 @@ Every tool that deletes memory (`traz_rollback`, `traz_rollup`, `traz_delete` an
 
 `traz_compress` (experimental) replaces every event older than `days` (a whole number from 0 to 36500), on every branch and from every tool, with one epoch event. Its summary is the `summary` argument (required, not blank, at most 5000 bytes) followed by a list of the events it replaced. Its reply says whether a backup was taken.
 
+### Dry runs and confirmation
+
+From v0.1.2, `traz_rollback`, `traz_rollup` and `traz_compress` take two more arguments, so an agent can look before it deletes:
+
+- **`dry_run: true`** lists the events the call would delete and deletes nothing, even with `confirm: true`. It lists the newest 50 and counts the others. A dry run needs no `summary`, so an agent can see the events first and then summarize them.
+- **`confirm: true`** is needed to delete more than 20 events. Without it the call is refused and nothing is deleted; the error says how many events it would delete and lists the newest 10. To change the limit, set `confirm_above` in [`config.toml`](USER_GUIDE.md#settings); with `0`, every delete needs `confirm: true`.
+
+Any value other than `true` or `false` is refused. `traz_delete` deletes a single event and takes neither.
+
+```json
+{ "name": "traz_rollup", "arguments": { "agent_id": "planner", "dry_run": true } }
+```
+
+```text
+Dry run, nothing was deleted. traz_rollup would delete 2 event(s) of subagent 'cursor/planner' on branch 'main':
+- #12 2026-12-22 [decision] Keep sessions in Redis (cursor/planner, main)
+- #11 2026-12-22 [note] Compared session stores (cursor/planner, main)
+```
+
 ### Rollbacks
 
 `traz_rollback` returns one owner's memory to its own latest checkpoint. The owner is the **calling client**, plus `agent_id` if given. Without `agent_id` it is the client's main agent, not every agent of the client.
@@ -97,7 +116,7 @@ Every tool that deletes memory (`traz_rollback`, `traz_rollup`, `traz_delete` an
 - If the owner wrote nothing since its checkpoint, the call succeeds and deletes nothing.
 - Events whose parent was deleted are re-linked to their nearest surviving ancestor.
 - `tool` or `target_tool` arguments that name another client are refused, as are a non-string `agent_id` or `tool`.
-- Arguments that would otherwise be silently ignored are refused: `arguments` that is not a JSON object, and any name other than `agent_id`, `tool` and `target_tool`. A misspelled `agentId` would otherwise roll back the main agent. An empty `agent_id` is refused too; omit it to roll back the main agent. (`traz_rollup` likewise accepts only `agent_id`, `summary`, `tool` and `target_tool`.)
+- Arguments that would otherwise be silently ignored are refused: `arguments` that is not a JSON object, and any name other than `agent_id`, `tool`, `target_tool` and, from v0.1.2, `dry_run` and `confirm`. A misspelled `agentId` would otherwise roll back the main agent. An empty `agent_id` is refused too; omit it to roll back the main agent. (`traz_rollup` likewise accepts only these and `summary`. From v0.1.2, `traz_compress` and `traz_delete` refuse unknown names too.)
 - If the current git branch cannot be determined (see [Branches](#branches)), the call is refused.
 - The client must have a name, as for rollups.
 - Everything happens in one transaction. That covers finding the checkpoint, re-linking, and deleting the events, their embeddings and their search-index entries. On any failure, nothing changes.
@@ -144,6 +163,7 @@ Events written before client names were recorded (traz 0.1.0) carry whatever `to
 - `traz checkpoint` is recorded as `cli`, unless you pass `--tool <name>` and, optionally, `--agent-id <id>`.
 - `traz rollback` takes the same `--tool` (default `cli`) and `--agent-id`, and rolls back that owner as described in [Rollbacks](#rollbacks). To return to a checkpoint made with `traz checkpoint --tool cursor`, run `traz rollback --tool cursor`.
 - `traz rollup` can roll up any client's subagent. The summary is recorded as `cli`, and `rolled_up_tool` records whose memory it was.
+- From v0.1.2, `traz rollback` and `traz rollup` list the events and ask before deleting them. `--yes` skips the question, and is required without a terminal (see [Delete events](USER_GUIDE.md#delete-events)).
 - If only one tool has events for that agent ID on the branch, that tool is used. If several do, nothing is deleted and traz asks you to choose:
 
 ```console

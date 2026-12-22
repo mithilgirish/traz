@@ -225,6 +225,8 @@ Delete every event recorded after `#42` on the current branch (`--all-branches` 
 traz rewind 42
 ```
 
+From v0.1.2, commands that delete events (`rollback`, `rewind`, `rollup`, `compress`, `delete` and `undo`) list them and ask first. `--yes` skips the question; scripts need it.
+
 **Backups:**
 traz backs up the database before anything deletes events, and keeps the newest 5 automatic backups.
 ```bash

@@ -3,6 +3,7 @@
 use anyhow::Result;
 use traz_db::{Backup, BackupKind, Db};
 
+use crate::confirm::Confirmation;
 use crate::display::{print_empty, print_info, print_success, print_warning};
 
 /// `traz backup [--list]`.
@@ -36,16 +37,6 @@ pub async fn run_backup(db: &Db, list: bool) -> Result<()> {
         human_size(backup.size_bytes)
     ));
     Ok(())
-}
-
-/// How `traz restore` gets its confirmation.
-pub enum Confirmation<'a> {
-    /// `--yes` was given.
-    Given,
-    /// Ask on the terminal with this prompt function.
-    Ask(&'a dyn Fn(&str) -> bool),
-    /// Not a terminal and no `--yes`: refuse.
-    Unavailable,
 }
 
 /// `traz restore <backup> [--yes]`. Returns whether the restore happened.

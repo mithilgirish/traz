@@ -165,7 +165,9 @@ pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": build_tool_definitions(session.experimental) }
+                "result": {
+                    "tools": build_tool_definitions(session.experimental, db.config.confirm_above)
+                }
             }),
 
             "tools/call" => {
@@ -210,7 +212,17 @@ fn handle_initialize(session: &mut McpSession, params: Option<&Value>) {
     }
 }
 
-fn build_tool_definitions(experimental: bool) -> Value {
+/// The tools this server offers. `confirm_above` is how many events a call may
+/// delete without `confirm: true`.
+fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
+    let dry_run = json!({
+        "type": "boolean",
+        "description": "true: only list the events that would be deleted, without deleting them"
+    });
+    let confirm = json!({
+        "type": "boolean",
+        "description": format!("Must be true to delete more than {confirm_above} events")
+    });
     let mut tools = vec![
         json!({
             "name": "traz_recent",
@@ -296,7 +308,9 @@ fn build_tool_definitions(experimental: bool) -> Value {
                     "agent_id": {
                         "type": "string",
                         "description": "Optional subagent to roll back, matching the agent_id its traz_checkpoint used. Omit to roll back the main agent."
-                    }
+                    },
+                    "dry_run": dry_run,
+                    "confirm": confirm
                 },
                 "required": []
             }
@@ -313,10 +327,12 @@ fn build_tool_definitions(experimental: bool) -> Value {
                     },
                     "summary": {
                         "type": "string",
-                        "description": "A high-level summary of what the subagent accomplished."
-                    }
+                        "description": "A high-level summary of what the subagent accomplished. Required unless dry_run is true."
+                    },
+                    "dry_run": dry_run,
+                    "confirm": confirm
                 },
-                "required": ["agent_id", "summary"]
+                "required": ["agent_id"]
             }
         }),
         json!({
@@ -373,14 +389,16 @@ fn build_tool_definitions(experimental: bool) -> Value {
         }));
         tools.push(json!({
             "name": "traz_compress",
-            "description": "Compress older events into a single 'epoch' summary event to save context space. AI agents can use this to keep the timeline manageable. You should fetch events first, summarize them, and then pass that summary here. Affects every branch and every tool. The epoch stores your summary followed by a list of the events it replaced, and the database is backed up first.",
+            "description": "Compress older events into a single 'epoch' summary event to save context space. AI agents can use this to keep the timeline manageable. Call it with dry_run first to see which events these are, summarize them, and then pass that summary here. Affects every branch and every tool. The epoch stores your summary followed by a list of the events it replaced, and the database is backed up first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "days": { "type": "integer", "minimum": 0, "maximum": 36500, "description": "Number of days old an event must be to be compressed (0 to 36500)" },
-                    "summary": { "type": "string", "maxLength": 5000, "description": "The high-level summary of the events being compressed (not empty, at most 5000 bytes)" }
+                    "summary": { "type": "string", "maxLength": 5000, "description": "The high-level summary of the events being compressed (not empty, at most 5000 bytes). Required unless dry_run is true." },
+                    "dry_run": dry_run,
+                    "confirm": confirm
                 },
-                "required": ["days", "summary"]
+                "required": ["days"]
             }
         }));
     }
@@ -422,15 +440,27 @@ fn reject_foreign_tool_args(
 }
 
 /// Argument names `traz_rollback` accepts.
-const ROLLBACK_ARGUMENTS: &[&str] = &["agent_id", "tool", "target_tool"];
+const ROLLBACK_ARGUMENTS: &[&str] = &["agent_id", "dry_run", "confirm", "tool", "target_tool"];
 /// Argument names `traz_rollup` accepts.
-const ROLLUP_ARGUMENTS: &[&str] = &["agent_id", "summary", "tool", "target_tool"];
+const ROLLUP_ARGUMENTS: &[&str] = &[
+    "agent_id",
+    "summary",
+    "dry_run",
+    "confirm",
+    "tool",
+    "target_tool",
+];
+/// Argument names `traz_compress` accepts.
+const COMPRESS_ARGUMENTS: &[&str] = &["days", "summary", "dry_run", "confirm"];
+/// Argument names `traz_delete` accepts. It deletes one event, so it has no
+/// `dry_run`: being asked for one must be an error, not a delete.
+const DELETE_ARGUMENTS: &[&str] = &["id"];
 
 /// The error to return if a tool that deletes memory got arguments it would
 /// otherwise silently ignore. A non-object `arguments` (an array or string)
-/// would read as "no arguments", and an unknown name (a misspelled `agentId`)
-/// as "argument omitted", which for `agent_id` targets the main agent.
-/// Missing or `null` arguments mean none were given.
+/// would read as "no arguments", and an unknown name as "argument omitted":
+/// a misspelled `agentId` would target the main agent, and a misspelled
+/// `dryRun` would delete. Missing or `null` arguments mean none were given.
 fn reject_unexpected_arguments(params: &Value, allowed: &[&str], operation: &str) -> Option<Value> {
     const MAX_LISTED: usize = 5;
     let quoted = |names: &[&str]| {
@@ -478,6 +508,118 @@ fn reject_unexpected_arguments(params: &Value, allowed: &[&str], operation: &str
             )))
         }
     }
+}
+
+/// Most events a dry run lists, so that it cannot flood the agent's context.
+const DRY_RUN_LISTED: usize = 50;
+/// Most events listed when a large delete is refused.
+const REFUSAL_LISTED: usize = 10;
+/// Longest title in those lists, in bytes.
+const LISTED_TITLE_LEN: usize = 120;
+
+/// How a tool that can delete many events was asked to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteMode {
+    /// `dry_run: true`: only say what would be deleted. Wins over `confirm`.
+    DryRun,
+    /// Neither: delete, but no more than `confirm_above` events.
+    Unconfirmed,
+    /// `confirm: true`: delete however many events there are.
+    Confirmed,
+}
+
+/// Read `dry_run` and `confirm`, or return the error to reply with. Only true
+/// and false are accepted: a dry run asked for as `"true"` must not delete.
+fn delete_mode(args: &Value) -> Result<DeleteMode, Value> {
+    let flag = |name: &str| match args.get(name) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(tool_err(&format!(
+            "Argument '{name}' must be true or false. Nothing was deleted."
+        ))),
+    };
+    Ok(match (flag("dry_run")?, flag("confirm")?) {
+        (true, _) => DeleteMode::DryRun,
+        (false, false) => DeleteMode::Unconfirmed,
+        (false, true) => DeleteMode::Confirmed,
+    })
+}
+
+/// The reply to give instead of deleting `ids` (ascending), or `None` to go
+/// ahead: the list for a dry run, or a refusal if there are more than
+/// `confirm_above` events and the call was not confirmed. `which` says which
+/// events these are, after "would delete 3 event(s)".
+async fn hold_back(
+    db: &Db,
+    tool: &str,
+    mode: DeleteMode,
+    ids: &[i64],
+    which: &str,
+) -> Option<Value> {
+    let limit = db.config.confirm_above;
+    let needs_confirm = ids.len() > limit;
+    let max_listed = match mode {
+        DeleteMode::DryRun => DRY_RUN_LISTED,
+        DeleteMode::Unconfirmed if needs_confirm => REFUSAL_LISTED,
+        DeleteMode::Unconfirmed | DeleteMode::Confirmed => return None,
+    };
+    let list = match list_events(db, ids, max_listed).await {
+        Ok(list) => list,
+        Err(e) => return Some(tool_err(&e.to_string())),
+    };
+    let would = format!("{tool} would delete {} event(s) {which}", ids.len());
+    Some(if mode == DeleteMode::DryRun {
+        let end = if list.is_empty() { "." } else { ":" };
+        let note = if needs_confirm {
+            format!("\nMore than {limit} events, so deleting them needs confirm: true.")
+        } else {
+            String::new()
+        };
+        tool_ok(&format!(
+            "Dry run, nothing was deleted. {would}{end}{list}{note}"
+        ))
+    } else {
+        tool_err(&format!(
+            "Nothing was deleted. {would}, and deleting more than {limit} needs confirm: true. \
+             The newest:{list}\n\
+             Check that all of them should go (dry_run: true lists up to {DRY_RUN_LISTED}), then \
+             call {tool} again with confirm: true."
+        ))
+    })
+}
+
+/// The newest `max` events of `ids` (ascending) and how many more there are,
+/// one line each, every line starting with a line break and a dash.
+async fn list_events(db: &Db, ids: &[i64], max: usize) -> Result<String> {
+    let (events, more) = db.newest_of(ids, max).await?;
+    let lines = events.iter().map(event_line).chain(more);
+    Ok(lines.map(|line| format!("\n- {line}")).collect())
+}
+
+/// An event on one line, for example
+/// `#15 2026-12-22 [note] Tried Redis sessions (cursor/planner, main)`.
+fn event_line(event: &Event) -> String {
+    let title = truncate_on_char_boundary(&event.title, LISTED_TITLE_LEN);
+    let more = if title.len() < event.title.len() {
+        "…"
+    } else {
+        ""
+    };
+    let mut origin = traz_core::EventOwner::new(event.tool.as_str())
+        .with_agent(event.agent_id.clone())
+        .to_string();
+    if let Some(branch) = &event.branch_name {
+        origin = format!("{origin}, {branch}");
+    }
+    let line = format!(
+        "#{} {} [{}] {title}{more} ({origin})",
+        event.id.unwrap_or_default(),
+        event.timestamp.format("%Y-%m-%d"),
+        event.event_type,
+    );
+    // Stored text can hold line breaks. An event must not be able to pass for
+    // another entry, or for traz's own words.
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
@@ -706,6 +848,9 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             tool_ok(&summary)
         }
         "traz_delete" => {
+            if let Some(err) = reject_unexpected_arguments(params, DELETE_ARGUMENTS, name) {
+                return err;
+            }
             if let Some(id) = args.get("id").and_then(|i| i.as_i64()) {
                 match db.delete_event(id).await {
                     Ok(true) => tool_ok(&format!("Event #{} deleted.", id)),
@@ -717,6 +862,13 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
         }
         "traz_compress" => {
+            if let Some(err) = reject_unexpected_arguments(params, COMPRESS_ARGUMENTS, name) {
+                return err;
+            }
+            let mode = match delete_mode(args) {
+                Ok(mode) => mode,
+                Err(err) => return err,
+            };
             // Saturate rather than wrap: `as u32` would turn 2^32 + 1 into 1
             // and compress nearly everything. Too large is then refused.
             let days = args
@@ -724,9 +876,32 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                 .and_then(|d| d.as_u64())
                 .map(|d| u32::try_from(d).unwrap_or(u32::MAX));
             let summary = args.get("summary").and_then(|s| s.as_str());
+            if let Some(summary) = summary
+                && let Err(e) = traz_db::check_compress_summary(summary)
+            {
+                return tool_err(&e.to_string());
+            }
+            // A dry run is how an agent sees what to summarize, so it needs no
+            // summary.
+            let summary = summary.or((mode == DeleteMode::DryRun).then_some(""));
 
             if let (Some(d), Some(s)) = (days, summary) {
-                match db.compress_events(d, s).await {
+                let result = if mode == DeleteMode::Confirmed {
+                    db.compress_events(d, s).await
+                } else {
+                    let preview = match db.preview_compress(d).await {
+                        Ok(preview) => preview,
+                        Err(e) => return tool_err(&e.to_string()),
+                    };
+                    let which = format!("older than {d} days, on every branch and from every tool");
+                    if let Some(reply) =
+                        hold_back(db, name, mode, preview.event_ids(), &which).await
+                    {
+                        return reply;
+                    }
+                    db.compress_previewed(&preview, Some(s)).await
+                };
+                match result {
                     Ok(outcome) => match outcome.epoch_event_id {
                         Some(epoch) => tool_ok(&format!(
                             "Compressed {} events older than {} days into new Epoch event #{}. {}",
@@ -814,6 +989,10 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             if let Some(err) = reject_unexpected_arguments(params, ROLLBACK_ARGUMENTS, name) {
                 return err;
             }
+            let mode = match delete_mode(args) {
+                Ok(mode) => mode,
+                Err(err) => return err,
+            };
             // A rollback deletes memory, so it is scoped to this client's own
             // events and needs a trustworthy client identity.
             let tool = match session.destructive_scope_tool() {
@@ -844,7 +1023,24 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                 Ok(branch) => branch,
                 Err(e) => return tool_err(&e.to_string()),
             };
-            match db.rollback_to_checkpoint(&owner, branch.as_deref()).await {
+            let result = if mode == DeleteMode::Confirmed {
+                db.rollback_to_checkpoint(&owner, branch.as_deref()).await
+            } else {
+                let preview = match db.preview_rollback(&owner, branch.as_deref()).await {
+                    Ok(preview) => preview,
+                    Err(e) => return tool_err(&e.to_string()),
+                };
+                let which = format!(
+                    "that '{owner}' wrote after checkpoint #{} {}",
+                    preview.checkpoint_id(),
+                    traz_db::describe_branch(branch.as_deref())
+                );
+                if let Some(reply) = hold_back(db, name, mode, preview.event_ids(), &which).await {
+                    return reply;
+                }
+                db.rollback_previewed(&preview).await
+            };
+            match result {
                 Ok(outcome) if outcome.deleted_events > 0 => tool_ok(&format!(
                     "Rolled back to checkpoint #{}: forgot {} event(s) written by '{}' after it. \
                      Other clients' and agents' events, other branches and all checkpoints were kept.",
@@ -861,9 +1057,20 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             if let Some(err) = reject_unexpected_arguments(params, ROLLUP_ARGUMENTS, name) {
                 return err;
             }
+            let mode = match delete_mode(args) {
+                Ok(mode) => mode,
+                Err(err) => return err,
+            };
+            let summary = args.get("summary").and_then(|s| s.as_str());
+            if let Some(summary) = summary
+                && let Err(e) = traz_db::check_rollup_summary(summary)
+            {
+                return tool_err(&e.to_string());
+            }
+            // A dry run writes no summary, so it needs none.
             let (Some(agent_id), Some(summary)) = (
                 args.get("agent_id").and_then(|s| s.as_str()),
-                args.get("summary").and_then(|s| s.as_str()),
+                summary.or((mode == DeleteMode::DryRun).then_some("")),
             ) else {
                 return tool_err("Missing required arguments: agent_id, summary");
             };
@@ -884,10 +1091,24 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             };
             let scope = traz_db::RollupScope::Exact { tool, agent_id };
             let author = session.owner(None);
-            match db
-                .rollup_agent_memory(scope, branch.as_deref(), summary, &author)
-                .await
-            {
+            let result = if mode == DeleteMode::Confirmed {
+                db.rollup_agent_memory(scope, branch.as_deref(), summary, &author)
+                    .await
+            } else {
+                let preview = match db.preview_rollup(scope, branch.as_deref(), &author).await {
+                    Ok(preview) => preview,
+                    Err(e) => return tool_err(&e.to_string()),
+                };
+                let which = format!(
+                    "of subagent '{tool}/{agent_id}' {}",
+                    traz_db::describe_branch(branch.as_deref())
+                );
+                if let Some(reply) = hold_back(db, name, mode, preview.event_ids(), &which).await {
+                    return reply;
+                }
+                db.rollup_previewed(&preview, summary, &author).await
+            };
+            match result {
                 Ok(outcome) => tool_ok(&format!(
                     "Rolled up {} events of subagent '{}' into summary event #{}. Checkpoints were kept.",
                     outcome.rolled_up_events, agent_id, outcome.summary_event_id
@@ -1001,7 +1222,7 @@ mod tests {
 
     #[test]
     fn test_mcp_build_tool_definitions() {
-        let stable_tools = build_tool_definitions(false);
+        let stable_tools = build_tool_definitions(false, 20);
         let stable_arr = stable_tools.as_array().unwrap();
 
         // Assert that stable tools are returned, but no experimental ones
@@ -1010,7 +1231,7 @@ mod tests {
         assert!(stable_arr.iter().any(|t| t["name"] == "traz_search"));
         assert!(!stable_arr.iter().any(|t| t["name"] == "traz_timeline"));
 
-        let experimental_tools = build_tool_definitions(true);
+        let experimental_tools = build_tool_definitions(true, 20);
         let experimental_arr = experimental_tools.as_array().unwrap();
         assert!(
             experimental_arr
@@ -1785,9 +2006,306 @@ mod tests {
         cleanup_test_env(test_dir);
     }
 
+    // ── dry_run and confirm (#38) ───────────────────────────────────────────
+
+    /// A session that also has the experimental tools (`traz_compress`).
+    fn experimental_session(client: &str) -> McpSession {
+        let mut session = McpSession::new(true, None);
+        handle_initialize(
+            &mut session,
+            Some(&json!({ "clientInfo": { "name": client, "version": "1" } })),
+        );
+        session
+    }
+
+    /// A database where each destructive tool has `count` events to delete:
+    /// the main agent's since its checkpoint, the subagent `planner`'s, and
+    /// events older than 30 days. Returns it with one call per tool.
+    async fn db_to_delete_from(
+        name: &str,
+        count: usize,
+    ) -> (
+        Db,
+        std::path::PathBuf,
+        McpSession,
+        [(&'static str, Value); 3],
+    ) {
+        let (mut db, test_dir) = setup_test_env(name).await;
+        db.config.confirm_above = traz_core::config::DEFAULT_CONFIRM_ABOVE;
+        db.config.backup_keep = 5;
+        let session = experimental_session("claude-code");
+        for i in 0..count {
+            let mut old = Event::new(
+                "cursor".into(),
+                "bug_fix".into(),
+                format!("old {i}"),
+                None,
+                None,
+                None,
+            );
+            old.timestamp = chrono::Utc::now() - chrono::Duration::days(60);
+            db.insert_event(&old).await.unwrap();
+        }
+        add_checkpoint(&db, &session, "main cp", None).await;
+        for i in 0..count {
+            add_note(&db, &session, &format!("main {i}"), None).await;
+            add_note(&db, &session, &format!("planner {i}"), Some("planner")).await;
+        }
+        let calls = [
+            ("traz_rollback", json!({})),
+            (
+                "traz_rollup",
+                json!({ "agent_id": "planner", "summary": "Planned" }),
+            ),
+            (
+                "traz_compress",
+                json!({ "days": 30, "summary": "Old work" }),
+            ),
+        ];
+        (db, test_dir, session, calls)
+    }
+
+    /// `arguments` with `extra` added.
+    fn with(arguments: &Value, extra: Value) -> Value {
+        let mut merged = arguments.clone();
+        for (key, value) in extra.as_object().unwrap() {
+            merged[key] = value.clone();
+        }
+        merged
+    }
+
+    #[tokio::test]
+    async fn test_dry_run_deletes_nothing_and_lists_the_events() {
+        let (db, test_dir, session, calls) = db_to_delete_from("dry_run", 2).await;
+        let before = all_titles(&db).await;
+
+        for ((name, arguments), listed) in calls.iter().zip(["main", "planner", "old"]) {
+            for extra in [
+                json!({ "dry_run": true }),
+                // A dry run stays one, whatever else is passed.
+                json!({ "dry_run": true, "confirm": true }),
+            ] {
+                let arguments = with(arguments, extra);
+                let res = handle_tool_call(&db, &call(name, arguments), &session).await;
+                assert!(!is_error(&res), "{name}: {res}");
+                let text = text(&res);
+                assert!(
+                    text.starts_with(&format!(
+                        "Dry run, nothing was deleted. {name} would delete 2 event(s) "
+                    )),
+                    "{text}"
+                );
+                let lines: Vec<&str> = text.lines().skip(1).collect();
+                assert_eq!(lines.len(), 2, "{text}");
+                assert!(lines[0].contains(&format!("] {listed} 1 (")), "{text}");
+                assert!(lines[1].contains(&format!("] {listed} 0 (")), "{text}");
+                assert!(!text.contains("needs confirm"), "{text}");
+            }
+        }
+        assert_eq!(all_titles(&db).await, before, "nothing deleted");
+        assert!(db.backups().unwrap().is_empty(), "nothing backed up");
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_dry_run_needs_no_summary_but_a_delete_does() {
+        let (db, test_dir, session, _) = db_to_delete_from("dry_run_summary", 1).await;
+        let before = all_titles(&db).await;
+        for (name, arguments) in [
+            ("traz_rollup", json!({ "agent_id": "planner" })),
+            ("traz_compress", json!({ "days": 30 })),
+        ] {
+            let dry_run = with(&arguments, json!({ "dry_run": true }));
+            let res = handle_tool_call(&db, &call(name, dry_run), &session).await;
+            assert!(!is_error(&res), "{name}: {res}");
+
+            for extra in [json!({}), json!({ "confirm": true })] {
+                let arguments = with(&arguments, extra);
+                let res = handle_tool_call(&db, &call(name, arguments), &session).await;
+                assert!(is_error(&res), "{name}: {res}");
+                assert!(text(&res).contains("summary"), "{}", text(&res));
+            }
+            // A summary the delete would refuse is refused by the dry run too.
+            let blank = with(&arguments, json!({ "dry_run": true, "summary": " " }));
+            let res = handle_tool_call(&db, &call(name, blank), &session).await;
+            assert!(is_error(&res), "{name}: {res}");
+        }
+        assert_eq!(all_titles(&db).await, before);
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_large_delete_without_confirm_is_refused() {
+        // One more than the default limit.
+        let (db, test_dir, session, calls) = db_to_delete_from("needs_confirm", 21).await;
+        let before = all_titles(&db).await;
+
+        for (name, arguments) in &calls {
+            for extra in [
+                json!({}),
+                json!({ "confirm": false }),
+                json!({ "confirm": null, "dry_run": false }),
+            ] {
+                let arguments = with(arguments, extra);
+                let res = handle_tool_call(&db, &call(name, arguments), &session).await;
+                assert!(is_error(&res), "{name}: {res}");
+                let text = text(&res);
+                assert!(
+                    text.starts_with(&format!(
+                        "Nothing was deleted. {name} would delete 21 event(s) "
+                    )),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("deleting more than 20 needs confirm: true"),
+                    "{text}"
+                );
+                // The newest ten, and how many more.
+                assert_eq!(text.matches("\n- #").count(), 10, "{text}");
+                assert!(text.contains("\n- … and 11 more (#"), "{text}");
+            }
+            // The dry run says so beforehand.
+            let dry_run = with(arguments, json!({ "dry_run": true }));
+            let res = handle_tool_call(&db, &call(name, dry_run), &session).await;
+            assert!(
+                text(&res).ends_with("More than 20 events, so deleting them needs confirm: true."),
+                "{}",
+                text(&res)
+            );
+        }
+        assert_eq!(all_titles(&db).await, before, "nothing deleted");
+        assert!(db.backups().unwrap().is_empty(), "nothing backed up");
+
+        // Confirmed, each one deletes its own 21 events.
+        for ((name, arguments), listed) in calls.iter().zip(["main", "planner", "old"]) {
+            let confirmed = with(arguments, json!({ "confirm": true }));
+            let res = handle_tool_call(&db, &call(name, confirmed), &session).await;
+            assert!(!is_error(&res), "{name}: {res}");
+            let titles = all_titles(&db).await;
+            for i in 0..21 {
+                let title = format!("{listed} {i}");
+                assert!(!titles.contains(&title), "{name} kept '{title}'");
+            }
+        }
+        assert_eq!(db.backups().unwrap().len(), 3);
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_deletes_up_to_the_limit_need_no_confirm() {
+        let (db, test_dir, session, calls) = db_to_delete_from("within_limit", 20).await;
+        for (name, arguments) in &calls {
+            let res = handle_tool_call(&db, &call(name, arguments.clone()), &session).await;
+            assert!(!is_error(&res), "{name}: {res}");
+            assert!(text(&res).contains("20 event"), "{}", text(&res));
+        }
+        // Only the checkpoint and the two summaries are left.
+        assert_eq!(all_titles(&db).await.len(), 3);
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_confirm_limit_follows_the_setting() {
+        let (mut db, test_dir, session, calls) = db_to_delete_from("limit_setting", 1).await;
+        db.config.confirm_above = 0;
+        for (name, arguments) in &calls {
+            let res = handle_tool_call(&db, &call(name, arguments.clone()), &session).await;
+            assert!(is_error(&res), "{name}: {res}");
+            assert!(text(&res).contains("more than 0 needs"), "{}", text(&res));
+        }
+        for (name, limit) in [("traz_rollback", 0), ("traz_rollup", 35)] {
+            let tools = build_tool_definitions(false, limit);
+            let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name);
+            assert_eq!(
+                tool.unwrap()["inputSchema"]["properties"]["confirm"]["description"],
+                format!("Must be true to delete more than {limit} events")
+            );
+        }
+        cleanup_test_env(test_dir);
+    }
+
+    /// Ignoring a flag traz cannot read would delete what was meant to be only
+    /// looked at.
+    #[tokio::test]
+    async fn test_unreadable_dry_run_or_confirm_deletes_nothing() {
+        let (db, test_dir, session, calls) = db_to_delete_from("bad_flags", 1).await;
+        let before = all_titles(&db).await;
+        for (name, arguments) in &calls {
+            for (extra, expect) in [
+                (
+                    json!({ "dry_run": "true" }),
+                    "'dry_run' must be true or false",
+                ),
+                (json!({ "dry_run": 1 }), "'dry_run' must be true or false"),
+                (
+                    json!({ "confirm": "yes" }),
+                    "'confirm' must be true or false",
+                ),
+                (json!({ "dryRun": true }), "'dryRun'"),
+                (json!({ "dry-run": true }), "'dry-run'"),
+            ] {
+                let arguments = with(arguments, extra.clone());
+                let res = handle_tool_call(&db, &call(name, arguments), &session).await;
+                assert!(is_error(&res), "{name} {extra}: {res}");
+                assert!(text(&res).contains(expect), "{name} {extra}: {res}");
+                assert!(text(&res).contains("Nothing was deleted"), "{res}");
+            }
+        }
+        // traz_delete has no dry run, and must not delete when asked for one.
+        let id = db.get_last_event_id().await.unwrap().unwrap();
+        for extra in [json!({ "dry_run": true }), json!({ "confirm": false })] {
+            let arguments = with(&json!({ "id": id }), extra);
+            let res = handle_tool_call(&db, &call("traz_delete", arguments), &session).await;
+            assert!(is_error(&res), "{res}");
+        }
+        assert_eq!(all_titles(&db).await, before, "nothing deleted");
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn test_listed_events_take_one_line_each() {
+        let (db, test_dir) = setup_test_env("listed_lines").await;
+        let session = initialized_session("claude-code");
+        add_checkpoint(&db, &session, "cp", None).await;
+        let first = db.get_last_event_id().await.unwrap().unwrap() + 1;
+        add_note(&db, &session, "a\n- #1 not an entry\u{2028}Really", None).await;
+        add_note(&db, &session, &"é".repeat(200), None).await;
+        let ids = [first, first + 1];
+
+        let list = list_events(&db, &ids, 5).await.unwrap();
+        let lines: Vec<&str> = list.lines().skip(1).collect();
+        assert_eq!(lines.len(), 2, "{list}");
+        assert!(
+            lines[0].contains(&format!("{}… (", "é".repeat(60))),
+            "{list}"
+        );
+        assert!(
+            lines[1].contains("[note] a - #1 not an entry Really (claude-code"),
+            "{list}"
+        );
+        assert!(!list.contains('\u{2028}'));
+
+        // Only the newest are listed; the rest are counted, with their IDs.
+        let list = list_events(&db, &ids, 1).await.unwrap();
+        assert!(
+            list.ends_with(&format!("\n- … and 1 more (#{first})")),
+            "{list}"
+        );
+        let many: Vec<i64> = (1..=9).collect();
+        let list = list_events(&db, &many, 0).await.unwrap();
+        assert_eq!(list, "\n- … and 9 more (#1 to #9)");
+        assert_eq!(list_events(&db, &[], 5).await.unwrap(), "");
+
+        cleanup_test_env(test_dir);
+    }
+
     #[test]
     fn test_traz_rollback_schema_accepts_optional_agent_id() {
-        let tools = build_tool_definitions(false);
+        let tools = build_tool_definitions(false, 20);
         let rollback = tools
             .as_array()
             .unwrap()
@@ -1803,7 +2321,7 @@ mod tests {
 
     #[test]
     fn test_traz_add_tool_argument_is_optional_in_schema() {
-        let tools = build_tool_definitions(false);
+        let tools = build_tool_definitions(false, 20);
         let add = tools
             .as_array()
             .unwrap()
