@@ -8,6 +8,7 @@ use traz_db::Db;
 
 use crate::notes;
 use crate::session::McpSession;
+use crate::show;
 
 #[allow(dead_code)]
 const STABLE_TOOLS: &[&str] = &[
@@ -351,28 +352,6 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
             }
         }),
         json!({
-            "name": "traz_show",
-            "description": "Show the full, unabridged details of a specific engineering event by its ID.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "number", "description": "The ID of the event to view" }
-                },
-                "required": ["id"]
-            }
-        }),
-        json!({
-            "name": "traz_diff",
-            "description": "Show the full code diff (patch) associated with a specific engineering event by its ID, if any.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "number", "description": "The ID of the event" }
-                },
-                "required": ["id"]
-            }
-        }),
-        json!({
             "name": "traz_recap",
             "description": "Get a time-bounded summary of recent engineering activity. Perfect for morning standups or quick 'what happened recently?' context. Returns events from the last N hours in a clean, human-readable format. Token-efficient by design.",
             "inputSchema": {
@@ -384,6 +363,7 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
             }
         }),
     ];
+    tools.extend(show::definitions());
     tools.extend(notes::definitions());
 
     if experimental {
@@ -973,27 +953,19 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                 tool_err("Missing required arguments: days, summary")
             }
         }
-        "traz_notes" | "traz_save_note" => match notes::call(db, name, params, session).await {
-            Ok(text) => tool_ok(&text),
-            Err(e) => tool_err(&format!("{e:#}")),
-        },
+        "traz_notes" | "traz_save_note" => answer(notes::call(db, name, params, session).await),
         "traz_show" => {
             // The user says "look at n3" about an internal note.
             if let Some(id) = args.get("id").and_then(Value::as_str)
                 && id.trim_start().starts_with(['n', 'N'])
                 && let Some(id) = parse_note_id(id)
             {
-                return match notes::show(db, id, session).await {
-                    Ok(text) => tool_ok(&text),
-                    Err(e) => tool_err(&format!("{e:#}")),
-                };
+                return answer(notes::show(db, id, session).await);
             }
             if let Some(id_val) = args.get("id") {
                 if let Some(id) = id_val.as_i64() {
                     match db.get_event(id).await {
-                        Ok(Some(event)) => {
-                            tool_ok(&serde_json::to_string_pretty(&event).unwrap_or_default())
-                        }
+                        Ok(Some(event)) => answer(show::event(event)),
                         Ok(None) => tool_err(&format!("Event {} not found.", id)),
                         Err(e) => tool_err(&e.to_string()),
                     }
@@ -1004,27 +976,7 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                 tool_err("Missing required argument: id")
             }
         }
-        "traz_diff" => {
-            if let Some(id_val) = args.get("id") {
-                if let Some(id) = id_val.as_i64() {
-                    match db.get_event(id).await {
-                        Ok(Some(event)) => {
-                            if let Some(diff) = event.diff {
-                                tool_ok(&diff)
-                            } else {
-                                tool_ok("This event has no associated code diff.")
-                            }
-                        }
-                        Ok(None) => tool_err(&format!("Event {} not found.", id)),
-                        Err(e) => tool_err(&e.to_string()),
-                    }
-                } else {
-                    tool_err("Argument 'id' must be an integer.")
-                }
-            } else {
-                tool_err("Missing required argument: id")
-            }
-        }
+        "traz_diff" => answer(show::diff(db, params).await),
         "traz_checkpoint" => {
             let summary = args
                 .get("summary")
@@ -1246,6 +1198,13 @@ fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+fn answer(result: Result<String>) -> Value {
+    match result {
+        Ok(text) => tool_ok(&text),
+        Err(e) => tool_err(&format!("{e:#}")),
+    }
 }
 
 fn tool_ok(text: &str) -> Value {

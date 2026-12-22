@@ -13,10 +13,17 @@ pub const MAX_RANGE_COMMITS: usize = 200;
 /// Most files stored with one event (the database's limit).
 const MAX_EVENT_FILES: usize = 100;
 
+/// Git, set to write file names as they are, not as `"caf\303\251.txt"`.
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.quotepath=off"]);
+    cmd
+}
+
 /// Run git with `args` in `dir` (the current directory if `None`) and
 /// return its stdout.
 fn git_in(dir: Option<&Path>, args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
@@ -239,7 +246,7 @@ pub fn diff_of_files(root: &Path, files: &[String]) -> Option<String> {
         }
         // `git diff --no-index` exits 1 when the files differ, so read its
         // output directly instead of through `git_in`.
-        if let Ok(out) = Command::new("git")
+        if let Ok(out) = git_command()
             .args(["diff", "--no-color", "--no-index", "--", "/dev/null", file])
             .current_dir(root)
             .output()
@@ -273,14 +280,14 @@ pub fn uncommitted_files() -> Result<Vec<String>> {
 
 /// Get uncommitted changes (staged and unstaged) in the repository as a diff patch.
 pub fn get_uncommitted_diff() -> Result<Option<String>> {
-    let output = Command::new("git")
+    let output = git_command()
         .args(["diff", "HEAD", "--no-color"])
         .output()
         .context("Failed to run git diff")?;
 
     if !output.status.success() {
         // Head might not exist yet if completely empty repo
-        let init_output = Command::new("git")
+        let init_output = git_command()
             .args(["diff", "--no-color"])
             .output()
             .context("Failed to run git diff fallback")?;
@@ -1240,6 +1247,30 @@ mod tests {
             .to_string();
         assert!(err.contains("incomplete traz section"), "{err}");
         assert_eq!(fs::read_to_string(&hook).unwrap(), broken, "left as it was");
+    }
+
+    /// Git writes them as `"caf\303\251.txt"` unless told otherwise.
+    #[test]
+    fn file_names_in_any_language_are_recorded_as_they_are() {
+        let dir = repo();
+        commit(&dir.0, "café.txt", "one\n", "first");
+        let event = capture_commit_in(Some(&dir.0), "HEAD").unwrap();
+        assert_eq!(event.files.as_deref(), Some(&["café.txt".to_string()][..]));
+        assert!(event.diff.unwrap().contains("+++ b/café.txt"));
+
+        // A changed file, and a new one that git does not know yet.
+        fs::write(dir.0.join("café.txt"), "two\n").unwrap();
+        fs::write(dir.0.join("日本語.txt"), "three\n").unwrap();
+        let files = ["café.txt", "日本語.txt"].map(String::from);
+        let diff = diff_of_files(&dir.0, &files).unwrap();
+        assert!(
+            diff.contains("+++ b/café.txt") && diff.contains("+two"),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("+++ b/日本語.txt") && diff.contains("+three"),
+            "{diff}"
+        );
     }
 
     #[test]

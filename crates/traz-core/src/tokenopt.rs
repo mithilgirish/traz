@@ -129,25 +129,14 @@ pub fn compact_relative_time(timestamp: &chrono::DateTime<chrono::Utc>) -> Strin
 ///
 /// Example output: `"+42/-15 in 3 files (auth.rs, middleware.rs, config.rs)"`
 pub fn summarize_diff(diff: &str) -> String {
-    let mut additions: usize = 0;
-    let mut deletions: usize = 0;
-    let mut files: Vec<String> = Vec::new();
-
-    for line in diff.lines() {
-        if line.starts_with("+++ b/") || line.starts_with("+++ a/") {
-            let path = line
-                .trim_start_matches("+++ b/")
-                .trim_start_matches("+++ a/");
-            // Extract just the filename
-            if let Some(name) = path.rsplit('/').next()
-                && !files.contains(&name.to_string())
-            {
-                files.push(name.to_string());
-            }
-        } else if line.starts_with('+') && !line.starts_with("+++") {
-            additions += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            deletions += 1;
+    let parts = crate::diff::split(diff);
+    let additions: usize = parts.iter().map(|file| file.added).sum();
+    let deletions: usize = parts.iter().map(|file| file.removed).sum();
+    let mut files: Vec<&str> = Vec::new();
+    for file in &parts {
+        let name = file.path.rsplit('/').next().unwrap_or_default();
+        if !name.is_empty() && !files.contains(&name) {
+            files.push(name);
         }
     }
 
@@ -162,7 +151,7 @@ pub fn summarize_diff(diff: &str) -> String {
             files.join(", ")
         )
     } else {
-        let shown: Vec<&str> = files.iter().take(2).map(|s| s.as_str()).collect();
+        let shown = &files[..2];
         format!(
             "+{additions}/-{deletions} in {} ({}, +{} more)",
             pluralize(files.len(), "file"),
