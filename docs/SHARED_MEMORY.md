@@ -1,0 +1,67 @@
+# Share memory between Claude Code, Cursor and Codex
+
+You fix a bug with Claude Code in the morning. In the afternoon you open Cursor or Codex, and it knows nothing about it, so you explain everything again. traz gives them one memory: a timeline of your project that every tool can read. This guide is for traz v0.1.1.
+
+---
+
+## Why each tool starts from zero
+
+Rules files such as `CLAUDE.md`, `AGENTS.md` and `.cursorrules` tell an agent how to work in your project. They don't say what happened in it yesterday. Chat history does, but it stays in the tool where the chat took place.
+
+traz keeps that history in your project instead, in `.traz/traz.db`, and gives it to any tool that supports the Model Context Protocol (MCP). It's free and open source, needs no account, and the file stays on your machine.
+
+---
+
+## Set it up
+
+[Install traz](./QUICKSTART.md#step-1-install), then run this in your project:
+
+```bash
+traz init
+```
+
+It finds Claude Code, Codex, Cursor, Antigravity and OpenCode, asks once, and connects them. Restart your tools afterwards. For one tool, or to do it by hand, see [Connect your tool](./MCP_INTEGRATION.md#connect-your-tool).
+
+---
+
+## Hand work from one tool to the next
+
+1. **Work as usual.** Your git commits are recorded with their files and diff. So is each Claude Code turn that edits files. The other agents record their fixes and decisions with the `traz_add` tool, which the rules from `traz init` ask them to do.
+2. **Before a long chat gets too long,** ask the agent for a checkpoint. It saves where you are and what's left.
+3. **Open another tool** and ask what you were working on. It calls `traz_recent` and reads the answer.
+
+You can see the same timeline yourself:
+
+```bash
+traz recent                  # the latest events
+traz search "token refresh"  # find a fix or a decision
+traz tui                     # browse everything
+```
+
+---
+
+## Questions
+
+### Does Claude Code remember my previous sessions with traz?
+
+Yes. A new session reads the latest events and the last checkpoint with `traz_recent`. Turns that edit files are recorded for you; turns that only answer questions are not.
+
+### Does Cursor or Codex record everything too?
+
+Not every turn. They record what their agent passes to `traz_add`. Your commits are always recorded, whichever tool wrote the code, as long as the git hooks from `traz init` are installed.
+
+### Does my code leave my computer?
+
+traz has no cloud service and doesn't upload your timeline. The AI tool you connect reads your timeline and sends what it reads to its own model provider, as it does with your code. See [Privacy and security](./USER_GUIDE.md#privacy-and-security).
+
+### Are passwords and API keys stored?
+
+traz replaces secrets it recognises with `[REDACTED]` before storing anything, and leaves out the diffs of files such as `.env`. It can't recognise every secret, so keep them out of your commits and prompts.
+
+### Does it work with other MCP clients?
+
+Yes, with any tool that can start a stdio MCP server: use the command `traz` with the argument `mcp`.
+
+### Does it work on Windows, macOS and Linux?
+
+Yes, all three. See the [Quickstart](./QUICKSTART.md).

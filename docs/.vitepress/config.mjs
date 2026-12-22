@@ -1,31 +1,27 @@
 import { defineConfig } from 'vitepress'
+import { site, transformPageData } from './seo.mjs'
 
 export default defineConfig({
   title: "traz",
   titleTemplate: false,
   description: "traz records your commits and your agents' work, keeps it on your machine, and hands it to whichever AI coding tool you open next.",
+  // vercel.json serves /PAGE from PAGE.html. Its own `cleanUrls` would also redirect
+  // public/google*.html, and Search Console wants that file without a redirect.
   cleanUrls: true,
-  
+  transformPageData,
+
   head: [
-    ['link', { rel: 'icon', href: '/favicon.png' }],
+    ['link', { rel: 'icon', type: 'image/png', sizes: '96x96', href: '/favicon.png' }],
+    ['link', { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' }],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/logo.svg' }],
     ['meta', { name: 'theme-color', media: '(prefers-color-scheme: light)', content: '#ffffff' }],
     ['meta', { name: 'theme-color', media: '(prefers-color-scheme: dark)', content: '#000000' }],
-    ['meta', { property: 'og:type', content: 'website' }],
-    ['meta', { property: 'og:locale', content: 'en' }],
-    ['meta', { property: 'og:title', content: 'traz, one memory for every AI coding tool' }],
-    ['meta', { property: 'og:site_name', content: 'traz' }],
-    ['meta', { property: 'og:image', content: 'https://traz.mithilgirish.dev/logo.png' }],
-    ['meta', { property: 'og:url', content: 'https://traz.mithilgirish.dev/' }],
-    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
-    ['meta', { name: 'twitter:image', content: 'https://traz.mithilgirish.dev/logo.png' }],
-    ['meta', { name: 'robots', content: 'index, follow' }],
     // Optimize for AI agents browsing the docs
     ['link', { rel: 'alternate', type: 'text/plain', title: 'LLM-friendly text', href: '/llms.txt' }]
   ],
 
   sitemap: {
-    hostname: 'https://traz.mithilgirish.dev'
+    hostname: site
   },
 
   themeConfig: {
@@ -51,6 +47,7 @@ export default defineConfig({
         text: 'Getting Started',
         items: [
           { text: 'Quickstart', link: '/QUICKSTART' },
+          { text: 'Shared Memory', link: '/SHARED_MEMORY' },
           { text: 'User Guide', link: '/USER_GUIDE' }
         ]
       },
