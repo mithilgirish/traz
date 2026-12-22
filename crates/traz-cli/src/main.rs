@@ -6,6 +6,7 @@ mod cuby;
 mod delete_cmd;
 mod display;
 mod note_cmd;
+mod prompt_cmd;
 mod safety_cmd;
 
 use anyhow::{Context, Result};
@@ -274,6 +275,7 @@ async fn run_command(
                         if chosen.len() == 1 { "it" } else { "them" }
                     );
                 }
+                prompt_cmd::offer(&db, &env.project, Confirmation::from_yes(yes))?;
             }
             println!();
         }
@@ -650,10 +652,17 @@ async fn run_command(
             note_cmd::run_notes(&db, &config.db_path, command).await?;
         }
 
+        Commands::Prompts { command } => prompt_cmd::run_prompts(&db, command).await?,
+
         Commands::Show {
             id: Shown::Note(id),
             json,
         } => note_cmd::run_show(&db, id, json).await?,
+
+        Commands::Show {
+            id: Shown::Prompt(id),
+            json,
+        } => prompt_cmd::run_show(&db, id, json).await?,
 
         Commands::Show {
             id: Shown::Event(id),
@@ -799,6 +808,7 @@ async fn run_command(
         Commands::Stats { json } => {
             let count = db.count_events().await?;
             let notes = db.count_notes().await?;
+            let prompts = db.count_prompts().await?;
             let by_tool = db.get_stats().await?;
 
             if json {
@@ -809,6 +819,7 @@ async fn run_command(
                 let data = serde_json::json!({
                     "total_events": count,
                     "notes": { "open": notes.open, "done": notes.done },
+                    "prompts": prompts,
                     "db_path": config.db_path.display().to_string(),
                     "by_tool": tools,
                     "version": env!("CARGO_PKG_VERSION"),
@@ -821,6 +832,9 @@ async fn run_command(
                 print_header("traz stats");
                 println!("  Total events:   {}", count);
                 println!("  Internal notes: {}", note_cmd::describe_counts(notes));
+                if prompts > 0 {
+                    println!("  Saved prompts:  {prompts}");
+                }
                 println!("  Database:       {}", config.db_path.display());
                 if !by_tool.is_empty() {
                     println!();
@@ -1055,6 +1069,10 @@ async fn run_command(
                     print_doctor_backups(&database);
                     copies_work = safety_cmd::print_doctor_safety(&database).await;
                     print_doctor_capture();
+                    println!(
+                        "     - Your Prompts:     {DIM}{}{RESET}",
+                        prompt_cmd::describe(&database).await?
+                    );
                 }
                 Err(e) => {
                     println!(

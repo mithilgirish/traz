@@ -239,6 +239,12 @@ pub fn branch_name_in(dir: &Path) -> Option<String> {
         .and_then(|scope| scope.branch_name())
 }
 
+/// The short ID of the commit checked out in the repository at `dir`.
+pub fn commit_in(dir: &Path) -> Option<String> {
+    let id = git_in(Some(dir), &["rev-parse", "--short", "HEAD"]).ok()?;
+    Some(id.trim().to_owned()).filter(|id| !id.is_empty())
+}
+
 /// The uncommitted changes to `files` (relative to `root`) against `HEAD`,
 /// including new files git does not track yet, at most [`MAX_COMMIT_DIFF`]
 /// bytes, or `None` if there are none.

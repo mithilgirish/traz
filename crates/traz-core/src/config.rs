@@ -1,3 +1,4 @@
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -29,6 +30,11 @@ pub struct TrazConfig {
     /// project, one a day. `0` turns them off.
     #[serde(default = "default_safety_copies")]
     pub safety_copies: usize,
+    /// Whether to save the prompts given to Claude Code, each with a short form
+    /// of the reply (see [`crate::prompt`]). `None` means that nobody was asked
+    /// yet, so nothing is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_prompts: Option<bool>,
     /// Where the safety copies of all projects go: `$TRAZ_SAFETY_DIR`, if that
     /// is a full path, or a folder in the user's data folder. Not in
     /// `config.toml`, because that file gets lost together with the memory.
@@ -171,17 +177,47 @@ impl TrazConfig {
             backup_keep: DEFAULT_BACKUP_KEEP,
             confirm_above: DEFAULT_CONFIRM_ABOVE,
             safety_copies: DEFAULT_SAFETY_COPIES,
+            save_prompts: None,
             safety_dir: None,
         }
     }
 
+    /// Whether prompts are saved. Only an explicit yes counts.
+    pub fn saves_prompts(&self) -> bool {
+        self.save_prompts == Some(true)
+    }
+
+    /// Turn saving prompts on or off in `config.toml`. The rest of the file
+    /// stays as it is, comments included.
+    pub fn set_save_prompts(&mut self, on: bool) -> anyhow::Result<()> {
+        let path = self.data_dir().join("config.toml");
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("Could not read {}", path.display())),
+        };
+        let invalid = || format!("{} is invalid, so it was not changed", path.display());
+        let mut file: toml_edit::DocumentMut = content.parse().with_context(invalid)?;
+        file["save_prompts"] = toml_edit::value(on);
+        let content = file.to_string();
+        // traz ignores a file with a wrong value as a whole.
+        toml::from_str::<Self>(&content).with_context(invalid)?;
+        self.write(&content)?;
+        self.save_prompts = Some(on);
+        Ok(())
+    }
+
     /// Persist the current configuration to config.toml in the database directory.
     pub fn save(&self) -> anyhow::Result<()> {
+        self.write(&toml::to_string_pretty(self)?)
+    }
+
+    /// Replace the content of config.toml.
+    fn write(&self, content: &str) -> anyhow::Result<()> {
         let parent = self.db_path.parent().unwrap_or(Path::new("."));
         let config_path = parent.join("config.toml");
         std::fs::create_dir_all(parent)?;
 
-        let content = toml::to_string_pretty(self)?;
         let temp_path = parent.join(format!(".config.toml.tmp.{}", std::process::id()));
 
         std::fs::write(&temp_path, content)?;
@@ -316,6 +352,37 @@ mod tests {
             let used = safety_dir(Path::new(other));
             assert!(used.is_none_or(|dir| dir.is_absolute() && dir != full));
         }
+    }
+
+    #[test]
+    fn saving_prompts_is_off_until_someone_turns_it_on() {
+        let _environment = environment();
+        let (db_path, test_dir) = get_unique_temp_db_path("save_prompts");
+        let file = test_dir.join("config.toml");
+        let load = || TrazConfig::load_or_default(db_path.clone());
+
+        let mut config = load();
+        assert_eq!((config.save_prompts, config.saves_prompts()), (None, false));
+        config.set_save_prompts(true).unwrap();
+        assert!(config.saves_prompts() && load().saves_prompts());
+        config.set_save_prompts(false).unwrap();
+        assert_eq!(load().save_prompts, Some(false), "asked, and it is a no");
+
+        // What the user wrote in the file stays.
+        let written = "# keep more\nbackup_keep = 9 # nine\n";
+        fs::write(&file, written).unwrap();
+        load().set_save_prompts(true).unwrap();
+        let content = fs::read_to_string(&file).unwrap();
+        assert_eq!(content, format!("{written}save_prompts = true\n"));
+        assert_eq!(load().backup_keep, 9);
+
+        for invalid in ["backup_keep = \n", "backup_keep = \"nine\"\n"] {
+            fs::write(&file, invalid).unwrap();
+            let error = load().set_save_prompts(true).unwrap_err();
+            assert!(error.to_string().contains("not changed"), "{error}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), invalid);
+        }
+        let _ = fs::remove_dir_all(test_dir);
     }
 
     #[test]

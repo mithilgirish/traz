@@ -225,7 +225,8 @@ impl Db {
                  CREATE INDEX IF NOT EXISTS idx_events_branch_name  ON events(branch_name);
                  CREATE INDEX IF NOT EXISTS idx_events_is_checkpoint ON events(is_checkpoint);
                  CREATE INDEX IF NOT EXISTS idx_events_parent_event_id ON events(parent_event_id);
-                 CREATE INDEX IF NOT EXISTS idx_events_agent_id     ON events(agent_id);",
+                 CREATE INDEX IF NOT EXISTS idx_events_agent_id     ON events(agent_id);
+                 CREATE INDEX IF NOT EXISTS idx_events_uuid         ON events(uuid);",
             )
             .await?;
 
@@ -296,9 +297,12 @@ impl Db {
                 .await?;
         }
 
-        // Step 6: Create the table of internal notes
+        // Step 6: Create the tables of internal notes and saved prompts
         self.conn
             .execute_batch(crate::queries::notes::CREATE_TABLE)
+            .await?;
+        self.conn
+            .execute_batch(crate::queries::prompts::CREATE_TABLE)
             .await?;
 
         Ok(())

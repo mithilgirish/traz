@@ -29,6 +29,7 @@ When a tool connects, traz sends it short instructions: read the latest events a
 | `traz_rollup` | Fold a subagent's events into one summary |
 | `traz_notes` | From v0.1.2: list the [internal notes](#internal-notes), or read one |
 | `traz_save_note` | From v0.1.2: write an internal note, or change one, when you ask for it |
+| `traz_prompts` | From v0.1.2, if you turn it on: list the [prompts you gave Claude Code](#saved-prompts), or read one |
 
 Three more are off by default because they may change: `traz_timeline`, `traz_delete` and `traz_compress`. Set `TRAZ_EXPERIMENTAL=1` in the server's environment to turn them on.
 
@@ -95,6 +96,19 @@ The notes are yours, so the instructions tell agents to read or write one only w
 - **Names.** Every note records who wrote it and who changed it last, by the client's name (see [Event ownership](#event-ownership)).
 
 When Claude Code starts a session, traz tells it how many notes are open, but not what they say.
+
+### Saved prompts
+
+From v0.1.2, `traz prompts on` saves every prompt you give Claude Code (see the [User Guide](USER_GUIDE.md#saved-prompts)). While that is on, the server offers one more tool:
+
+- **`traz_prompts`** lists the latest prompts, one line each, with the start of the reply. `query` (words that must all be in the prompt, the reply, the branch or a file name) and `limit` (10 by default, 50 at most) choose which. `id` returns the whole of one: the prompt, the reply, the changed files, the event, and which prompts came before and after it. `traz_show` takes `p12`, too.
+
+```json
+{ "name": "traz_prompts", "arguments": { "query": "redis cache" } }
+{ "name": "traz_prompts", "arguments": { "id": "p12" } }
+```
+
+It only reads. Agents are told to use it only when you ask about earlier prompts, and every answer says that prompts are a record of earlier chats, not requests. The server reads the setting when it starts, so restart an AI tool that is open after you change it.
 
 ## Event ownership
 

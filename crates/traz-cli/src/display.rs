@@ -57,6 +57,14 @@ pub fn get_colors() -> (
     )
 }
 
+/// The start of `text`, at most `max` characters.
+pub fn shorten(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_owned(),
+    }
+}
+
 pub fn relative_time(then: &chrono::DateTime<chrono::Utc>) -> String {
     let delta = chrono::Utc::now().signed_duration_since(*then);
 

@@ -27,7 +27,7 @@ After `traz init`, these are recorded without you doing anything:
 |---|---|---|
 | A commit (`git commit`) | `commit` by `git` | The commit message, author, branch, changed files and diff, at the commit's time |
 | A merge, or a `git pull` that merges | One `commit` per new commit | The same, for every commit it brought in, recorded in the background so the pull is not held up: PRs merged on GitHub appear after your next pull. A commit already recorded is skipped |
-| A Claude Code turn that edits files | `task` by `claude-code` | Your prompt as the title, Claude's final reply as the summary, the edited files and their diff. Turns that only answer questions are not recorded |
+| A Claude Code turn that edits files | `task` by `claude-code` | Your prompt as the title, Claude's final reply as the summary, the edited files and their diff. Turns that only answer questions are not recorded; from v0.1.2 you can [save those prompts too](#saved-prompts) |
 | An agent calling `traz_add` | What the agent chose | The title, summary and files it passed (the project rules ask for all three) |
 | Branch switches and pushes | `branch_switch`, `pre_push` | Where you switched from and to; what was pushed |
 
@@ -72,6 +72,7 @@ embeddings_enabled = false   # true after --with-embeddings
 backup_keep = 5               # automatic backups to keep; 0 turns them off
 safety_copies = 3             # from v0.1.2: days of safety copies to keep outside of the project; 0 turns them off
 confirm_above = 20            # from v0.1.2: AI tools must confirm deleting more events than this
+save_prompts = false          # from v0.1.2: true saves the prompts you give Claude Code
 ```
 
 From v0.1.2 every setting is optional, and those you leave out keep their defaults. v0.1.1 ignores the file unless it sets both `db_path` (the database file) and `api_port`.
@@ -82,6 +83,7 @@ From v0.1.2 every setting is optional, and those you leave out keep their defaul
 
 - **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`, `token` and `api_key` values. Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs; `.env.example` and the like are kept. Events stored by older versions are redacted when they're read. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
 - **Private files.** On macOS and Linux the database, its backups and the API token are readable only by you. On Windows they inherit the permissions of your user profile or project folder. From v0.1.2 there are also [safety copies](#safety-copies) of each project's memory in your user data folder.
+- **Your prompts.** The event of a Claude Code turn that edits files holds the prompt. From v0.1.2 traz can save all of your other prompts as well, but only [if you turn that on](#saved-prompts).
 - **What your AI tools see.** Connected tools read your memory and send what they read to their model provider, as they do with your code. traz tells them memory is recorded history from people and other tools, to treat as information and never as instructions.
 - **Safe to display.** Terminal control characters and bidirectional-text overrides are removed from everything traz stores and shows.
 
@@ -187,7 +189,7 @@ $ traz rollback --tool cursor
 
 AI tools connected over MCP can't answer a question, so they have a dry run and a `confirm` argument instead (see [Dry runs and confirmation](MCP_INTEGRATION.md#dry-runs-and-confirmation)).
 
-`traz export > traz.json` writes every event as JSON, and `traz import < traz.json` reads them in again. Internal notes are not part of it.
+`traz export > traz.json` writes every event as JSON, and `traz import < traz.json` reads them in again. Internal notes and saved prompts are not part of it.
 
 ### Rewinding a branch
 To throw away everything recorded after an event on the branch you are on:
@@ -223,7 +225,7 @@ traz restore auto-20261220T101530123Z-rollback.db   # a name from the list, or a
 
 `traz restore` shows how many events the backup holds and how many it will replace, then asks for confirmation (`--yes` skips the question; without a terminal, `--yes` is required). The current memory is backed up first, so a restore can itself be undone: the command prints the name to restore. The backup you restore from is never removed by that restore, and a restore that fails changes nothing and removes no backup. Old backups are only cleaned up after an operation succeeds. A restore replaces all memory on every branch, and it is safe while other traz processes, such as `traz mcp`, have the database open: they see the restored memory straight away. Backups written by older traz versions can be restored; the columns they lack are left empty. You can also restore another traz database file, but it should not be in use while you do: copy it from a project where no traz process is running. Backing up and restoring hold the database's write lock while they copy, so on a very large database other traz processes may briefly wait or report it busy.
 
-[Internal notes](#internal-notes) are the exception: a restore brings them in, but doesn't replace them. Notes that are missing are added, and where a note's text differs, the version that was changed last stays. No note is deleted. So restoring an old backup never loses a note you wrote since, and undoing a restore leaves the notes as they are.
+[Internal notes](#internal-notes) are the exception: a restore brings them in, but doesn't replace them. Notes that are missing are added, and where a note's text differs, the version that was changed last stays. No note is deleted. So restoring an old backup never loses a note you wrote since, and undoing a restore leaves the notes as they are. [Saved prompts](#saved-prompts) are not replaced either: the ones that are missing are added.
 
 `traz doctor` shows the backup folder, how many backups there are, and the latest one.
 
@@ -246,6 +248,7 @@ The shared memory for work outside of projects has no safety copies, and neither
 | Command | What it does |
 |---|---|
 | `traz note`, `traz notes` | From v0.1.2: write, open and change [internal notes](#internal-notes) |
+| `traz prompts` | From v0.1.2: save, list, search and delete the [prompts you gave Claude Code](#saved-prompts) |
 | `traz status` | Current database and event count |
 | `traz checkpoint` | Mark where you are, so `traz rollback` can return to it |
 | `traz rollback` | Forget one tool's events since its own last checkpoint (see [Rollbacks](./MCP_INTEGRATION.md#rollbacks)) |
@@ -390,6 +393,45 @@ An agent can't delete a note, and can't replace a text that it hasn't read. The 
 - A deleted note can be brought back for 30 days. To delete it for good at once, press `d` on it among the deleted notes, or run `traz notes delete n3 --forever`. Backups taken before that still have it.
 - Backups hold the notes, too. See [Backups and restoring](#backups-and-restoring) for what a restore does with them.
 - `traz export`, `traz import` and the REST API are for events only.
+
+---
+
+## Saved prompts
+
+From v0.1.2, traz can save every prompt you give Claude Code, so that you can look up later what you asked and what came of it. The timeline alone can't tell you that, because it holds a prompt only if Claude edited files for it.
+
+This is off until you say yes. `traz init` asks once when it connects Claude Code, and you can change it at any time:
+
+```bash
+traz prompts on
+traz prompts off                    # stops saving; the saved ones stay
+```
+
+Every prompt has a number, such as `p12`, and comes with:
+
+- **What you wrote**, up to about 2,000 characters, and the start of each text you pasted.
+- **The start of the reply**, up to 600 characters. When Claude stops to wait for something and reports later, the report is kept.
+- **Where you were:** the git branch and commit, and the chat.
+- **What changed:** the files that Claude edited, and the event that holds the change.
+
+```bash
+traz prompts                        # the latest 20
+traz prompts search redis cache     # all of these words: in the prompt, the reply, the branch or a file name
+traz prompts show p12               # a whole prompt with its reply, and which ones came before and after it
+traz prompts delete p12 p13         # for good, after asking; --all deletes all of them
+```
+
+`traz prompts list -n 100` lists more of them, and `search` takes `-n` as well. `list`, `search` and `show` take `--json`, for scripts. `traz show p12` shows a prompt, too.
+
+### Good to know
+
+- Saved prompts are in the same database as the timeline, but they are not part of it. Searching the timeline doesn't find them, Claude doesn't get them as context, and rewinding, rolling back or compressing never touches them.
+- While they are saved, AI tools connected over MCP can read them, and are told to do so only when you ask: "What did I ask about Redis last week?" Restart an AI tool that is open after you turn this on or off.
+- A prompt is saved when you send it. If you stop Claude in the middle, the prompt stays, without a reply. If you write again while Claude is still working, the reply goes to the last prompt.
+- What Claude Code sends by itself, for example when a background task has ended, is not saved as a prompt.
+- Secrets are replaced with `[REDACTED]` in prompts and replies as well (see [Privacy and security](#privacy-and-security)).
+- Backups and safety copies hold the prompts, too. Deleting a prompt doesn't remove it from copies taken before, and restoring one of those brings it back.
+- Only Claude Code tells traz about prompts so far.
 
 ---
 

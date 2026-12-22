@@ -170,6 +170,15 @@ traz notes done n3                           # mark one as done
 ```
 See the [User Guide](./docs/USER_GUIDE.md#internal-notes).
 
+**Look Up an Earlier Prompt (from v0.1.2):**
+traz can save every prompt you give Claude Code, with the start of the reply, the branch and the files it changed. This is off until you turn it on.
+```bash
+traz prompts on                              # save them from now on
+traz prompts search redis                    # find one again
+traz prompts show p12                        # read it, and see what came of it
+```
+See the [User Guide](./docs/USER_GUIDE.md#saved-prompts).
+
 ### Exploration Commands
 
 **View Recent Activity:**

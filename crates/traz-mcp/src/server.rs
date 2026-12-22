@@ -4,11 +4,12 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 use traz_core::Event;
 use traz_core::note::parse_note_id;
+use traz_core::prompt::parse_prompt_id;
 use traz_db::Db;
 
 use crate::arguments::{self, Arguments, nothing_changed};
 use crate::session::McpSession;
-use crate::{notes, search, show};
+use crate::{notes, prompts, search, show};
 
 #[allow(dead_code)]
 const STABLE_TOOLS: &[&str] = &[
@@ -179,9 +180,7 @@ pub async fn run_mcp_server(db: Arc<Db>, notice: Option<String>) -> Result<()> {
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": {
-                    "tools": build_tool_definitions(session.experimental, db.config.confirm_above)
-                }
+                "result": { "tools": offered_tools(&db, &session) }
             }),
 
             "tools/call" => {
@@ -226,8 +225,19 @@ fn handle_initialize(session: &mut McpSession, params: Option<&Value>) {
     }
 }
 
-/// The tools this server offers. `confirm_above` is how many events a call may
-/// delete without `confirm: true`.
+/// The tools this server offers with the settings of this project.
+fn offered_tools(db: &Db, session: &McpSession) -> Value {
+    let mut tools = build_tool_definitions(session.experimental, db.config.confirm_above);
+    if db.config.saves_prompts()
+        && let Some(tools) = tools.as_array_mut()
+    {
+        tools.push(prompts::definition());
+    }
+    tools
+}
+
+/// The tools that do not depend on a setting. `confirm_above` is how many events
+/// a call may delete without `confirm: true`.
 fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
     let dry_run = json!({
         "type": "boolean",
@@ -543,19 +553,28 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
     let default_params = json!({});
     let params = req.get("params").unwrap_or(&default_params);
     let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-    let tools = build_tool_definitions(session.experimental, db.config.confirm_above);
+    let tools = offered_tools(db, session);
     let mut tools = tools.as_array().into_iter().flatten();
     let Some(tool) = tools.find(|tool| tool["name"] == name) else {
         return tool_err(&format!("Unknown tool: {}", name));
     };
-    // The user says "look at n3" about an internal note.
+    // The user says "look at n3" about an internal note, or p12 about a prompt.
     if name == "traz_show"
         && let Some(given) = arguments::given(params)
         && let Some(id) = given["id"].as_str()
-        && id.trim_start().starts_with(['n', 'N'])
-        && let Some(id) = parse_note_id(id)
     {
-        return answer(notes::show(db, id, session).await);
+        let id = id.trim_start();
+        if id.starts_with(['n', 'N'])
+            && let Some(id) = parse_note_id(id)
+        {
+            return answer(notes::show(db, id, session).await);
+        }
+        if id.starts_with(['p', 'P'])
+            && db.config.saves_prompts()
+            && let Some(id) = parse_prompt_id(id)
+        {
+            return answer(prompts::show(db, id).await);
+        }
     }
     let args = match Arguments::check(tool, params) {
         Ok(args) => args,
@@ -755,6 +774,7 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
             }
         }
         "traz_notes" | "traz_save_note" => answer(notes::call(db, name, args, session).await),
+        "traz_prompts" => answer(prompts::prompts(db, args).await),
         "traz_show" => {
             let id = args.number("id").unwrap_or_default();
             match db.get_event(id).await {
@@ -2600,7 +2620,7 @@ mod tests {
     }
 
     /// Tools that change nothing, and answer in spite of an unknown argument.
-    const READING_TOOLS: [&str; 9] = [
+    const READING_TOOLS: [&str; 10] = [
         "traz_recent",
         "traz_search",
         "traz_context",
@@ -2609,6 +2629,7 @@ mod tests {
         "traz_show",
         "traz_diff",
         "traz_notes",
+        "traz_prompts",
         "traz_timeline",
     ];
 
@@ -2616,13 +2637,14 @@ mod tests {
     /// it would save or delete something.
     #[tokio::test]
     async fn every_tool_says_what_is_wrong_with_its_arguments() {
-        let (db, test_dir) = setup_test_env("wrong_arguments").await;
+        let (mut db, test_dir) = setup_test_env("wrong_arguments").await;
+        db.config.save_prompts = Some(true);
         let session = experimental_session("claude-code");
         add_checkpoint(&db, &session, "cp", None).await;
         add_note(&db, &session, "a note", None).await;
         let before = all_titles(&db).await;
 
-        let tools = build_tool_definitions(true, 20);
+        let tools = offered_tools(&db, &session);
         for tool in tools.as_array().unwrap() {
             let name = tool["name"].as_str().unwrap();
             let ask = async |arguments: Value| {
@@ -2697,6 +2719,31 @@ mod tests {
              not \"json\"."
         );
 
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn prompts_can_be_read_only_while_they_are_saved() {
+        let (mut db, test_dir) = setup_test_env("prompts_setting").await;
+        let session = initialized_session("claude-code");
+        let prompt = traz_db::NewPrompt {
+            tool: "claude-code",
+            text: "Why is it slow?",
+            ..Default::default()
+        };
+        db.save_prompt(&prompt).await.unwrap();
+        for (setting, readable) in [(None, false), (Some(true), true), (Some(false), false)] {
+            db.config.save_prompts = setting;
+            for (tool, arguments) in [
+                ("traz_prompts", json!({})),
+                ("traz_prompts", json!({ "id": "p1" })),
+                ("traz_show", json!({ "id": "p1" })),
+            ] {
+                let res = handle_tool_call(&db, &call(tool, arguments), &session).await;
+                assert_eq!(is_error(&res), !readable, "{setting:?} {tool}: {res}");
+                assert_eq!(text(&res).contains("Why is it slow?"), readable, "{res}");
+            }
+        }
         cleanup_test_env(test_dir);
     }
 

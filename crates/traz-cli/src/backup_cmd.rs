@@ -81,6 +81,12 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
              backup are brought in.",
         );
     }
+    if summary.prompts > 0 {
+        print_info(
+            "Saved prompts are not replaced either: those that are missing here are brought in, \
+             also if you deleted them.",
+        );
+    }
     let backups_off = db.config.backup_keep == 0;
     if backups_off && current > 0 {
         print_warning(
@@ -122,6 +128,12 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
                 0 => String::new(),
                 n => format!(" {n} got a new number, because another note has theirs."),
             }
+        ));
+    }
+    if outcome.restored_prompts > 0 {
+        print_success(&format!(
+            "Brought in {} saved prompt(s).",
+            outcome.restored_prompts
         ));
     }
     match outcome.safety_backup {

@@ -7,6 +7,7 @@ traz (v0.1.1) is a local-first engineering memory layer and MCP server. It keeps
 - Each Claude Code turn that edits files: the prompt, Claude's reply, the files and their diff.
 - Fixes, decisions and refactors that agents record with the `traz_add` MCP tool, and checkpoints saved with `traz_checkpoint`.
 - Notes the user records with `traz log`.
+- From v0.1.2, only if the user turns it on (`traz prompts on`): every prompt given to Claude Code with the start of the reply, apart from the timeline.
 - Every event records its git branch and which tool (and subagent) wrote it.
 
 ## Setup
@@ -21,6 +22,8 @@ traz (v0.1.1) is a local-first engineering memory layer and MCP server. It keeps
 - `traz log "Use WAL mode"`: record a note or decision.
 - `traz show <id>` / `traz diff <id> [file]`: one event / its patch (one file of it from v0.1.2).
 - `traz context`: a markdown summary for an AI chat.
+- `traz note` / `traz notes` (from v0.1.2): write / open internal notes, ideas and to-dos that the user and their AI tools share.
+- `traz prompts` (from v0.1.2): list, search and show the saved prompts.
 - `traz checkpoint` / `traz rollback`: mark a point / forget one tool's events since its own last checkpoint.
 - `traz rewind <id>`: delete later events on the current branch.
 - `traz backup` / `traz restore`: automatic backups are taken before anything deletes events.
