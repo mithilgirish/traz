@@ -244,7 +244,7 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
         }),
         json!({
             "name": "traz_search",
-            "description": "Search the traz engineering timeline for events matching a keyword. Searches across titles, summaries, tools, types, and filenames. Returns the best matches first, each with its event ID and a shortened summary: pass the ID to traz_show for the whole event. Use format='dense' for ~50-70% fewer tokens.",
+            "description": "Search the traz engineering timeline for events matching a keyword. Searches across titles, summaries, tools, types, and filenames. Returns the best matches first, each with its event ID and a shortened summary: pass the ID to traz_show for the whole event. Use format='dense' for about half the tokens.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -253,7 +253,7 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
                     "type": { "type": "string", "description": "Filter by event type" },
                     "tag": { "type": "string", "description": "Filter by tag" },
                     "limit": { "type": "number", "description": format!("Number of matches to return (default {SEARCH_LIMIT}, max 100)") },
-                    "format": { "type": "string", "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (AI-optimized, ~50-70% fewer tokens), or 'toon' (TOON encoding, maximally token-efficient)" },
+                    "format": { "type": "string", "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (one compact line per event, about half the tokens), or 'toon' (TOON encoding)" },
                     "max_tokens": { "type": "number", "description": format!("Token budget (default {SEARCH_MAX_TOKENS}). Output is truncated to fit within this many tokens, and says how many matches were left out.") }
                 },
                 "required": ["query"]
@@ -732,7 +732,12 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                     // Results are already ordered by RRF score. Raw RRF values (~0.01–0.03)
                     // are not percentages, so only the order is kept.
                     let header = if results.len() > limit {
-                        format!("Search Results (best {limit}, more match: raise limit)")
+                        let advice = if limit < 100 {
+                            "raise limit"
+                        } else {
+                            "narrow the query"
+                        };
+                        format!("Search Results (best {limit}, more match: {advice})")
                     } else {
                         "Search Results (best match first)".to_string()
                     };
@@ -1429,10 +1434,47 @@ mod tests {
     #[tokio::test]
     async fn search_keeps_the_best_match_when_the_budget_is_tight() {
         let (db, test_dir) = setup_test_env("search_best").await;
-        seed_parser_events(&db).await;
-        let args = json!({ "query": "parser tokenizer", "limit": 30, "max_tokens": 60 });
+        // Event 12 mentions the parser twice. It is neither the newest nor the oldest.
+        for n in 1..=20 {
+            let title = if n == 12 {
+                "Parser notes for the parser"
+            } else {
+                "Release notes for the parser"
+            };
+            let event = Event::new(
+                "aider".into(),
+                "note".into(),
+                title.into(),
+                None,
+                None,
+                None,
+            )
+            .with_branch(Some("main".to_string()));
+            assert_eq!(db.insert_event(&event).await.unwrap(), n);
+        }
+        let args = json!({ "query": "parser", "limit": 20, "max_tokens": 60 });
         let text = search_text(&db, args).await;
-        assert!(text.contains("### #7 Parser fix 7"), "{text}");
+        assert!(text.contains("\n\n### #12 Parser notes"), "{text}");
+        assert!(text.contains("token budget: 19 more"), "{text}");
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn search_at_the_highest_limit_does_not_ask_for_a_higher_one() {
+        let (db, test_dir) = setup_test_env("search_max_limit").await;
+        for n in 1..=101 {
+            let title = format!("Parser fix {n}");
+            let event = Event::new("aider".into(), "note".into(), title, None, None, None)
+                .with_branch(Some("main".to_string()));
+            db.insert_event(&event).await.unwrap();
+        }
+        let text = search_text(&db, json!({ "query": "parser", "limit": 100 })).await;
+        assert!(
+            text.contains("best 100, more match: narrow the query"),
+            "{text}"
+        );
+        let text = search_text(&db, json!({ "query": "parser", "limit": 99 })).await;
+        assert!(text.contains("best 99, more match: raise limit"), "{text}");
         cleanup_test_env(test_dir);
     }
 

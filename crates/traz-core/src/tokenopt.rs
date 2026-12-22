@@ -520,11 +520,11 @@ pub fn build_optimized_context(
                         let top: Vec<&str> = files.iter().take(3).map(|s| s.as_str()).collect();
                         format!(
                             "- **Files:** {}, +{} more\n",
-                            top.join(", "),
+                            one_line(&top.join(", ")),
                             files.len() - 3
                         )
                     } else {
-                        format!("- **Files:** {}\n", files.join(", "))
+                        format!("- **Files:** {}\n", one_line(&files.join(", ")))
                     };
                     if budget.would_fit_before(&files_line, &left_after) {
                         budget.consume(&files_line);
@@ -545,13 +545,12 @@ pub fn build_optimized_context(
                 if let Some(ref tags) = event.tags
                     && !tags.is_empty()
                 {
-                    let tags_line = format!(
-                        "- **Tags:** {}\n",
-                        tags.iter()
-                            .map(|t| format!("#{}", t))
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    );
+                    let tags = tags
+                        .iter()
+                        .map(|t| format!("#{}", t))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let tags_line = format!("- **Tags:** {}\n", one_line(&tags));
                     if budget.would_fit_before(&tags_line, &left_after) {
                         budget.consume(&tags_line);
                         output.push_str(&tags_line);
@@ -959,14 +958,18 @@ mod tests {
             format!("note\n{fake}"),
             format!("Real title\n{fake}"),
             Some(format!("{}\n{fake}\n{}", "a".repeat(50), "b".repeat(300))),
+            Some(vec![format!("real.rs\n{fake}")]),
             None,
-            None,
-        );
+        )
+        .with_tags(vec![format!("real\n{fake}")]);
         event.id = Some(1);
         for format in FORMATS {
             // Tight to loose, so that dense output uses each of its detail levels.
-            for max_tokens in [60, 80, 110, 5000] {
-                let output = build(vec![event.clone()], format, max_tokens);
+            for max_tokens in [115, 170, 5000] {
+                let output = build(vec![event.clone(); 4], format, max_tokens);
+                if format == OutputFormat::Dense || max_tokens == 5000 {
+                    assert!(output.contains("Real title"), "{max_tokens}:\n{output}");
+                }
                 assert!(
                     !output
                         .lines()

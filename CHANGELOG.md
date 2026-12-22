@@ -19,7 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 - `max_tokens` (`--budget` on the CLI) now counts the whole list of events, including the notice that some were left out. The notice says how many, and `toon` output, which used to drop events silently, has it too (#12).
-- A line break in a stored title or summary could make one event look like several in markdown and `dense` output, and `dense` output swapped the tool and the event type when the budget was small (#12).
+- A line break in a stored title, summary, file name or tag could make one event look like several in markdown and `dense` output, and `dense` output swapped the tool and the event type when the budget was small (#12).
 - A `config.toml` that sets only some settings was ignored: it needed `db_path` and `api_port`. Settings left out now keep their defaults (#38).
 - Windows: traz could crash with an access violation, or fail with "bad parameter or other API misuse", after closing a database connection, as it does after every backup. libSQL closed each connection twice; libSQL 0.10.0 closes it once, and traz now uses it (#68).
 
