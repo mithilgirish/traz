@@ -50,6 +50,20 @@ From v0.1.2, `traz_show` and `traz_diff` keep a large commit from filling the ag
 
 Token counts are estimates (3.5 bytes per token), so treat a budget as approximate.
 
+### Wrong arguments
+
+From v0.1.2, every tool checks its arguments. If a name is unknown, a value has the wrong type or a required argument is missing, the call is an error that says what is right, and nothing is saved or deleted:
+
+```text
+traz_add has no argument "event_type". It takes: agent_id, diff, files, summary, title, tool, type. Nothing was saved.
+```
+
+Before, such a call looked like success: `traz_add` with `files` as text said "Event created" and lost the file list.
+
+What can only mean one thing is accepted. Some clients send every value as text, so `"5"` is 5 and `"[\"src/a.rs\"]"` is a list. `"#142"` is event 142. Every tool accepts `format`, also those with a single format.
+
+`traz_search` finds a type or tool that is written a little differently: `bugfix` is `bug_fix`. If no event has the type or tool at all, the answer lists the ones in this memory. `traz_add` saves `bugfix` as `bug_fix`, too, so that all fixes have the same type.
+
 ### Checkpoints
 
 When a chat gets long, the agent calls `traz_checkpoint` with a summary of where things stand, and you start a new chat. The new session calls `traz_recent`, finds the checkpoint, and carries on from it.
@@ -72,7 +86,6 @@ The notes are yours, so the instructions tell agents to read or write one only w
 - **No deleting.** There is no tool that deletes a note. You do that in the terminal UI or on the command line.
 - **No blind overwriting.** `text` replaces a note only if the agent has read it in this session and nobody has changed it since. Otherwise the call is refused, and the agent is told to read the note first. A new `title` is refused, too, if the note was changed after the agent read it. `append` always works, and an empty `title` or `text` changes nothing.
 - **Names.** Every note records who wrote it and who changed it last, by the client's name (see [Event ownership](#event-ownership)).
-- **Clear errors.** An argument with an unknown name or of the wrong type is refused, and the error says what is expected.
 
 When Claude Code starts a session, traz tells it how many notes are open, but not what they say.
 
@@ -122,7 +135,7 @@ From v0.1.2, `traz_rollback`, `traz_rollup` and `traz_compress` take two more ar
 - **`dry_run: true`** lists the events the call would delete and deletes nothing, even with `confirm: true`. It lists the newest 50 and counts the others. A dry run needs no `summary`, so an agent can see the events first and then summarize them.
 - **`confirm: true`** is needed to delete more than 20 events. Without it the call is refused and nothing is deleted; the error says how many events it would delete and lists the newest 10. To change the limit, set `confirm_above` in [`config.toml`](USER_GUIDE.md#settings); with `0`, every delete needs `confirm: true`.
 
-Any value other than `true` or `false` is refused. `traz_delete` deletes a single event and takes neither.
+Any value that is not true or false is refused. `traz_delete` deletes a single event and takes neither.
 
 ```json
 { "name": "traz_rollup", "arguments": { "agent_id": "planner", "dry_run": true } }
@@ -153,8 +166,8 @@ Dry run, nothing was deleted. traz_rollup would delete 2 event(s) of subagent 'c
 - The checkpoint must be the owner's own. A subagent with no checkpoint of its own is refused rather than rolled back to the main agent's checkpoint. So are checkpoints written before client names were recorded (traz 0.1.0), which belong to `traz`. The error says how many other checkpoints the branch has. Nothing is deleted.
 - If the owner wrote nothing since its checkpoint, the call succeeds and deletes nothing.
 - Events whose parent was deleted are re-linked to their nearest surviving ancestor.
-- `tool` or `target_tool` arguments that name another client are refused, as are a non-string `agent_id` or `tool`.
-- Arguments that would otherwise be silently ignored are refused: `arguments` that is not a JSON object, and any name other than `agent_id`, `tool`, `target_tool` and, from v0.1.2, `dry_run` and `confirm`. A misspelled `agentId` would otherwise roll back the main agent. An empty `agent_id` is refused too; omit it to roll back the main agent. (`traz_rollup` likewise accepts only these and `summary`. From v0.1.2, `traz_compress` and `traz_delete` refuse unknown names too.)
+- `tool` or `target_tool` arguments that name another client are refused, as is an `agent_id` or `tool` that is not text.
+- Arguments that would otherwise be silently ignored are refused: `arguments` that is not a JSON object, and any name other than `agent_id`, `tool`, `target_tool` and, from v0.1.2, `dry_run`, `confirm` and `format`. A misspelled `agentId` would otherwise roll back the main agent. An empty `agent_id` is refused too; omit it to roll back the main agent. (`traz_rollup` likewise accepts only these and `summary`. From v0.1.2, `traz_compress` and `traz_delete` refuse unknown names too.)
 - If the current git branch cannot be determined (see [Branches](#branches)), the call is refused.
 - The client must have a name, as for rollups.
 - Everything happens in one transaction. That covers finding the checkpoint, re-linking, and deleting the events, their embeddings and their search-index entries. On any failure, nothing changes.

@@ -16,6 +16,18 @@ impl Db {
         Ok(out)
     }
 
+    /// The event types in use with their number of events, the most frequent
+    /// first.
+    pub async fn count_by_type(&self) -> Result<Vec<(String, i64)>> {
+        let sql = "SELECT type, COUNT(*) FROM events GROUP BY type ORDER BY COUNT(*) DESC, type";
+        let mut rows = self.conn.query(sql, ()).await?;
+        let mut types = Vec::new();
+        while let Some(row) = rows.next().await? {
+            types.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(types)
+    }
+
     /// Return the total number of events.
     pub async fn count_events(&self) -> Result<i64> {
         let mut rows = self.conn.query("SELECT COUNT(*) FROM events", ()).await?;

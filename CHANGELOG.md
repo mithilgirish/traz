@@ -21,6 +21,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 - MCP: `traz_search` returns the 10 best matches in about 2,000 tokens at most, with long summaries shortened. It used to return up to 100 with their whole summaries, which could fill an agent's context. Pass `limit` and `max_tokens` for more, or an event's ID to `traz_show` for all of it (#12).
+- MCP: every tool checks its arguments. An unknown name, a wrong type, a missing argument or an unknown `format` is an error that says what is right, and nothing is saved. They used to be ignored: `traz_add` with `files` as text said "Event created" and lost the files. Values sent as text (`"5"`, `"[\"a.rs\"]"`) and event IDs such as `"#142"` are accepted (#79).
+- MCP: `traz_search` finds the type `bug_fix` as `bugfix`, too. If no event has the `type` or `tool`, it lists the ones in this memory instead of "No events found". `traz_add` saves types such as `bugfix` under their usual name (#79).
 - MCP: `traz_show` leaves out a code change of more than 1,000 tokens and shows how many lines changed in each file instead. `traz_diff` returns 8,000 tokens at most and names the files that it left out. A large commit used to return everything, up to 53,000 tokens in traz's own history (#78).
 - `traz show` prints the changed lines of each file (#78).
 - `traz delete`, `undo`, `rewind`, `rollback`, `rollup` and `compress` list the events they will delete and ask first. `--yes` skips the question. **Scripts, and AI agents that run these commands, must now pass `--yes`**: without a terminal and without `--yes`, nothing is deleted and the command fails (#38).
