@@ -46,7 +46,7 @@ traz runs entirely on your machine. There is no account or cloud service, and no
 
 **REST API.** `traz serve` listens on `127.0.0.1:4000` for tools that don't speak MCP. It accepts only loopback `Host` and `Origin` headers, and every route except `/health` needs the bearer token from `api-token` next to the database, compared in constant time.
 
-**Terminal UI.** `traz tui` shows the timeline with each event's details and diff, and from v0.1.2 the internal notes, with an editor (`traz notes` opens them directly).
+**Terminal UI.** `traz tui` shows the timeline with each event's details and diff, and from v0.1.2 the internal notes, with an editor (`traz notes` opens them directly). Once a minute, apart from the screen, it checks that what was recorded before still is: that the `post-commit` hook runs traz or the last commit is in the memory, and that traz's Claude Code hooks are complete. If not, Cuby in the header turns red and says which command helps.
 
 ## Storage
 

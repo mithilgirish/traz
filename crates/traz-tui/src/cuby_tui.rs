@@ -356,7 +356,6 @@ fn get_cuby_ascii_spans<'a>(expression: &str, cuby_color: Color) -> Vec<Line<'a>
         "focused" | "determined" => "=  =",
         "derp" | "buggy" => "O  o",
         "chill" | "content" => "~  ~",
-        "premium" | "monetized" => "$  $",
         _ => "■  ■",
     };
 
@@ -413,7 +412,7 @@ fn render_cuby_ui(f: &mut ratatui::Frame, app: &mut CubyAppState) {
         "happy" | "curious" | "excited" | "starstruck" => Color::Cyan,
         "sad" | "sleepy" | "crying" | "overwhelmed" | "asleep" => Color::Blue,
         "angry" | "scowling" | "error" | "offline" => Color::Magenta,
-        "dizzy" | "confused" | "premium" | "monetized" => Color::Yellow,
+        "dizzy" | "confused" => Color::Yellow,
         "chill" | "content" => Color::Cyan,
         _ => Color::Blue,
     };

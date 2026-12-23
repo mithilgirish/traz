@@ -23,17 +23,21 @@ pub const FRESH_SECS: u64 = 10;
 
 /// Tools that stand for you rather than an AI agent: shown in the plain text
 /// colour, so colour in the list always means "an agent did this".
-const HUMAN_TOOLS: [&str; 4] = ["cli", "git", "traz", "user"];
+const HUMAN_TOOLS: [&str; 5] = ["cli", "cuby", "git", "traz", "user"];
+
+/// Whether an AI agent records events under this name.
+pub fn is_agent(tool: &str) -> bool {
+    !HUMAN_TOOLS.contains(&tool.to_ascii_lowercase().as_str())
+}
 
 /// The colour of the agent (tool) that wrote an event. The same tool always
 /// gets the same colour; the common agents get different ones.
 pub fn agent_color(tool: &str, theme: &Theme) -> Color {
     let palette = [theme.blue, theme.green, theme.pink, theme.yellow];
-    let tool = tool.to_ascii_lowercase();
-    if HUMAN_TOOLS.contains(&tool.as_str()) {
+    if !is_agent(tool) {
         return theme.text_main;
     }
-    let slot = match tool.as_str() {
+    let slot = match tool.to_ascii_lowercase().as_str() {
         "cursor" => 0,
         "codex" | "openai-codex" => 1,
         "gemini" | "gemini-cli" => 2,
@@ -185,7 +189,7 @@ impl Columns {
 }
 
 /// Cut `text` to `max` characters, ending in "…" if it was longer.
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -262,7 +266,7 @@ pub fn draw_list(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
                 } else {
                     muted
                 };
-                let gutter = if app.show_gutters {
+                let gutter = if app.settings.event_ids {
                     let id = event.id.map(|id| format!("#{id}")).unwrap_or_default();
                     format!("{id:>width$}", width = id_width + 1)
                 } else {
@@ -274,7 +278,7 @@ pub fn draw_list(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
                 ]));
 
                 // The timeline spine, with a node in the agent's colour.
-                if app.show_timeline {
+                if app.settings.timeline_line {
                     // Each day is its own small tree: its last event closes it.
                     let closes = !matches!(rows.get(n + 1), Some(ListRow::Event(_)));
                     let branch = if closes { "└" } else { "├" };
@@ -355,12 +359,12 @@ pub fn draw_list(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
         }
     }
 
-    let mut widths = vec![Constraint::Length(if app.show_gutters {
+    let mut widths = vec![Constraint::Length(if app.settings.event_ids {
         id_width as u16 + 2
     } else {
         1
     })];
-    if app.show_timeline {
+    if app.settings.timeline_line {
         widths.push(Constraint::Length(2));
     }
     if cols.kind {

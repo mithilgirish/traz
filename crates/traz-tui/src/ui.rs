@@ -3,9 +3,10 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use traz_core::TuiTheme;
 use traz_core::note::NoteState;
 
-use crate::app::{App, AppMode, ConfirmAction};
+use crate::app::{App, AppMode, ConfirmAction, SETTINGS, Setting};
 use crate::diff::render_diff;
 use crate::editor::columns;
 use crate::notes::Focus;
@@ -53,11 +54,11 @@ impl Theme {
         }
     }
 
-    pub fn resolve(option: crate::app::ThemeOption, custom_path: &std::path::Path) -> Self {
+    pub fn resolve(option: TuiTheme, custom_path: &std::path::Path) -> Self {
         match option {
-            crate::app::ThemeOption::Dark => Self::dark(),
-            crate::app::ThemeOption::Light => Self::light(),
-            crate::app::ThemeOption::Custom => {
+            TuiTheme::Dark => Self::dark(),
+            TuiTheme::Light => Self::light(),
+            TuiTheme::Custom => {
                 if let Ok(theme) = Self::load_from_file(custom_path) {
                     theme
                 } else {
@@ -170,7 +171,7 @@ impl Theme {
 
 /// Main UI render entry point
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let theme = Theme::resolve(app.theme_option, &app.custom_theme_path);
+    let theme = Theme::resolve(app.settings.theme, &app.custom_theme_path);
 
     // Layout splits: Title, Main content viewport, Powerline Statusline
     let chunks = Layout::default()
@@ -209,7 +210,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 }
 
 /// The page on the screen: the current one, or the one a dialog is over.
-fn page_below(app: &App) -> AppMode {
+pub(crate) fn page_below(app: &App) -> AppMode {
     match &app.mode {
         AppMode::Confirm(_) | AppMode::Settings => {
             app.previous_mode.clone().unwrap_or(AppMode::List)
@@ -218,14 +219,15 @@ fn page_below(app: &App) -> AppMode {
     }
 }
 
-/// The header: a tab for each page, what the timeline holds, and the key that
-/// turns to the other page.
+/// The header: a tab for each page, what the timeline holds, what Cuby says,
+/// and the key that turns to the other page.
 fn draw_header(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let on_notes = page_below(app) == AppMode::Notes;
     let muted = Style::default().fg(theme.text_muted);
     let good = Style::default()
         .fg(theme.green)
         .add_modifier(Modifier::BOLD);
+    let bad = good.fg(theme.red);
     let wedge = |from: Color, to: Color| Span::styled("", Style::default().fg(from).bg(to));
     let tab = |text: String, active: bool| {
         let style = if active {
@@ -240,16 +242,10 @@ fn draw_header(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     };
     let background = |active: bool| if active { theme.sel_bg } else { theme.panel_bg };
 
-    let mut left = vec![Span::styled(
-        " TRAZ ",
-        Style::default()
-            .bg(theme.blue)
-            .fg(theme.bg_dark)
-            .add_modifier(Modifier::BOLD),
-    )];
+    let (mut left, logo) = crate::cuby::logo(app, theme);
     let mut right = None;
     if app.notes.single {
-        left.push(wedge(theme.blue, theme.sel_bg));
+        left.push(wedge(logo, theme.sel_bg));
         left.push(tab("  Internal note  ".into(), true));
         left.push(wedge(theme.sel_bg, theme.bg_dark));
     } else {
@@ -261,7 +257,7 @@ fn draw_header(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             // An agent wrote one a moment ago.
             notes.style = notes.style.patch(good);
         }
-        left.push(wedge(theme.blue, background(!on_notes)));
+        left.push(wedge(logo, background(!on_notes)));
         left.push(tab("  Timeline  ".into(), !on_notes));
         left.push(notes);
         left.push(wedge(background(on_notes), theme.bg_dark));
@@ -273,30 +269,68 @@ fn draw_header(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         };
         right = turns.then_some(if on_notes { "Timeline" } else { "Notes" });
     }
-    if !on_notes {
-        left.push(Span::styled(
-            format!("  {} ", event_count_label(app, app.total_count)),
-            muted,
-        ));
-        if let Some(n) = app.arrivals() {
-            left.push(Span::styled(format!(" +{n} new "), good));
-        }
+    let count = (!on_notes).then(|| format!("  {}", event_count_label(app, app.total_count)));
+    let hint = right.map(|page| {
+        Line::from(vec![
+            Span::styled("  Tab ", Style::default().fg(theme.blue).bold()),
+            Span::styled(format!("{page} "), muted),
+        ])
+    });
+    let sentence = crate::cuby::sentence(app);
+    let forms = sentence.forms.iter().map(|form| 2 + columns(form));
+
+    let tabs: usize = left.iter().map(Span::width).sum();
+    let fits = Fits::new(
+        usize::from(area.width).saturating_sub(tabs),
+        count.as_deref().map_or(0, columns),
+        &forms.collect::<Vec<_>>(),
+        hint.as_ref().map_or(0, Line::width),
+        sentence.is_good,
+    );
+    left.extend(count.filter(|_| fits.count).map(|c| Span::styled(c, muted)));
+    if let Some(form) = fits.form {
+        let style = if sentence.is_good { good } else { bad };
+        left.push(Span::raw("  "));
+        left.push(Span::styled(&sentence.forms[form], style));
     }
 
     f.render_widget(
         Block::default().style(Style::default().bg(theme.bg_dark)),
         area,
     );
-    let left = Line::from(left);
-    let used = left.width();
-    f.render_widget(left, area);
-    if let Some(page) = right {
-        let hint = Line::from(vec![
-            Span::styled("Tab ", Style::default().fg(theme.blue).bold()),
-            Span::styled(format!("{page} "), muted),
-        ]);
-        if used + hint.width() + 2 <= usize::from(area.width) {
-            f.render_widget(hint.right_aligned(), area);
+    f.render_widget(Line::from(left), area);
+    if let Some(hint) = hint.filter(|_| fits.hint) {
+        f.render_widget(hint.right_aligned(), area);
+    }
+}
+
+/// What of the header fits beside the tabs.
+#[derive(Debug, PartialEq, Eq)]
+struct Fits {
+    /// The number of events.
+    count: bool,
+    /// Which form of the sentence.
+    form: Option<usize>,
+    /// The key for the other page.
+    hint: bool,
+}
+
+impl Fits {
+    /// The parts need so many columns, 0 for one that is not there. The
+    /// sentence is only there when there is something to say, so it comes
+    /// first. It gets shorter to leave room for the count, but not if it says
+    /// what is wrong.
+    fn new(room: usize, count: usize, forms: &[usize], hint: usize, is_good: bool) -> Self {
+        let longest = |room| forms.iter().position(|form| *form <= room);
+        let beside_count = longest(room.saturating_sub(count)).filter(|_| is_good);
+        let form = beside_count.or_else(|| longest(room));
+        let room = room - form.map_or(0, |i| forms[i]);
+        let fits_count = count <= room;
+        let room = room - if fits_count { count } else { 0 };
+        Self {
+            count: fits_count,
+            form,
+            hint: hint <= room,
         }
     }
 }
@@ -994,9 +1028,7 @@ fn draw_confirm_popup(f: &mut Frame, app: &App, action: &ConfirmAction, theme: &
 
 /// Draw the centered Settings modal panel
 fn draw_settings_popup(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
-    let popup_rect = centered_rect(48, 11, area);
-    f.render_widget(Clear, popup_rect);
-
+    const WIDTH: u16 = 56;
     let popup_block = Block::default()
         .title(" ⚙️  Traz Preferences ")
         .borders(Borders::ALL)
@@ -1006,33 +1038,27 @@ fn draw_settings_popup(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let mut lines = Vec::new();
     lines.push(Line::raw(""));
 
-    let theme_val = match app.theme_option {
-        crate::app::ThemeOption::Dark => "🌙 Catppuccin Dark",
-        crate::app::ThemeOption::Light => "☀️ Catppuccin Light",
-        crate::app::ThemeOption::Custom => "🎨 Custom (theme.json)",
-    };
-
-    let settings_items = [
-        ("Theme Palette", theme_val),
-        (
-            "Timeline Line",
-            if app.show_timeline {
-                "✓ Connected"
-            } else {
-                "✗ Disabled"
+    let settings = &app.settings;
+    for (idx, setting) in SETTINGS.iter().enumerate() {
+        let (label, val) = match setting {
+            Setting::Theme => match settings.theme {
+                TuiTheme::Dark => ("Theme Palette", "🌙 Catppuccin Dark"),
+                TuiTheme::Light => ("Theme Palette", "☀️ Catppuccin Light"),
+                TuiTheme::Custom => ("Theme Palette", "🎨 Custom (theme.json)"),
             },
-        ),
-        (
-            "Event IDs",
-            if app.show_gutters {
-                "✓ Active"
-            } else {
-                "✗ Hidden"
+            Setting::TimelineLine => match settings.timeline_line {
+                true => ("Timeline Line", "✓ Connected"),
+                false => ("Timeline Line", "✗ Disabled"),
             },
-        ),
-    ];
-
-    for (idx, (label, val)) in settings_items.iter().enumerate() {
+            Setting::EventIds => match settings.event_ids {
+                true => ("Event IDs", "✓ Active"),
+                false => ("Event IDs", "✗ Hidden"),
+            },
+            Setting::Cuby => match settings.cuby {
+                true => ("Cuby", "✓ On"),
+                false => ("Cuby", "✗ Off"),
+            },
+        };
         let is_selected = idx == app.selected_setting;
 
         let indicator = if is_selected { " ❯ " } else { "   " };
@@ -1065,7 +1091,7 @@ fn draw_settings_popup(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                     indicator,
                     Style::default().fg(item_color).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!(" {:<30}", label), label_style),
+                Span::styled(format!(" {:<18}", label), label_style),
                 Span::styled(format!(" [ {} ] ", val), val_style),
             ])
             .style(row_style),
@@ -1074,17 +1100,30 @@ fn draw_settings_popup(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
-        "    j/k Navigate  •  Space/Enter Toggle  •  Esc Save & Close",
-        Style::default()
-            .fg(theme.text_muted)
-            .add_modifier(Modifier::DIM),
+        "    j/k Navigate  •  Space Toggle  •  Esc Close",
+        Style::default().fg(theme.text_muted),
     )));
+    let (saved, color) = match &app.not_saved {
+        _ if app.settings_dir.is_none() => (String::new(), theme.text_muted),
+        None => (
+            "✓ Saved for next time, in every project".into(),
+            theme.green,
+        ),
+        Some(why) => (format!("✗ Only for now, not saved: {why}"), theme.red),
+    };
+    let saved = wrap_text(&saved, usize::from(WIDTH) - 8);
+    lines.extend(saved.iter().map(|line| {
+        let line = format!("    {line}");
+        Line::styled(line, Style::default().fg(color))
+    }));
+    lines.push(Line::raw(""));
 
+    let popup_rect = centered(WIDTH, lines.len() as u16 + 2, area);
+    f.render_widget(Clear, popup_rect);
     let p = Paragraph::new(lines).block(popup_block);
     f.render_widget(p, popup_rect);
 }
 
-/// Helper function to center a popup rectangle relative to parent layout
 /// The header's event count: how many there are, and how many are loaded
 /// when that is fewer.
 fn event_count_label(app: &App, total: i64) -> String {
@@ -1231,6 +1270,13 @@ fn draw_help(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             Style::default().fg(theme.red),
         )
     };
+    if app.settings.cuby {
+        let mood = crate::cuby::mood(app);
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {:<11}", mood.eyes()), key_style),
+            Span::styled(format!("Cuby: {}", mood.meaning()), text),
+        ]));
+    }
     if !on_notes {
         lines.push(Line::raw(""));
         lines.extend(note.map(|l| Line::styled(format!(" {l}"), note_style)));
@@ -1240,14 +1286,7 @@ fn draw_help(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         lines.retain(|line| line.width() > 0);
     }
 
-    let width = area.width.min(54);
-    let height = (lines.len() as u16 + 2).min(area.height);
-    let popup = Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    };
+    let popup = centered(54, lines.len() as u16 + 2, area);
     f.render_widget(Clear, popup);
     f.render_widget(
         Paragraph::new(lines)
@@ -1264,24 +1303,16 @@ fn draw_help(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     );
 }
 
-fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(r.height.saturating_sub(height) / 2),
-            Constraint::Length(height),
-            Constraint::Min(0),
-        ])
-        .split(r);
-
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(popup_layout[1])[1]
+/// A window of this size in the middle of `area`, or as much of it as fits.
+fn centered(width: u16, height: u16, area: Rect) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
 }
 
 /// Draw a highly-customized, beautiful Vim-like Powerline lualine split status bar
@@ -1405,7 +1436,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             }
             AppMode::Confirm(_) => "y Confirm  •  n/Esc Cancel",
             AppMode::Search => "",
-            AppMode::Settings => "j/k Navigate  •  Space Toggle  •  Esc Save & Close",
+            AppMode::Settings => "j/k Navigate  •  Space Toggle  •  Esc Close",
             AppMode::Notes => notes_hints(app),
         };
         let used: usize = left_spans.iter().map(|s| columns(&s.content)).sum();
@@ -1426,10 +1457,10 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         Style::default().bg(theme.bg_dark).fg(theme.panel_bg),
     ));
 
-    let theme_lbl = match app.theme_option {
-        crate::app::ThemeOption::Dark => " 🌙 Dark ",
-        crate::app::ThemeOption::Light => " ☀️ Light ",
-        crate::app::ThemeOption::Custom => " 🎨 Custom ",
+    let theme_lbl = match app.settings.theme {
+        TuiTheme::Dark => " 🌙 Dark ",
+        TuiTheme::Light => " ☀️ Light ",
+        TuiTheme::Custom => " 🎨 Custom ",
     };
     right_spans.push(Span::styled(
         theme_lbl,
@@ -1544,12 +1575,176 @@ mod tests {
         assert!(!line.contains("Tab Timeline"), "{line}");
     }
 
+    /// Cuby's eyes and the colour of the logo.
+    fn face(app: &mut App) -> (String, Color) {
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..12).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert_eq!(&row[row.len() - 6..], " TRAZ ");
+        let colors = [0, 6, 11].map(|x| buffer[(x, 0)].bg);
+        assert_eq!(colors, [colors[0]; 3]);
+        (row.chars().skip(1).take(5).collect(), colors[0])
+    }
+
+    #[tokio::test]
+    async fn cubys_face_shows_how_traz_is_doing() {
+        use crate::cuby::News;
+        use traz_integrations::recording::Stopped;
+
+        let theme = Theme::dark();
+        let (_dir, mut app) = app_with(SAMPLE).await;
+        assert_eq!(face(&mut app), (" ■ ■ ".into(), theme.blue));
+
+        for event in &mut app.all_events {
+            event.timestamp -= chrono::Duration::hours(3);
+            event.created_at = Some(event.timestamp);
+        }
+        assert_eq!(face(&mut app), (" - - ".into(), theme.blue));
+        // An old commit that was pulled a moment ago is new.
+        let created = app.all_events[2].created_at;
+        app.all_events[2].created_at = Some(chrono::Utc::now());
+        assert_eq!(face(&mut app).0, " ■ ■ ");
+        app.all_events[2].created_at = created;
+
+        app.new_arrivals = Some(News::new(&[&app.events[0]]));
+        assert_eq!(face(&mut app), (" ^ ^ ".into(), theme.blue));
+
+        app.search_query = "zebra".into();
+        app.events.clear();
+        assert_eq!(face(&mut app), (" @ @ ".into(), theme.blue));
+        // Each page has its own search.
+        crate::notes::open(&mut app).await;
+        assert_eq!(face(&mut app).0, " ^ ^ ");
+        app.notes.query = "zebra".into();
+        assert_eq!(face(&mut app).0, " @ @ ");
+
+        app.mode = AppMode::Confirm(ConfirmAction::Undo(1));
+        assert_eq!(face(&mut app), (" O O ".into(), theme.yellow));
+        app.watch.stopped = Some(Stopped::Commits);
+        assert_eq!(face(&mut app), (" X X ".into(), theme.red));
+        assert_eq!(crate::cuby::mood(&app).meaning(), "traz is not recording");
+
+        app.settings.cuby = false;
+        let header = &screen(&mut app, 110, 30)[0];
+        assert!(header.starts_with(" TRAZ "), "{header}");
+        assert!(header.contains(" +1 new "), "{header}");
+        assert!(!header.contains('“'), "{header}");
+    }
+
+    #[tokio::test]
+    async fn what_cuby_says_fits_in_the_header() {
+        use crate::cuby::News;
+        use traz_integrations::recording::Stopped;
+
+        let (_dir, mut app) = app_with(SAMPLE).await;
+        let header = |app: &mut App, width| screen(app, width, 12)[0].trim_end().to_owned();
+        let quiet = header(&mut app, 80);
+        assert!(quiet.contains("5 events") && quiet.ends_with("Tab Notes"));
+        assert!(!quiet.contains('“'), "{quiet}");
+
+        app.new_arrivals = Some(News::new(&[&app.events[0]]));
+        let id = app.events[0].id.unwrap();
+        let wide = header(&mut app, 104);
+        assert!(wide.contains(&format!("5 events  “Got it! Claude Code saved #{id}.”")));
+        assert!(wide.ends_with("Tab Notes"), "{wide}");
+        // In a narrow window, the number of events stays.
+        let narrow = header(&mut app, 76);
+        assert!(narrow.ends_with(&format!("5 events  “Claude Code saved #{id}.”")));
+
+        app.watch.stopped = Some(Stopped::Commits);
+        let wide = header(&mut app, 104);
+        assert!(wide.contains("5 events  “I can't see your commits. Run traz init”"));
+        // What is wrong is said in full before anything else.
+        let narrow = header(&mut app, 80);
+        assert!(narrow.ends_with("“I can't see your commits. Run traz init”"));
+        crate::notes::open(&mut app).await;
+        assert!(header(&mut app, 80).ends_with("Run traz init”"));
+        app.mode = AppMode::List;
+
+        let complaints = [
+            Stopped::Commits,
+            Stopped::CommitsWithOtherHooks,
+            Stopped::LastCommit,
+            Stopped::ClaudeCode,
+        ];
+        for stopped in complaints.into_iter().map(Some).chain([None]) {
+            app.watch.stopped = stopped;
+            for width in 30..130 {
+                let header = header(&mut app, width);
+                assert_eq!(
+                    header.contains('“'),
+                    header.contains('”'),
+                    "cut off at {width}: {header}"
+                );
+                assert!(header.contains('“') || width < 60, "{width}: {header}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_settings_window_shows_everything_in_it() {
+        let (dir, mut app) = app_with(SAMPLE).await;
+        app.settings_dir = Some(dir.path().to_path_buf());
+        app.mode = AppMode::Settings;
+        for theme in [TuiTheme::Dark, TuiTheme::Light, TuiTheme::Custom] {
+            app.settings.theme = theme;
+            for width in [56, 80, 120, 200] {
+                let text = screen(&mut app, width, 24).join("\n");
+                let value = match theme {
+                    TuiTheme::Dark => "Catppuccin Dark ]",
+                    TuiTheme::Light => "Catppuccin Light ]",
+                    TuiTheme::Custom => "Custom (theme.json) ]",
+                };
+                for part in [
+                    value,
+                    "Timeline Line",
+                    "[ ✓ Connected ]",
+                    "Event IDs",
+                    "[ ✓ Active ]",
+                    "Cuby",
+                    "[ ✓ On ]",
+                    "j/k Navigate  •  Space Toggle  •  Esc Close",
+                    "✓ Saved for next time, in every project",
+                ] {
+                    assert!(text.contains(part), "{part} at {width}:\n{text}");
+                }
+            }
+        }
+        app.settings.cuby = false;
+        app.not_saved = Some("Could not write /home/me/.local/share/traz/tui.toml: no".into());
+        let text = screen(&mut app, 80, 24).join("\n");
+        assert!(text.contains("[ ✗ Off ]"), "{text}");
+        assert!(
+            text.contains("✗ Only for now, not saved: Could not"),
+            "{text}"
+        );
+        assert!(text.contains("tui.toml: no"), "{text}");
+        assert!(!text.contains("Saved for next time"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_list_of_keys_explains_cubys_face() {
+        let (_dir, mut app) = app_with(SAMPLE).await;
+        app.show_help = true;
+        for page in [AppMode::List, AppMode::Notes] {
+            app.mode = page;
+            for height in [24, 40] {
+                let text = screen(&mut app, 80, height).join("\n");
+                assert!(text.contains("■ ■        Cuby: all good"), "{text}");
+                assert!(text.contains("Quit") || text.contains("quit"), "{text}");
+            }
+        }
+        app.settings.cuby = false;
+        assert!(!screen(&mut app, 80, 40).join("\n").contains("Cuby"));
+    }
+
     /// In the light theme, no page and no dialog has text in white, or in the
     /// terminal's own colour, which is white in most of them.
     #[tokio::test]
     async fn the_light_theme_is_readable_everywhere() {
         let (_dir, mut app) = app_with(SAMPLE).await;
-        app.theme_option = crate::app::ThemeOption::Light;
+        app.settings.theme = TuiTheme::Light;
         let id = app.events[0].id.unwrap();
         let change = traz_db::NoteChange {
             title: Some("a"),

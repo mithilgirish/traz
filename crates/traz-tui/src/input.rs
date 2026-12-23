@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use traz_db::RewindScope;
 
-use crate::app::{App, AppMode, CompressDialog, ConfirmAction, MAX_COMPRESS_NOTE};
+use crate::app::{App, AppMode, CompressDialog, ConfirmAction, MAX_COMPRESS_NOTE, SETTINGS};
 use crate::notes;
 
 /// The character that `key` types, if it types one. With Ctrl or Alt a key is
@@ -634,70 +634,9 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
                 app.selected_setting = app.selected_setting.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                app.selected_setting = std::cmp::min(app.selected_setting + 1, 2);
+                app.selected_setting = min(app.selected_setting + 1, SETTINGS.len() - 1);
             }
-            KeyCode::Char(' ') | KeyCode::Enter => {
-                match app.selected_setting {
-                    0 => {
-                        match app.theme_option {
-                            crate::app::ThemeOption::Dark => {
-                                app.theme_option = crate::app::ThemeOption::Light;
-                                app.is_dark_mode = false;
-                                app.set_status("✓ Switched theme to Catppuccin Light");
-                            }
-                            crate::app::ThemeOption::Light => {
-                                app.theme_option = crate::app::ThemeOption::Custom;
-                                app.is_dark_mode = true;
-
-                                // Proactively write a custom theme template if it does not exist!
-                                if !app.custom_theme_path.exists() {
-                                    let template = serde_json::json!({
-                                        "bg_dark": "#1a1b26",
-                                        "panel_bg": "#1f2335",
-                                        "sel_bg": "#33467c",
-                                        "text_muted": "#565f89",
-                                        "text_main": "#c0caf5",
-                                        "blue": "#7aa2f7",
-                                        "green": "#9ece6a",
-                                        "pink": "#bb9af3",
-                                        "yellow": "#e0af68",
-                                        "red": "#f7768e"
-                                    });
-                                    if let Ok(pretty) = serde_json::to_string_pretty(&template) {
-                                        let _ = std::fs::write(&app.custom_theme_path, pretty);
-                                    }
-                                }
-
-                                app.set_status("✓ Switched theme to Custom (theme.json)");
-                            }
-                            crate::app::ThemeOption::Custom => {
-                                app.theme_option = crate::app::ThemeOption::Dark;
-                                app.is_dark_mode = true;
-                                app.set_status("✓ Switched theme to Catppuccin Dark");
-                            }
-                        }
-                    }
-                    1 => {
-                        app.show_timeline = !app.show_timeline;
-                        let status = if app.show_timeline {
-                            "Timeline tree enabled"
-                        } else {
-                            "Timeline tree disabled"
-                        };
-                        app.set_status(&format!("✓ {}", status));
-                    }
-                    2 => {
-                        app.show_gutters = !app.show_gutters;
-                        let status = if app.show_gutters {
-                            "Line gutters enabled"
-                        } else {
-                            "Line gutters disabled"
-                        };
-                        app.set_status(&format!("✓ {}", status));
-                    }
-                    _ => {}
-                }
-            }
+            KeyCode::Char(' ') | KeyCode::Enter => app.change_setting(),
             _ => {}
         },
         AppMode::Notes => return notes::handle_key(app, key).await,
@@ -867,6 +806,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(app.selected_setting, 1);
+        for _ in 0..5 {
+            handle_input(&mut app, press(KeyCode::Down)).await.unwrap();
+        }
+        assert_eq!(app.selected_setting, SETTINGS.len() - 1);
+
+        // Without a folder for the settings, a change is not saved.
+        handle_input(&mut app, press(KeyCode::Enter)).await.unwrap();
+        assert!(!app.settings.cuby);
+        assert_eq!(app.not_saved, None);
 
         // Press Esc to exit settings
         handle_input(&mut app, press(KeyCode::Esc)).await.unwrap();
@@ -1599,7 +1547,9 @@ mod tests {
         assert_eq!(app.events[app.selected].id, watched, "selection kept");
         assert!(app.is_fresh(new_id));
         assert!(!app.is_fresh(app.events[1].id.unwrap()));
-        assert_eq!(app.arrivals(), Some(1));
+        assert_eq!(app.news().map(|n| n.count), Some(1));
+        let said = crate::cuby::sentence(&app).forms;
+        assert_eq!(said[0], format!("“Got it! Claude Code saved #{new_id}.”"));
         drop(agent);
     }
 

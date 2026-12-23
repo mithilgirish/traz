@@ -24,6 +24,7 @@ mod tests {
                 confirm_above: traz_core::config::DEFAULT_CONFIRM_ABOVE,
                 safety_copies: 0,
                 save_prompts: None,
+                git_hooks: true,
                 safety_dir: None,
             },
             write_lock: tokio::sync::Mutex::new(()),
@@ -3338,6 +3339,40 @@ mod timeline_reads {
         assert_eq!(db.find_commit_event("def4560fullhash").await.unwrap(), None);
         assert_eq!(db.find_commit_event("9999999full").await.unwrap(), None);
         assert_eq!(db.find_commit_event("").await.unwrap(), None);
+        drop(db);
+    }
+
+    #[tokio::test]
+    async fn recorded_commits_are_listed_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        let mut age = 0;
+        let mut event = |kind: &str, meta: Option<serde_json::Value>| {
+            let mut event =
+                traz_core::Event::new("git".into(), kind.into(), "c".into(), None, None, None);
+            // Pulled commits are recorded in any order: it is the order in
+            // which they came that counts, not their age.
+            age += 1;
+            event.timestamp -= chrono::Duration::days(age);
+            event.metadata = meta;
+            event
+        };
+        for meta in [
+            Some(serde_json::json!({"commit": "abc123full", "commit_hash": "abc123f"})),
+            Some(serde_json::json!({"commit_hash": "def4567"})),
+            None,
+            Some(serde_json::json!({"commit": 1234567})),
+            Some(serde_json::json!({"commit": "abc"})),
+            Some(serde_json::json!({"commit": "987654full"})),
+        ] {
+            db.insert_event(&event("commit", meta)).await.unwrap();
+        }
+        let other = event("note", Some(serde_json::json!({"commit": "7777777full"})));
+        db.insert_event(&other).await.unwrap();
+
+        let commits = db.recorded_commits(10).await.unwrap();
+        assert_eq!(commits, ["987654full", "def4567", "abc123full"]);
+        assert_eq!(db.recorded_commits(1).await.unwrap(), commits[..1]);
         drop(db);
     }
 

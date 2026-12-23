@@ -35,6 +35,10 @@ pub struct TrazConfig {
     /// yet, so nothing is saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_prompts: Option<bool>,
+    /// Whether this project wants the git hooks. `traz init --no-hooks` says
+    /// no, and then nothing reports them as missing.
+    #[serde(default = "default_git_hooks")]
+    pub git_hooks: bool,
     /// Where the safety copies of all projects go: `$TRAZ_SAFETY_DIR`, if that
     /// is a full path, or a folder in the user's data folder. Not in
     /// `config.toml`, because that file gets lost together with the memory.
@@ -71,9 +75,63 @@ fn default_safety_copies() -> usize {
     DEFAULT_SAFETY_COPIES
 }
 
+fn default_git_hooks() -> bool {
+    true
+}
+
 /// traz's folder in the user's data folder.
-fn shared_dir() -> Option<PathBuf> {
+pub(crate) fn shared_dir() -> Option<PathBuf> {
     dirs::data_dir().map(|dir| dir.join("traz"))
+}
+
+/// Change settings in the TOML file at `path`, which traz reads as a `T`. The
+/// rest of the file stays as it is, comments included.
+pub(crate) fn change_toml<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    settings: Vec<(&str, toml_edit::Value)>,
+) -> anyhow::Result<()> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("Could not read {}", path.display())),
+    };
+    let invalid = || format!("{} is invalid, so it was not changed", path.display());
+    let mut file: toml_edit::DocumentMut = content.parse().with_context(invalid)?;
+    for (name, value) in settings {
+        match file.get_mut(name).and_then(toml_edit::Item::as_value_mut) {
+            Some(old) => {
+                // With the comment behind it.
+                let around = old.decor().clone();
+                *old = value;
+                *old.decor_mut() = around;
+            }
+            None => file[name] = toml_edit::value(value),
+        }
+    }
+    let content = file.to_string();
+    // traz ignores a file with a wrong value as a whole.
+    toml::from_str::<T>(&content).with_context(invalid)?;
+    write_file(path, &content).with_context(|| format!("Could not write {}", path.display()))
+}
+
+/// Replace the content of the settings file at `path`.
+fn write_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp_path = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+
+    std::fs::write(&temp_path, content)?;
+
+    // Ensure data is synced to physical storage before rename
+    if let Ok(file) = std::fs::File::open(&temp_path) {
+        let _ = file.sync_all();
+    }
+
+    // Atomic rename
+    std::fs::rename(&temp_path, path)?;
+    Ok(())
 }
 
 impl TrazConfig {
@@ -109,38 +167,34 @@ impl TrazConfig {
         Self::load_or_default(dir.join("traz.db"))
     }
 
+    /// The configuration of the database at `db_path`, with the defaults if its
+    /// file is invalid.
     fn load_or_default(db_path: PathBuf) -> Self {
-        let config_path = db_path
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("config.toml");
+        Self::load(db_path.clone()).unwrap_or_else(|e| {
+            // Falling back silently would also reset every valid setting
+            // (embeddings, port, backups) without a word. Said once: the config
+            // is resolved more than once per command.
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| eprintln!("warning: using the defaults, because {e}"));
+            Self::default_with_paths(db_path.clone()).in_environment(db_path)
+        })
+    }
 
-        let mut config =
-            if config_path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&config_path) {
-                    match toml::from_str::<TrazConfig>(&content) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            // Falling back silently would also reset every valid
-                            // setting (embeddings, port, backups) without a word.
-                            // Said once: the config is resolved more than once
-                            // per command.
-                            static WARNED: std::sync::Once = std::sync::Once::new();
-                            WARNED.call_once(|| eprintln!(
-                            "warning: ignoring {} because it is invalid, using defaults: {}",
-                            config_path.display(),
-                            e.message()
-                        ));
-                            Self::default_with_paths(db_path.clone())
-                        }
-                    }
-                } else {
-                    Self::default_with_paths(db_path.clone())
-                }
-            } else {
-                Self::default_with_paths(db_path.clone())
-            };
+    /// The configuration of the database at `db_path`. An invalid file is an
+    /// error and prints nothing: `traz tui` reads it again while it is open.
+    pub fn load(db_path: PathBuf) -> anyhow::Result<Self> {
+        let path = db_path.with_file_name("config.toml");
+        let config = match std::fs::read_to_string(&path) {
+            Ok(content) => toml::from_str::<Self>(&content)
+                .map_err(|e| anyhow::anyhow!("{} is invalid: {}", path.display(), e.message()))?,
+            Err(_) => Self::default_with_paths(db_path.clone()),
+        };
+        Ok(config.in_environment(db_path))
+    }
 
+    /// Add what is not in the file, or counts more than the file.
+    fn in_environment(self, db_path: PathBuf) -> Self {
+        let mut config = self;
         // Final enforcement of the resolved db_path
         config.db_path = db_path;
 
@@ -178,6 +232,7 @@ impl TrazConfig {
             confirm_above: DEFAULT_CONFIRM_ABOVE,
             safety_copies: DEFAULT_SAFETY_COPIES,
             save_prompts: None,
+            git_hooks: true,
             safety_dir: None,
         }
     }
@@ -201,47 +256,27 @@ impl TrazConfig {
         Ok(())
     }
 
-    /// Change one setting in `config.toml`. The rest of the file stays as it is,
-    /// comments included.
+    /// Remember in `config.toml` whether this project wants the git hooks.
+    pub fn set_git_hooks(&mut self, wanted: bool) -> anyhow::Result<()> {
+        if self.git_hooks != wanted {
+            self.set("git_hooks", wanted)?;
+            self.git_hooks = wanted;
+        }
+        Ok(())
+    }
+
+    /// Change one setting in `config.toml`.
     fn set(&self, name: &str, on: bool) -> anyhow::Result<()> {
-        let path = self.data_dir().join("config.toml");
-        let content = match std::fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("Could not read {}", path.display())),
-        };
-        let invalid = || format!("{} is invalid, so it was not changed", path.display());
-        let mut file: toml_edit::DocumentMut = content.parse().with_context(invalid)?;
-        file[name] = toml_edit::value(on);
-        let content = file.to_string();
-        // traz ignores a file with a wrong value as a whole.
-        toml::from_str::<Self>(&content).with_context(invalid)?;
-        self.write(&content)
+        change_toml::<Self>(&self.file(), vec![(name, on.into())])
     }
 
     /// Persist the current configuration to config.toml in the database directory.
     pub fn save(&self) -> anyhow::Result<()> {
-        self.write(&toml::to_string_pretty(self)?)
+        write_file(&self.file(), &toml::to_string_pretty(self)?)
     }
 
-    /// Replace the content of config.toml.
-    fn write(&self, content: &str) -> anyhow::Result<()> {
-        let parent = self.db_path.parent().unwrap_or(Path::new("."));
-        let config_path = parent.join("config.toml");
-        std::fs::create_dir_all(parent)?;
-
-        let temp_path = parent.join(format!(".config.toml.tmp.{}", std::process::id()));
-
-        std::fs::write(&temp_path, content)?;
-
-        // Ensure data is synced to physical storage before rename
-        if let Ok(file) = std::fs::File::open(&temp_path) {
-            let _ = file.sync_all();
-        }
-
-        // Atomic rename
-        std::fs::rename(&temp_path, &config_path)?;
-        Ok(())
+    fn file(&self) -> PathBuf {
+        self.data_dir().join("config.toml")
     }
 
     /// Return the directory containing the database (for init, etc.)
@@ -285,6 +320,25 @@ mod tests {
         assert_eq!(config.api_port, 4000);
         assert!(!config.embeddings_enabled);
         assert!(config.embeddings_model_path.is_none());
+    }
+
+    #[test]
+    fn a_project_without_git_hooks_is_remembered() {
+        let _environment = environment();
+        let (db_path, test_dir) = get_unique_temp_db_path("git_hooks");
+        let load = || TrazConfig::load_or_default(db_path.clone());
+        let file = test_dir.join("config.toml");
+        assert!(load().git_hooks);
+        // Most projects have them, and need no file to say so.
+        load().set_git_hooks(true).unwrap();
+        assert!(!file.exists());
+
+        load().set_git_hooks(false).unwrap();
+        assert!(!load().git_hooks);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "git_hooks = false\n");
+        load().set_git_hooks(true).unwrap();
+        assert!(load().git_hooks);
+        let _ = fs::remove_dir_all(test_dir);
     }
 
     #[test]
@@ -346,6 +400,31 @@ mod tests {
         assert_eq!(config.backup_keep, DEFAULT_BACKUP_KEEP);
         assert_eq!(config.confirm_above, DEFAULT_CONFIRM_ABOVE);
 
+        let _ = fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn an_invalid_file_is_an_error_or_gives_the_defaults() {
+        let _environment = environment();
+        let (db_path, test_dir) = get_unique_temp_db_path("invalid");
+        let load = || TrazConfig::load(db_path.clone());
+        assert!(load().unwrap().git_hooks, "without a file");
+
+        let file = test_dir.join("config.toml");
+        fs::write(&file, "git_hooks = false\nbackup_keep = \"many\"\n").unwrap();
+        let error = load().unwrap_err().to_string();
+        assert!(error.contains("config.toml is invalid: "), "{error}");
+        assert!(!error.contains('\n'), "{error}");
+
+        unsafe { env::set_var("TRAZ_PORT", "8889") };
+        let config = TrazConfig::load_or_default(db_path.clone());
+        unsafe { env::remove_var("TRAZ_PORT") };
+        assert_eq!((config.git_hooks, config.api_port), (true, 8889));
+        assert_eq!(config.db_path, db_path);
+        assert!(config.safety_dir.is_some());
+
+        fs::write(&file, "git_hooks = false\n").unwrap();
+        assert!(!load().unwrap().git_hooks);
         let _ = fs::remove_dir_all(test_dir);
     }
 

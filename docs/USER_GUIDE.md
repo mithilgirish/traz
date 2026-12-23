@@ -73,9 +73,21 @@ backup_keep = 5               # automatic backups to keep; 0 turns them off
 safety_copies = 3             # from v0.1.2: days of safety copies to keep outside of the project; 0 turns them off
 confirm_above = 20            # from v0.1.2: AI tools must confirm deleting more events than this
 save_prompts = false          # from v0.1.2: true saves the prompts you give Claude Code
+git_hooks = true              # from v0.1.2: false (after traz init --no-hooks) if you don't want them, so that nothing says they are missing
 ```
 
 From v0.1.2 every setting is optional, and those you leave out keep their defaults. v0.1.1 ignores the file unless it sets both `db_path` (the database file) and `api_port`.
+
+What you change in the settings window of `traz tui` (press `s`) counts for all your projects. From v0.1.2 traz remembers it in `tui.toml`, in the folder of the shared database (see the table above):
+
+```toml
+theme = "dark"                # or "light", or "custom" for the colours in theme.json
+timeline_line = true          # the line that connects the events of a day
+event_ids = true              # the number in front of each event
+cuby = true                   # Cuby in the header
+```
+
+`theme.json` is in the same folder, and traz writes one to start from when you choose the custom theme. A project can have its own in `.traz/theme.json`.
 
 ---
 
@@ -283,7 +295,30 @@ Events are grouped under day headings ("Today", "Yesterday", "Mon, Dec 14") with
 - **The type**, shortened: `fix`, `feat`, `refactor`, `decision`, `test` and so on. `revert` and `build fail` are red; `checkpoint` and `summary` are yellow.
 - **The title, the agent, the branch and the time**: minutes ago within the last hour, otherwise the time of day. Narrow terminals drop the branch, then the agent, then the type, so the title always has room.
 
-The newest 100 events are loaded first; the header says how many of the total are loaded, and moving past the last one loads the next 100. **New events appear while traz is open**: events agents, hooks or the CLI record show up within a couple of seconds, their IDs highlighted green for a few seconds and the header noting "+N new". The selected event stays selected.
+The newest 100 events are loaded first; the header says how many of the total are loaded, and moving past the last one loads the next 100. **New events appear while traz is open**: events agents, hooks or the CLI record show up within a couple of seconds, their IDs highlighted green for a few seconds, and Cuby says in the header who wrote them. The selected event stays selected.
+
+### Cuby in the header
+From v0.1.2 the logo has a face. It shows at a glance how traz is doing:
+
+| Face | What it means |
+|---|---|
+| `■ ■` | All good, traz is recording. |
+| `^ ^` | Something was saved a moment ago: “Got it! Claude Code saved #142.” |
+| `- -` | Nothing new for an hour. |
+| `@ @` | The search found nothing. |
+| `O O` | The logo is yellow: careful, the question on the screen deletes something. |
+| `X X` | The logo is red: traz is not recording. Cuby says what to do. |
+
+A git hook can disappear without a word, for example when another tool replaces it, and a memory without new commits looks just like a quiet day. So Cuby looks once a minute, and turns red if something is not recorded any more:
+
+| What Cuby says | What happened |
+|---|---|
+| “I can't see your commits. Run traz init” | The git hook that records commits is gone, or is not executable (macOS and Linux). |
+| “I can't see your commits. Run traz doctor” | git uses the hooks in another folder (`core.hooksPath`, as husky sets it), and they don't run traz. |
+| “I missed your last commit. Run traz capture” | The hook failed. `.git/traz-hooks.log` says why. |
+| “I can't see everything Claude Code does. Run traz setup claude” | Some of traz's hooks for Claude Code are missing. |
+
+Cuby only misses what was recorded before. If you don't want the git hooks any more, run `traz init --no-hooks`. To have the header without Cuby, press `s` and turn Cuby off: new events are then noted as "+2 new", and nothing turns red.
 
 ### Navigation
 - **`?`**: Show every key. Press `?` or `Esc` to close it.
@@ -298,7 +333,7 @@ The newest 100 events are loaded first; the header says how many of the total ar
 - **`Enter`**: Open the Detail View to see the full reasoning, summary, and affected files for an event.
 - **`d`**: View the full source code `diff` (if the AI tool attached one).
 - **`/`**: Search by meaning and keywords. Results update as you type; `Enter` keeps them and `Esc` clears the search.
-- **`s`** (or `,`): Settings: theme, the timeline line and event IDs.
+- **`s`** (or `,`): Settings: theme, the timeline line, event IDs and Cuby. From v0.1.2 traz [remembers them](#settings) for every project.
 - **`c`**: Compress old events into one summary event. The dialog says how many events from which dates will be replaced, on every branch. **`←`/`→`** change the age (1, 3, 7, 14, 30, 60, 90, 180 or 365 days; 14 to start) and **`e`** lets you write your own summary (up to 500 characters), which goes above the generated list of the compressed events; without one, the list alone is the summary. While you type, every key is text: press **`Esc`** to finish (Enter and pasted line breaks become spaces, so a pasted "yes" cannot confirm the dialog). Confirming compresses exactly the events the dialog showed. If that changes while it is open, nothing is compressed and the dialog shows the new count to confirm again. A backup is taken first.
 - **`u`**: Delete the selected event, after confirming. A backup is taken first (see [Backups and Restoring](#backups-and-restoring)).
 - **`r`**: Rewind the current git branch to the selected event, after confirming. The dialog names the branch and how many later events it will delete, and confirming deletes exactly those events. If anything on the branch changes while the dialog is open (for example an AI tool records a new event), nothing is deleted and the dialog shows the updated list to confirm again. Other branches are kept. The selected event must be on the current branch, and the rewind is refused if git cannot tell which branch that is. The TUI has no all-branches rewind; use `traz rewind <id> --all-branches`.
@@ -438,7 +473,7 @@ traz prompts delete p12 p13         # for good, after asking; --all deletes all 
 
 ## Cuby
 
-traz comes with Cuby, a small terminal pet that reacts to your timeline.
+traz comes with Cuby, a small terminal pet that reacts to your timeline. From v0.1.2 it also lives [in the header](#cuby-in-the-header) of `traz tui`.
 
 ```bash
 traz cuby status                       # Cuby's mood and memory
