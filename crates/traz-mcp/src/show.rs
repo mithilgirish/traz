@@ -66,9 +66,17 @@ pub(crate) fn event(mut event: Event) -> Result<String> {
         event.diff = Some(if tokens <= SHOW_PATCH {
             patch
         } else {
+            let last = parts.last().map(|part| &*part.path).unwrap_or_default();
+            let cut = match diff::is_cut(&patch) {
+                true => format!(
+                    " Only the start of the change was recorded: {last} and the files \
+                     without numbers can have more changes."
+                ),
+                false => String::new(),
+            };
             format!(
                 "Left out, because it has about {tokens} tokens. traz_diff returns it; \
-                 with 'file', only the part for one file."
+                 with 'file', only the part for one file.{cut}"
             )
         });
     }
@@ -95,7 +103,7 @@ pub(crate) async fn diff(db: &Db, params: &Value) -> Result<String> {
         return Ok("This event has no associated code diff.".to_owned());
     };
     let files = diff::split(&patch);
-    let Some(wanted) = args.text("file") else {
+    let Some(wanted) = args.text("file").filter(|file| !file.trim().is_empty()) else {
         if estimate_tokens(&patch) <= max_tokens {
             return Ok(patch);
         }
@@ -105,8 +113,12 @@ pub(crate) async fn diff(db: &Db, params: &Value) -> Result<String> {
     if wanted_files.is_empty() {
         let names: Vec<String> = files.iter().map(FileDiff::to_string).collect();
         let more = names.len().saturating_sub(SHOW_FILES);
+        let cut = match diff::is_cut(&patch) {
+            true => " Only its start was recorded.",
+            false => "",
+        };
         bail!(
-            "The change of event {id} has no file {wanted}. It has:\n{}{}",
+            "The change of event {id} has no file {wanted}.{cut} It has:\n{}{}",
             names[..names.len() - more].join("\n"),
             match more {
                 0 => String::new(),
@@ -170,11 +182,13 @@ fn shorten(files: &[&FileDiff], id: i64, max_tokens: usize) -> String {
     let fits = |text: String| estimate_tokens(&text) <= max_tokens;
     // All files together do not fit, so at least one is left out.
     let most = files.len() - 1;
-    match (0..=most).rev().find(|&n| fits(answer(n, files.len() - n))) {
-        Some(count) => answer(count, files.len() - count),
-        // Not even their names fit.
-        None => answer(0, partition_point(most, |named| fits(answer(0, named)))),
-    }
+    let count = partition_point(most, |count| fits(answer(count, files.len() - count)));
+    let named = match count {
+        // Maybe not even all of their names fit.
+        0 => partition_point(files.len(), |named| fits(answer(0, named))),
+        _ => files.len() - count,
+    };
+    answer(count, named)
 }
 
 /// The largest number up to `most` for which `fits`, or 0. A larger number
@@ -325,6 +339,60 @@ mod tests {
         let error = error.to_string();
         assert!(error.contains("has no file c.rs"), "{error}");
         assert!(error.contains("crates/a/lib.rs +5 -0\n"), "{error}");
+    }
+
+    /// Agents save any text as a diff.
+    #[tokio::test]
+    async fn diff_shortens_a_text_that_is_no_patch() {
+        let text = "Renamed the setting.\n".repeat(50);
+        let answer = ask(text.clone(), json!({ "max_tokens": 80 }))
+            .await
+            .unwrap();
+        assert!(answer.starts_with("Renamed the setting.\n"), "{answer}");
+        assert!(answer.contains(" of 50 lines."), "{answer}");
+        assert_eq!(ask(text.clone(), json!({})).await.unwrap(), text);
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_name_means_all_files() {
+        let all = patch(&[("a.rs", 5), ("b.rs", 3)]);
+        for file in ["", " "] {
+            let answer = ask(all.clone(), json!({ "file": file })).await;
+            assert_eq!(answer.unwrap(), all);
+        }
+    }
+
+    /// Of many small files, as many as fit, without trying each number.
+    #[tokio::test]
+    async fn diff_shortens_thousands_of_small_files() {
+        let names: Vec<String> = (0..8000).map(|i| format!("src/{i}.rs")).collect();
+        let files: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 1)).collect();
+        let budget = json!({ "max_tokens": 100_000 });
+        let answer = ask(patch(&files), budget).await.unwrap();
+        let tokens = estimate_tokens(&answer);
+        assert!((99_900..=100_000).contains(&tokens), "{tokens}");
+        assert!(answer.contains(" of 8000 files are left out."));
+        assert!(answer.starts_with("diff --git a/src/0.rs"));
+    }
+
+    /// The end of a very big commit is not recorded.
+    #[tokio::test]
+    async fn a_change_that_was_cut_says_so() {
+        let cut = patch(&[("a.rs", 3), ("b.rs", 900)]) + diff::CUT;
+        let recorded = event_with(cut.clone(), &["a.rs", "b.rs", "c.rs"]);
+        let shown: Value = serde_json::from_str(&event(recorded).unwrap()).unwrap();
+        assert_eq!(shown["files"][2], "c.rs");
+        let instead = shown["diff"].as_str().unwrap();
+        assert!(
+            instead.contains("recorded: b.rs and the files without"),
+            "{instead}"
+        );
+        let error = ask(cut, json!({ "file": "c.rs" })).await.unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("no file c.rs. Only its start was"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

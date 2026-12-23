@@ -689,8 +689,12 @@ async fn run_command(
             let found = traz_core::diff::matching(&files, &file);
             if found.is_empty() {
                 let names: Vec<String> = files.iter().map(|f| format!("  {f}")).collect();
+                let cut = match traz_core::diff::is_cut(&diff) {
+                    true => " Only its start was recorded.",
+                    false => "",
+                };
                 anyhow::bail!(
-                    "The change of event #{id} has no file {file}. It has:\n{}",
+                    "The change of event #{id} has no file {file}.{cut} It has:\n{}",
                     names.join("\n")
                 );
             }

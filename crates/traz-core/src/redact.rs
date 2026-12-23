@@ -229,7 +229,9 @@ pub fn is_secrets_file(path: &str) -> bool {
 /// The path a `diff --git a/<path> b/<path>` line is about.
 fn diff_header_path(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("diff --git ")?;
+    // Git's settings can change the prefix, or leave it out.
     rest.rsplit_once(" b/")
+        .or_else(|| rest.rsplit_once(' '))
         .map(|(_, path)| path.trim_matches('"'))
 }
 
@@ -493,6 +495,18 @@ mod tests {
         assert!(out.contains("+# hi"));
         let plain = "diff --git a/a.rs b/a.rs\n+x\n";
         assert!(matches!(drop_secrets_file_diffs(plain), Cow::Borrowed(_)));
+        // Names as other settings of git write them.
+        for names in [
+            ".env .env",
+            "c/app/.env w/app/.env",
+            r#""a/\".pem" "b/\".pem""#,
+        ] {
+            let diff = format!("diff --git {names}\n+SESSION=abcdef\n");
+            assert!(
+                !drop_secrets_file_diffs(&diff).contains("abcdef"),
+                "{names}"
+            );
+        }
     }
 
     #[test]

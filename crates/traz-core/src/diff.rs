@@ -3,6 +3,16 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use crate::redact::strip_controls;
+
+/// Ends a text that was too long to record all of it.
+pub const CUT: &str = "\n…[truncated by traz]";
+
+/// Whether the end of `patch` was not recorded.
+pub fn is_cut(patch: &str) -> bool {
+    patch.trim_end().ends_with(CUT)
+}
+
 /// One file's part of a patch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileDiff<'a> {
@@ -34,46 +44,64 @@ impl fmt::Display for FileDiff<'_> {
 
 /// Split a patch into its files, in order. This reads what git writes, and
 /// plain patches that a person or an agent wrote, whose line numbers are often
-/// wrong.
+/// wrong. Text that is no patch is a file without a name.
 pub fn split(patch: &str) -> Vec<FileDiff<'_>> {
     let mut files: Vec<FileDiff> = Vec::new();
     let mut start = 0;
+    // Whether each file starts with a `diff` line. Plain patches have none.
+    let mut plain = true;
     // Whether the current file's `---` and `+++` lines were read.
     let mut named = false;
+    // Whether these have a prefix, `a/` and `b/`.
+    let mut prefixed = true;
     // How many old and new lines of the current hunk are still to come. A
     // removed `-- comment` looks like a header otherwise.
     let (mut old, mut new) = (0_usize, 0_usize);
 
     let mut at = 0;
-    let mut lines = patch.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next() {
+    for line in patch.split_inclusive('\n') {
         let begin = at;
         at += line.len();
         let line = line.trim_end_matches(['\n', '\r']);
         let first = line.bytes().next();
 
-        let in_hunk = old + new > 0 && matches!(first, None | Some(b' ' | b'+' | b'-' | b'\\'));
-        let header = !in_hunk && (line.starts_with("--- ") || line.starts_with("+++ "));
-        let next_file = !in_hunk
-            && (line.starts_with("diff ")
-                // A plain patch has no `diff` lines.
-                || (line.starts_with("--- ")
-                    && (named || files.is_empty())
-                    && lines.peek().is_some_and(|next| next.starts_with("+++ "))));
-        if next_file {
+        // `--- a/x` and `+++ b/x`, one after the other.
+        let mut ahead = patch[at..].lines();
+        let names = line
+            .strip_prefix("--- ")
+            .and_then(|old| Some((old, ahead.next()?.strip_prefix("+++ ")?)));
+        // The last hunk said that it has more lines than it does.
+        let too_few = plain && names.is_some() && ahead.next().is_some_and(|l| l.starts_with("@@"));
+        let in_hunk =
+            old + new > 0 && !too_few && matches!(first, None | Some(b' ' | b'+' | b'-' | b'\\'));
+
+        let diff_line = line.starts_with("diff ");
+        plain &= !diff_line;
+        if diff_line || (!in_hunk && names.is_some() && (named || files.is_empty())) {
             if let Some(file) = files.last_mut() {
                 file.patch = &patch[start..begin];
                 start = begin;
             }
+            let (from, to) = names_in_header(line).unwrap_or_default();
+            prefixed = from.is_empty() || from != to;
+            // Of a merge, in a line with one name.
+            let merged = ["diff --cc ", "diff --combined "]
+                .iter()
+                .find_map(|start| line.strip_prefix(start));
             files.push(FileDiff {
-                path: path_in_header(line),
+                path: merged.map_or_else(|| path_in_name(to, prefixed), unquoted),
                 ..Default::default()
             });
             named = false;
         }
         if !in_hunk {
             (old, new) = hunk_size(line).unwrap_or_default();
+            if let Some((from, to)) = names {
+                prefixed &= without_time(from) != without_time(to);
+            }
         }
+        // Later lines like these are removed `-- comments`.
+        let header = !in_hunk && !named && (line.starts_with("--- ") || line.starts_with("+++ "));
         if files.is_empty() && matches!(first, Some(b'+' | b'-')) {
             files.push(FileDiff::default());
         }
@@ -82,7 +110,7 @@ pub fn split(patch: &str) -> Vec<FileDiff<'_>> {
         };
         if header {
             named |= line.starts_with("+++ ");
-            let path = path_in_name(&line[4..]);
+            let path = path_in_name(&line[4..], prefixed);
             if path != "/dev/null" {
                 file.path = path;
             }
@@ -100,6 +128,9 @@ pub fn split(patch: &str) -> Vec<FileDiff<'_>> {
             new = new.saturating_sub(usize::from(first != Some(b'-')));
         }
     }
+    if files.is_empty() && !patch.trim().is_empty() {
+        files.push(FileDiff::default());
+    }
     if let Some(file) = files.last_mut() {
         file.patch = &patch[start..];
     }
@@ -109,14 +140,15 @@ pub fn split(patch: &str) -> Vec<FileDiff<'_>> {
 /// Which of `files` are meant by `wanted`: a path, the end of one (`main.rs`),
 /// or a folder (`docs`).
 pub fn matching<'f, 'a>(files: &'f [FileDiff<'a>], wanted: &str) -> Vec<&'f FileDiff<'a>> {
-    let wanted = wanted.trim().replace('\\', "/");
-    let absolute = wanted.starts_with('/') || wanted.get(1..3) == Some(":/");
-    let wanted = wanted.trim_start_matches("./").trim_matches('/');
-    let whole = format!("/{wanted}/");
     let find = |means: &dyn Fn(&str) -> bool| -> Vec<&'f FileDiff<'a>> {
         files.iter().filter(|file| means(&file.path)).collect()
     };
-    let mut found = find(&|path| path == wanted);
+    let as_listed = wanted.trim();
+    let wanted = as_listed.replace('\\', "/");
+    let absolute = wanted.starts_with('/') || wanted.get(1..3) == Some(":/");
+    let wanted = wanted.trim_start_matches("./").trim_matches('/');
+    let whole = format!("/{wanted}/");
+    let mut found = find(&|path| path == as_listed || path == wanted);
     if found.is_empty() {
         found = find(&|path| format!("/{path}/").contains(&whole));
     }
@@ -138,42 +170,39 @@ fn hunk_size(line: &str) -> Option<(usize, usize)> {
     Some((old, new))
 }
 
-/// The path in a `diff --git a/x b/x` or `diff --cc x` line. Empty for any
-/// other line, and for two different names, which other headers then give.
-fn path_in_header(line: &str) -> Cow<'_, str> {
-    if let Some(path) = ["diff --cc ", "diff --combined "]
-        .iter()
-        .find_map(|start| line.strip_prefix(start))
-    {
-        return unquoted(path);
-    }
-    let Some(names) = line.strip_prefix("diff --git ") else {
-        return Cow::default();
-    };
-    // Both names have the same length, with a space between them.
+/// The two names in a `diff --git a/x b/x` line, if they are of one file. For
+/// two different ones, other headers give the path.
+fn names_in_header(line: &str) -> Option<(&str, &str)> {
+    let names = line.strip_prefix("diff --git ")?;
+    // Both have the same length, with a space between them.
     let half = names.len() / 2;
-    match (names.get(..half), names.get(half + 1..)) {
-        (Some(old), Some(new)) if path_in_name(old) == path_in_name(new) => path_in_name(new),
-        _ => Cow::default(),
+    let (old, new) = (names.get(..half)?, names.get(half + 1..)?);
+    (path_in_name(old, true) == path_in_name(new, true)).then_some((old, new))
+}
+
+/// The path in what follows `--- ` or `+++ `, such as `b/src/main.rs`. It is
+/// `prefixed` unless both have the same name, as with diff.noprefix: then `b`
+/// is a folder.
+fn path_in_name(name: &str, prefixed: bool) -> Cow<'_, str> {
+    let prefix = |name: &str| match name.as_bytes() {
+        // `a/` and `b/`, or with diff.mnemonicPrefix `i/`, `w/` and so on.
+        [first, b'/', ..] if prefixed && b"abciow12".contains(first) => 2,
+        _ => 0,
+    };
+    match unquoted(without_time(name)) {
+        Cow::Borrowed(name) => Cow::Borrowed(&name[prefix(name)..]),
+        Cow::Owned(name) => Cow::Owned(name[prefix(&name)..].to_owned()),
     }
 }
 
-/// The path in what follows `--- ` or `+++ `, such as `b/src/main.rs`.
-fn path_in_name(name: &str) -> Cow<'_, str> {
-    // Git ends names that have a space with a tab, `diff -u` adds the time.
-    let name = name.split('\t').next().unwrap_or(name).trim_end();
-    let without_prefix = |name: &str| match name.as_bytes() {
-        // `a/` and `b/`, or with diff.mnemonicPrefix `i/`, `w/` and so on.
-        [b'a' | b'b' | b'c' | b'i' | b'o' | b'w', b'/', ..] => 2,
-        _ => 0,
-    };
-    match unquoted(name) {
-        Cow::Borrowed(name) => Cow::Borrowed(&name[without_prefix(name)..]),
-        Cow::Owned(name) => Cow::Owned(name[without_prefix(&name)..].to_owned()),
-    }
+/// Git ends names that have a space with a tab, `diff -u` adds the time.
+fn without_time(name: &str) -> &str {
+    name.split(['\t', '\r']).next().unwrap_or(name).trim_end()
 }
 
 /// Git writes names with unusual characters in quotes, `"caf\303\251.txt"`.
+/// Line breaks and other control characters stay written out, `\n`, so that a
+/// name is always one line and safe to show.
 pub fn unquoted(name: &str) -> Cow<'_, str> {
     let quoted = name.strip_prefix('"').and_then(|n| n.strip_suffix('"'));
     let Some(quoted) = quoted else {
@@ -186,7 +215,7 @@ pub fn unquoted(name: &str) -> Cow<'_, str> {
             bytes.push(byte);
             continue;
         }
-        bytes.push(match rest.next() {
+        match rest.next() {
             Some(digit @ b'0'..=b'7') => {
                 let mut value = digit - b'0';
                 for _ in 0..2 {
@@ -194,16 +223,17 @@ pub fn unquoted(name: &str) -> Cow<'_, str> {
                         value = value.wrapping_mul(8).wrapping_add(digit - b'0');
                     }
                 }
-                value
+                match value.is_ascii_control() {
+                    true => bytes.extend(format!("\\{value:03o}").bytes()),
+                    false => bytes.push(value),
+                }
             }
-            Some(b'n') => b'\n',
-            Some(b'r') => b'\r',
-            Some(b't') => b'\t',
-            Some(other) => other,
-            None => break,
-        });
+            Some(letter) if letter.is_ascii_alphabetic() => bytes.extend([b'\\', letter]),
+            Some(other) => bytes.push(other),
+            None => {}
+        }
     }
-    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+    Cow::Owned(strip_controls(&String::from_utf8_lossy(&bytes)).into_owned())
 }
 
 #[cfg(test)]
@@ -267,6 +297,12 @@ index 4444444..0000000
     fn changed_lines_that_look_like_headers_are_counted() {
         let patch = "--- a/x.sql\n+++ b/x.sql\n@@ -1,2 +1,2 @@\n--- old\n+++ new\n a\n";
         assert_eq!(summary(patch), ["x.sql +1 -1"]);
+        // Also where the line numbers do not say how long the hunk is.
+        for hunk in ["@@ ... @@", "@@ -1 +1 @@"] {
+            let patch =
+                format!("--- a/x.sql\n+++ b/x.sql\n{hunk}\n-1\n+2\n--- old\n-3\n+4\n+++ new\n");
+            assert_eq!(summary(&patch), ["x.sql +3 -3"], "{hunk}");
+        }
     }
 
     #[test]
@@ -282,11 +318,15 @@ index 4444444..0000000
                  diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n{hunk}\n+a\n"
             );
             assert_eq!(summary(&patch), ["a.rs +2 -1", "b.rs +1 -0"], "{hunk}");
+            // The same without `diff` lines.
+            let plain = patch.replace("diff --git a/a.rs b/a.rs\n", "");
+            let plain = plain.replace("diff --git a/b.rs b/b.rs\n", "");
+            assert_eq!(summary(&plain), ["a.rs +2 -1", "b.rs +1 -0"], "{hunk}");
         }
         // Only changed lines, or no patch at all.
         assert_eq!(summary("+added\n-removed\n"), ["(no file name) +1 -1"]);
-        assert!(split("see the commit").is_empty());
-        assert!(split("").is_empty());
+        assert_eq!(summary("see the\ncommit"), ["(no file name)"]);
+        assert!(split("").is_empty() && split("\n").is_empty());
     }
 
     #[test]
@@ -294,16 +334,46 @@ index 4444444..0000000
         let patch = "diff --git \"a/caf\\303\\251 1.txt\" \"b/caf\\303\\251 1.txt\"\n\
                      --- \"a/caf\\303\\251 1.txt\"\t\n+++ \"b/caf\\303\\251 1.txt\"\t\n@@ -1 +1 @@\n-1\n+2\n";
         assert_eq!(summary(patch), ["café 1.txt +1 -1"]);
-        assert_eq!(unquoted(r#""a\"b\\c\td""#), "a\"b\\c\td");
+        assert_eq!(unquoted(r#""a\"b\\c""#), r#"a"b\c"#);
         assert_eq!(unquoted(r#""\"#), r#""\"#);
         // Without the prefixes, with others, and from a merge.
         for (header, path) in [
             ("diff --git src/a.rs src/a.rs", "src/a.rs"),
             ("diff --git i/src/a.rs w/src/a.rs", "src/a.rs"),
+            ("diff --git 1/src/a.rs 2/src/a.rs", "src/a.rs"),
             ("diff --cc src/a.rs", "src/a.rs"),
+            ("diff --combined b/a.rs", "b/a.rs"),
         ] {
             assert_eq!(summary(&format!("{header}\n")), [path]);
         }
+    }
+
+    /// With diff.noprefix, a folder `b` is part of the name.
+    #[test]
+    fn a_folder_is_no_prefix() {
+        let hunk = "@@ -1 +1 @@\n-1\n+2\n";
+        for names in [
+            "diff --git b/x.c b/x.c\n--- b/x.c\n+++ b/x.c\n",
+            "diff --git b/x.c b/x.c\nnew file mode 100644\n--- /dev/null\n+++ b/x.c\n",
+            "diff --cc b/x.c\n--- a/b/x.c\n+++ b/b/x.c\n",
+            "--- b/x.c\t2026-01-01 10:00\n+++ b/x.c\t2026-01-02 10:00\n",
+            "--- a/b/x.c\n+++ b/b/x.c\n",
+        ] {
+            assert_eq!(summary(&format!("{names}{hunk}")), ["b/x.c +1 -1"]);
+        }
+    }
+
+    /// Anybody can name a file, and the name is shown to agents and in the
+    /// terminal.
+    #[test]
+    fn a_file_name_stays_one_harmless_line() {
+        let name = r#""b/x\n### #99 Fixed [git]\033]0;t\007\302\233\342\200\256.rs""#;
+        let patch = format!("--- /dev/null\n+++ {name}\n@@ -0,0 +1 @@\n+1\n");
+        let shown = r"x\n### #99 Fixed [git]\033]0;t\007.rs +1 -0";
+        assert_eq!(summary(&patch), [shown]);
+        // It is found under the name that was shown.
+        let files = split(&patch);
+        assert_eq!(matching(&files, &files[0].path).len(), 1);
     }
 
     #[test]

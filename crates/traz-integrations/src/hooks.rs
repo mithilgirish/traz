@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 use traz_core::Event;
+use traz_core::diff::CUT;
 use traz_db::Db;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,12 +80,11 @@ pub(crate) fn clamp_text(s: String, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s;
     }
-    const MARKER: &str = "\n…[truncated by traz]";
-    let mut end = max_bytes.saturating_sub(MARKER.len());
+    let mut end = max_bytes.saturating_sub(CUT.len());
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}{}", &s[..end], MARKER)
+    format!("{}{CUT}", &s[..end])
 }
 
 pub async fn handle_hook(

@@ -278,12 +278,16 @@ pub fn print_event_detail(event: &Event) {
         println!("  {DIM}├──{RESET} {DIM}Tags:{RESET}     {YELLOW}{tag_str}{RESET}");
     }
 
-    if event.diff.is_some() {
+    if let Some(diff) = &event.diff {
         let added: usize = parts.iter().map(|part| part.added).sum();
         let removed: usize = parts.iter().map(|part| part.removed).sum();
+        let cut = match traz_core::diff::is_cut(diff) {
+            true => "and more, only the start was recorded ",
+            false => "",
+        };
         println!(
             "  {DIM}├──{RESET} {DIM}Diff:{RESET}     {GREEN}+{added}{RESET} {MAGENTA}-{removed}{RESET} \
-             {DIM}(use `traz diff {id}` to view, `traz diff {id} <file>` for one file){RESET}",
+             {cut}{DIM}(use `traz diff {id}` to view, `traz diff {id} <file>` for one file){RESET}",
             id = event.id.unwrap_or(0)
         );
     }

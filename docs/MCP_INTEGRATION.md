@@ -42,7 +42,7 @@ From v0.1.2, `traz_search` takes `limit`, `format` and `max_tokens` too. Without
 { "name": "traz_search", "arguments": { "query": "token refresh", "limit": 5, "format": "dense", "max_tokens": 500 } }
 ```
 
-From v0.1.2, `traz_show` and `traz_diff` keep a large commit from filling the agent's context. `traz_show` returns the event with the changed lines of each file (`src/auth.rs +12 -3`), and includes the code change only if it has 1,000 tokens or fewer. `traz_diff` returns the change in 8,000 tokens at most, or in `max_tokens`: as many files as fit, then the names and sizes of the others. `file` asks for one of them, or for a folder. The end of a path is enough:
+From v0.1.2, `traz_show` and `traz_diff` keep a large commit from filling the agent's context. `traz_show` returns the event with the changed lines of each file (`src/auth.rs +12 -3`), and includes the code change only if it has 1,000 tokens or fewer. `traz_diff` returns the change in 8,000 tokens at most, or in `max_tokens`: as many files as fit, then the names and sizes of the others. Of a commit with more than 200 KB of changes only the start is recorded, and `traz_show` says so. `file` asks for one of the files, or for a folder. The end of a path is enough:
 
 ```json
 { "name": "traz_diff", "arguments": { "id": 142, "file": "auth.rs" } }

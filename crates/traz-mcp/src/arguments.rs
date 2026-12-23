@@ -30,6 +30,11 @@ impl<'a> Arguments<'a> {
         let known = schema["properties"].as_object();
         for (argument, value) in arguments.0.into_iter().flatten() {
             let Some(property) = known.and_then(|k| k.get(argument)) else {
+                // The server's instructions ask for format='dense' without
+                // saying which tools have more than one format.
+                if argument == "format" {
+                    continue;
+                }
                 let argument = shown(&Value::from(argument.as_str()));
                 let known: Vec<&str> = known.into_iter().flatten().map(|(n, _)| &**n).collect();
                 match known.as_slice() {
@@ -159,6 +164,9 @@ mod tests {
         let args = Arguments::check(&tool(), &params).unwrap();
         assert_eq!(args.text("id").as_deref(), Some("3"));
         assert_eq!(args.flag("done"), None);
+        // Agents send this one to every tool.
+        let params = json!({ "arguments": { "id": "n3", "format": "dense" } });
+        assert!(Arguments::check(&tool(), &params).is_ok());
     }
 
     #[test]
