@@ -408,7 +408,8 @@ impl Db {
     async fn restore_in_tx(&self, tx: &libsql::Transaction) -> Result<RestoreOutcome> {
         let replaced_events = count(tx, "SELECT COUNT(*) FROM main.events", ()).await?;
         // An empty database has nothing to lose, so it is not backed up.
-        let safety_backup = if replaced_events > 0 {
+        let notes = count(tx, "SELECT COUNT(*) FROM main.notes", ()).await?;
+        let safety_backup = if replaced_events > 0 || notes > 0 {
             self.backup_before_delete("restore").await?
         } else {
             None

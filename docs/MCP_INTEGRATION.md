@@ -64,7 +64,7 @@ From v0.1.2, agents can read and write your [internal notes](USER_GUIDE.md#inter
 The notes are yours, so the instructions tell agents to read or write one only when you ask for it, and not to start on one by themselves. The server itself sees to these:
 
 - **No deleting.** There is no tool that deletes a note. You do that in the terminal UI or on the command line.
-- **No blind overwriting.** `text` replaces a note only if the agent has read it in this session and nobody has changed it since. Otherwise the call is refused, and the agent is told to read the note first. `append` always works.
+- **No blind overwriting.** `text` replaces a note only if the agent has read it in this session and nobody has changed it since. Otherwise the call is refused, and the agent is told to read the note first. A new `title` is refused, too, if the note was changed after the agent read it. `append` always works, and an empty `title` or `text` changes nothing.
 - **Names.** Every note records who wrote it and who changed it last, by the client's name (see [Event ownership](#event-ownership)).
 - **Clear errors.** An argument with an unknown name or of the wrong type is refused, and the error says what is expected.
 

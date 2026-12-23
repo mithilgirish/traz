@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use traz_core::note::{MAX_NOTE_TEXT, NOTE_PERSON, Note, NoteState};
-use traz_db::{NoteChange, NoteError};
+use traz_db::{NoteChange, NoteError, SavedNote};
 
 use crate::app::{App, AppMode, ConfirmAction};
 use crate::editor::{Editor, wrap};
-use crate::input::typed_char;
+use crate::input::{PASTE_IGNORED, typed_char};
 use crate::timeline::FRESH_SECS;
 
 /// The tabs of the page.
@@ -114,7 +114,7 @@ pub struct NotesPage {
     /// note quits.
     pub single: bool,
     /// The note that was saved last, for the command that started traz.
-    pub written: Option<Note>,
+    pub written: Option<SavedNote>,
     /// The note the last command changed, as it was before.
     undo: Option<Note>,
     /// Notes somebody else wrote while traz is open, and when.
@@ -336,7 +336,7 @@ pub fn is_typing(app: &App) -> bool {
     app.mode == AppMode::Notes && matches!(app.notes.focus, Focus::Search | Focus::Write)
 }
 
-/// Insert pasted text into the note or the search. Elsewhere it is ignored.
+/// Insert pasted text into the note or the search.
 pub fn paste(app: &mut App, text: &str) {
     match app.notes.focus {
         Focus::Write => {
@@ -353,7 +353,7 @@ pub fn paste(app: &mut App, text: &str) {
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             app.notes.search(|query| query.push_str(&text));
         }
-        Focus::List | Focus::Read => {}
+        Focus::List | Focus::Read => app.set_status(PASTE_IGNORED),
     }
 }
 
@@ -767,12 +767,21 @@ async fn save(app: &mut App) -> bool {
     app.notes.view = saved.note.state();
     app.notes.selected = Some(saved.note.id);
     let label = saved.note.label();
-    app.notes.written = Some(saved.note);
     if let Some(why) = moved {
         app.set_status(&format!("{why}, so your text is now {label}"));
     } else if saved.hid_secret {
         app.set_status(&format!("A secret in {label} is stored as [REDACTED]"));
     }
+    // It also counts if an earlier save of the note hid one.
+    let hid_before = app
+        .notes
+        .written
+        .as_ref()
+        .is_some_and(|w| w.hid_secret && w.note.id == saved.note.id);
+    app.notes.written = Some(SavedNote {
+        hid_secret: saved.hid_secret || hid_before,
+        ..saved
+    });
     if let Err(e) = reload(app).await {
         app.set_status(&format!("✗ {e}"));
     }
@@ -1239,14 +1248,16 @@ pub(crate) mod tests {
         assert_eq!(text(&page), "- a\n- b\n- c\n- d\n- eeee");
         page.type_keys("\u{1b}").await;
 
-        // Where keys are commands, a paste does nothing...
+        // Where keys are commands, a paste does nothing, and that is said...
         for danger in ["d d y d", "quit", "n\nDelete\n"] {
+            page.status_message = None;
             assert!(
                 !handle_events(&mut page.app, keys(danger), true)
                     .await
                     .unwrap()
             );
             assert_eq!(page.notes.focus, Focus::List);
+            assert_eq!(page.status(), PASTE_IGNORED);
         }
         assert_eq!(page.list().len(), 3);
         // ...but a key that is held down still moves.
@@ -1270,7 +1281,11 @@ pub(crate) mod tests {
         let mut page = Page::with(&[]).await;
         page.type_keys("n").await;
         let event = |(c, kind)| {
-            let modifiers = KeyModifiers::empty();
+            // "^V" is V while Ctrl is down.
+            let (c, modifiers) = match c {
+                '\u{16}' => ('v', KeyModifiers::CONTROL),
+                c => (c, KeyModifiers::empty()),
+            };
             Event::Key(KeyEvent::new_with_kind(KeyCode::Char(c), modifiers, kind))
         };
         // What arrives at once, and what later.
@@ -1294,6 +1309,32 @@ pub(crate) mod tests {
             (&[('2', Press)], &[('é', Release)], "2"),
             // The end of a shortcut that led to this window.
             (&[('`', Release)], &[], ""),
+            // The end of the Ctrl+V that pastes. The terminal keeps the start
+            // of it, and sends what is pasted in between.
+            (
+                &[('d', Press), ('d', Release), ('\u{16}', Release)],
+                &[('…', Release), ('e', Press), ('e', Release)],
+                "d…e",
+            ),
+            // The same with Ctrl let go first, also while a key is down.
+            (
+                &[('f', Press), ('f', Release), ('v', Release)],
+                &[('g', Press), ('v', Release), ('g', Release)],
+                "fg",
+            ),
+            // Without a Latin letter among the keys, only Ctrl tells.
+            (
+                &[('д', Press), ('д', Release), ('\u{16}', Release)],
+                &[('ж', Press), ('ж', Release)],
+                "дж",
+            ),
+            // A keyboard without Latin letters: they arrive as releases, too.
+            (
+                &[('д', Press), ('д', Release), ('o', Release), ('k', Release)],
+                &[],
+                "дok",
+            ),
+            (&[('в', Press), ('в', Release), ('в', Release)], &[], "в"),
         ] {
             let title = |page: &Page| {
                 let draft = page.notes.draft.as_ref().unwrap();
@@ -1315,12 +1356,30 @@ pub(crate) mod tests {
         open_single(&mut page.app, None);
         page.type_keys("quick idea").await;
         assert!(page.press(KeyCode::Esc).await);
-        assert_eq!(page.notes.written.as_ref().unwrap().title, "quick idea");
+        let written = page.notes.written.as_ref().unwrap();
+        assert_eq!(
+            (&*written.note.title, written.hid_secret),
+            ("quick idea", false)
+        );
 
         let mut page = Page::with(&["a"]).await;
         let note = page.stored(1).await;
         open_single(&mut page.app, Some(note));
         assert!(page.press(KeyCode::Esc).await);
         assert_eq!(page.notes.written, None, "nothing was changed");
+
+        // The command that started traz can say that a secret was hidden, even
+        // if the text that was saved last has none any more.
+        let mut page = Page::with(&[]).await;
+        open_single(&mut page.app, None);
+        page.type_keys(&format!("ghp_{}", "a1B2".repeat(9))).await;
+        page.pause().await;
+        for _ in 0..40 {
+            page.press(KeyCode::Backspace).await;
+        }
+        page.type_keys("Key").await;
+        assert!(page.press(KeyCode::Esc).await);
+        let written = page.notes.written.as_ref().unwrap();
+        assert_eq!((&*written.note.title, written.hid_secret), ("Key", true));
     }
 }

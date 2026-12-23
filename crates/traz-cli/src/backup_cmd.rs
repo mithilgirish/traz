@@ -108,11 +108,15 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
         ));
     }
     match outcome.safety_backup {
-        Some(safety) => print_info(&format!(
-            "The {} event(s) it replaced were backed up first. To undo: traz restore {}",
-            outcome.replaced_events,
-            safety.file_name()
-        )),
+        Some(safety) => {
+            print_info(&format!(
+                "The memory as it was before is backed up. To undo: traz restore {}",
+                safety.file_name()
+            ));
+            if outcome.restored_notes > 0 {
+                print_info("Undoing it leaves the internal notes as they are now.");
+            }
+        }
         None if outcome.replaced_events == 0 => {}
         None => print_warning("The replaced memory was not backed up (backup_keep = 0)."),
     }

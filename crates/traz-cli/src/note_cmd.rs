@@ -31,14 +31,14 @@ pub async fn run_note(
         None if !std::io::stdin().is_terminal() => (None, piped()?),
         None => {
             ensure_editor("traz note \"Try the new cache\"")?;
-            let Some(note) = traz_tui::edit_note(db_path.to_path_buf(), None).await? else {
+            let Some(saved) = traz_tui::edit_note(db_path.to_path_buf(), None).await? else {
                 print_info("Nothing was written, so no note was saved.");
                 return Ok(());
             };
             if pin {
-                set(db, &[note.id], Some(true), None).await?;
+                set(db, &[saved.note.id], Some(true), None).await?;
             }
-            print_saved(&note);
+            print_saved(&saved);
             return Ok(());
         }
     };
@@ -115,10 +115,9 @@ pub async fn run_notes(db: &Db, db_path: &Path, command: Option<NotesCommand>) -
                 delete_forever(db, &ids, Confirmation::from_yes(yes)).await?;
                 return Ok(());
             }
-            known(db, &ids).await?;
             let mut deleted = Vec::new();
-            for id in ids {
-                deleted.push(db.delete_note(id).await?);
+            for note in known(db, &ids).await? {
+                deleted.push(db.delete_note(note.id).await?);
             }
             let first = deleted[0].label();
             say(deleted, "is deleted");
@@ -127,10 +126,9 @@ pub async fn run_notes(db: &Db, db_path: &Path, command: Option<NotesCommand>) -
             ));
         }
         Some(NotesCommand::Restore { ids }) => {
-            known(db, &ids).await?;
             let mut restored = Vec::new();
-            for id in ids {
-                restored.push(db.restore_note(id).await?);
+            for note in known(db, &ids).await? {
+                restored.push(db.restore_note(note.id).await?);
             }
             say(restored, "is back");
         }
@@ -188,18 +186,14 @@ async fn edit(db: &Db, db_path: &Path, id: i64) -> Result<()> {
         note.label()
     ))?;
     match traz_tui::edit_note(db_path.to_path_buf(), Some(note)).await? {
-        Some(note) => print_saved(&note),
+        Some(saved) => print_saved(&saved),
         None => print_info("Nothing was changed."),
     }
     Ok(())
 }
 
 async fn save(db: &Db, id: Option<i64>, change: &NoteChange<'_>, by: &str) -> Result<()> {
-    let SavedNote { note, hid_secret } = db.save_note(id, change, by).await?;
-    print_saved(&note);
-    if hid_secret {
-        print_warning("It held a secret, which is stored as [REDACTED].");
-    }
+    print_saved(&db.save_note(id, change, by).await?);
     Ok(())
 }
 
@@ -210,20 +204,26 @@ async fn set(db: &Db, ids: &[i64], pinned: Option<bool>, done: Option<bool>) -> 
         done,
         ..Default::default()
     };
-    known(db, ids).await?;
-    let mut notes = Vec::new();
-    for id in ids {
-        notes.push(db.save_note(Some(*id), &change, NOTE_PERSON).await?.note);
+    let notes = known(db, ids).await?;
+    if let Some(note) = notes.iter().find(|n| n.state() == NoteState::Deleted) {
+        return Err(NoteError::Deleted(note.id).into());
     }
-    Ok(notes)
+    let mut changed = Vec::new();
+    for note in notes {
+        let saved = db.save_note(Some(note.id), &change, NOTE_PERSON).await?;
+        changed.push(saved.note);
+    }
+    Ok(changed)
 }
 
-/// The notes `ids`. An error if one of them does not exist, so that a mistyped
-/// number is noticed before the others are changed.
+/// The notes `ids`, each once. An error if one of them does not exist, so that
+/// a mistyped number is noticed before the others are changed.
 async fn known(db: &Db, ids: &[i64]) -> Result<Vec<Note>> {
-    let mut notes = Vec::new();
+    let mut notes: Vec<Note> = Vec::new();
     for id in ids {
-        notes.push(db.get_note(*id).await?.ok_or(NoteError::NotFound(*id))?);
+        if notes.iter().all(|n| n.id != *id) {
+            notes.push(db.get_note(*id).await?.ok_or(NoteError::NotFound(*id))?);
+        }
     }
     Ok(notes)
 }
@@ -260,8 +260,12 @@ fn piped() -> Result<String> {
 
 // ── Output ──────────────────────────────────────────────────────────
 
-fn print_saved(note: &Note) {
+fn print_saved(saved: &SavedNote) {
+    let note = &saved.note;
     print_success(&format!("Saved {}: {}", note.label(), note.title));
+    if saved.hid_secret {
+        print_warning("It held a secret, which is stored as [REDACTED].");
+    }
 }
 
 fn say(notes: Vec<Note>, what: &str) {
@@ -505,6 +509,18 @@ mod tests {
         run(&db, &["delete", "n1"]).await.unwrap();
         let err = run(&db, &["edit", "n1", "--title", "x"]).await.unwrap_err();
         assert!(err.to_string().contains("traz notes restore n1"), "{err}");
+        // Nor are the ones that are named with it.
+        let change = NoteChange {
+            title: Some("b"),
+            ..Default::default()
+        };
+        db.save_note(None, &change, NOTE_PERSON).await.unwrap();
+        for command in ["done", "pin"] {
+            let err = run(&db, &[command, "n2", "n1"]).await.unwrap_err();
+            assert!(err.to_string().contains("traz notes restore n1"), "{err}");
+        }
+        let note = db.get_note(2).await.unwrap().unwrap();
+        assert_eq!((note.state(), note.pinned), (NoteState::Open, false));
     }
 
     #[tokio::test]
@@ -525,9 +541,10 @@ mod tests {
         );
         assert_eq!(state(&db, 1).await, NoteState::Open);
 
+        // A number that is given twice is one note.
         let yes = |question: &str| question.contains("Delete 2 note(s) for good?");
         assert!(
-            delete_forever(&db, &[1, 2], Confirmation::Ask(&yes))
+            delete_forever(&db, &[1, 2, 1], Confirmation::Ask(&yes))
                 .await
                 .unwrap()
         );

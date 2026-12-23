@@ -204,7 +204,10 @@ fn entry(note: &Note) -> (String, bool) {
 
 async fn save_note(db: &Db, args: Arguments<'_>, session: &McpSession) -> Result<String> {
     let id = note_id(args)?;
-    let [title, text, append] = ["title", "text", "append"].map(|name| args.text(name));
+    // Some agents fill in every argument. An empty one says nothing, and must
+    // not remove the title or the text that the note has.
+    let [title, text, append] = ["title", "text", "append"]
+        .map(|name| args.text(name).filter(|text| !text.trim().is_empty()));
     let mut change = NoteChange {
         title: title.as_deref(),
         text: text.as_deref(),
@@ -217,10 +220,15 @@ async fn save_note(db: &Db, args: Arguments<'_>, session: &McpSession) -> Result
         let words = [change.title, change.text, change.append];
         ensure!(
             words.iter().any(Option::is_some) || change.done.or(change.pinned).is_some(),
-            "Nothing to change: pass title, text, append, done or pinned."
+            "Nothing to change: pass title, text, append, done or pinned. An empty text does \
+             not count."
         );
         if change.text.is_some() {
             change.revision = Some(replaceable(db, id, session).await?);
+        } else if change.title.is_some() {
+            // Lists show the title, so it can be replaced without reading the
+            // note, but not when somebody changed the note since it was read.
+            change.revision = session.revision_read(id);
         }
     }
 
@@ -239,10 +247,11 @@ async fn save_note(db: &Db, args: Arguments<'_>, session: &McpSession) -> Result
     };
     let note = saved.note;
     // The agent knows all of the text if it knew it before this change.
-    if id.is_none()
-        || change.revision.is_some()
-        || session.revision_read(note.id) == Some(note.revision - 1)
-    {
+    let known = match change.revision {
+        Some(_) => true,
+        None => saved.edited && session.revision_read(note.id) == Some(note.revision - 1),
+    };
+    if id.is_none() || known {
         session.note_was_read(&note);
     }
     let secret = if saved.hid_secret {
@@ -483,6 +492,46 @@ mod tests {
         let note = agent.db.get_note(1).await.unwrap().unwrap();
         assert_eq!((&*note.text, &*note.updated_by), ("all new", "codex"));
         assert_eq!(note.author, NOTE_PERSON);
+
+        // Ticking it off after another change is not reading that change.
+        agent.user(Some(1), text("mine again")).await;
+        for change in [json!({ "done": true }), json!({ "pinned": true })] {
+            let mut arguments = change;
+            arguments["id"] = json!("n1");
+            agent.save(arguments).await.unwrap();
+            for replace in [
+                json!({ "id": "n1", "text": "theirs" }),
+                json!({ "id": "n1", "title": "theirs" }),
+            ] {
+                let err = agent.save(replace).await.unwrap_err();
+                assert!(err.contains("the user changed the note"), "{err}");
+            }
+        }
+        let note = agent.db.get_note(1).await.unwrap().unwrap();
+        assert_eq!((&*note.title, &*note.text), ("Plans", "mine again"));
+        // Once it has read the note, it can give it another title.
+        agent.notes(json!({ "id": "n1" })).await;
+        for title in ["Plan B", "Plan C"] {
+            let rename = json!({ "id": "n1", "title": title });
+            agent.save(rename).await.unwrap();
+        }
+    }
+
+    /// Some agents send an empty text for each argument that they do not use.
+    #[tokio::test]
+    async fn an_empty_argument_removes_nothing() {
+        let agent = Agent::new().await;
+        let note = json!({ "title": "Release", "text": "- freeze\n- tag" });
+        agent.save(note).await.unwrap();
+        agent
+            .save(json!({ "id": "n1", "title": "", "text": "", "append": " ", "done": true }))
+            .await
+            .unwrap();
+        let note = agent.db.get_note(1).await.unwrap().unwrap();
+        assert_eq!((&*note.title, &*note.text), ("Release", "- freeze\n- tag"));
+        assert_eq!((note.state(), note.revision), (NoteState::Done, 1));
+        let err = agent.save(json!({ "id": "n1", "text": "" })).await;
+        assert!(err.unwrap_err().starts_with("Nothing to change"));
     }
 
     #[tokio::test]
@@ -514,7 +563,8 @@ mod tests {
             (
                 "traz_save_note",
                 json!({ "id": "n1" }),
-                "Nothing to change: pass title, text, append, done or pinned.",
+                "Nothing to change: pass title, text, append, done or pinned. An empty text \
+                 does not count.",
             ),
             (
                 "traz_save_note",

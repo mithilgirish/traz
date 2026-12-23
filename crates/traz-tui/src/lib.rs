@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crossterm::event::Event;
 use traz_core::Note;
+use traz_db::SavedNote;
 
 pub mod app;
 pub mod cuby_tui;
@@ -86,7 +87,7 @@ pub async fn run_notes(db_path: PathBuf) -> Result<()> {
 
 /// Open the note editor for `note`, or for a new one. Returns the note as it
 /// was saved, or `None` if nothing was.
-pub async fn edit_note(db_path: PathBuf, note: Option<Note>) -> Result<Option<Note>> {
+pub async fn edit_note(db_path: PathBuf, note: Option<Note>) -> Result<Option<SavedNote>> {
     let mut app = load_app(&db_path).await?;
     notes::open_single(&mut app, note);
     run_app(&mut app).await?;

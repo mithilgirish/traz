@@ -68,6 +68,8 @@ pub struct NoteChange<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedNote {
     pub note: Note,
+    /// Whether the title or the text changed. Then the note has a new revision.
+    pub edited: bool,
     /// The new text held a secret, which was replaced with `[REDACTED]`.
     pub hid_secret: bool,
 }
@@ -161,7 +163,7 @@ impl Db {
                 Some(false) => None,
                 None => before,
             };
-            let note = match current {
+            let (note, edited) = match current {
                 None => {
                     let mut note = Note {
                         id: 0,
@@ -178,13 +180,15 @@ impl Db {
                         deleted_at: None,
                     };
                     note.id = insert(tx, &note).await?;
-                    note
+                    (note, true)
                 }
                 Some(before) => {
                     let mut note = before.clone();
                     note.pinned = change.pinned.unwrap_or(note.pinned);
                     note.done_at = done_at(note.done_at);
-                    if (new.title(), new.text()) != (note.title.as_str(), note.text.as_str()) {
+                    let edited =
+                        (new.title(), new.text()) != (note.title.as_str(), note.text.as_str());
+                    if edited {
                         note.title = new.title().to_owned();
                         note.text = new.text().to_owned();
                         note.updated_by = by.clone();
@@ -194,11 +198,12 @@ impl Db {
                     if note != before {
                         update(tx, &note).await?;
                     }
-                    note
+                    (note, edited)
                 }
             };
             Ok(SavedNote {
                 note,
+                edited,
                 hid_secret: new.hid_secret(),
             })
         })
@@ -304,11 +309,7 @@ impl Db {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .await?;
         let result = async {
-            tx.execute(
-                "DELETE FROM notes WHERE deleted_at < ?1",
-                [oldest_deleted()],
-            )
-            .await?;
+            remove_expired(&tx).await?;
             change(&tx).await
         }
         .await;
@@ -331,7 +332,7 @@ pub(crate) struct MergedNotes {
 /// removes them in bulk, so a restore is about the events most of the time and
 /// must not take back what somebody wrote since. Notes missing here are added,
 /// a note here is replaced only if the one in `source` was changed later, and
-/// no note is removed.
+/// no note is removed: one that was deleted there stays here.
 ///
 /// `columns` are the (quoted) columns that both `notes` tables have.
 pub(crate) async fn merge_notes(
@@ -339,26 +340,36 @@ pub(crate) async fn merge_notes(
     source: &str,
     columns: &[String],
 ) -> Result<MergedNotes> {
+    // A note that is out of reach counts as missing.
+    remove_expired(tx).await?;
+
     let content: Vec<&str> = columns
         .iter()
         .map(String::as_str)
         .filter(|c| !matches!(*c, "\"id\"" | "\"uuid\""))
         .collect();
-    let content = content.join(", ");
+    let replaced_columns: Vec<String> = content
+        .iter()
+        .map(|c| match *c {
+            // A new one, so that whoever has read the note notices the change.
+            "\"revision\"" => format!("{c} = MAX(n.{c}, s.{c}) + 1"),
+            "\"deleted_at\"" => format!("{c} = CASE WHEN s.{c} IS NOT NULL THEN n.{c} END"),
+            _ => format!("{c} = s.{c}"),
+        })
+        .collect();
     let replaced = tx
         .execute(
             &format!(
-                "UPDATE main.notes SET ({content}) = (
-                     SELECT {content} FROM {source}.notes AS s WHERE s.uuid = main.notes.uuid
-                 )
-                 WHERE EXISTS (
-                     SELECT 1 FROM {source}.notes AS s
-                     WHERE s.uuid = main.notes.uuid AND s.updated_at > main.notes.updated_at
-                 )"
+                "UPDATE main.notes AS n SET {}
+                 FROM {source}.notes AS s
+                 WHERE s.uuid = n.uuid AND s.updated_at > n.updated_at",
+                replaced_columns.join(", ")
             ),
             (),
         )
         .await?;
+
+    let content = content.join(", ");
 
     let missing = format!(
         "FROM {source}.notes AS s
@@ -393,6 +404,16 @@ pub(crate) async fn merge_notes(
 /// Notes deleted before this time cannot be brought back any more.
 fn oldest_deleted() -> String {
     stamp(Utc::now() - Duration::days(NOTE_TRASH_DAYS))
+}
+
+/// Remove the notes that cannot be brought back any more.
+async fn remove_expired(tx: &Transaction) -> Result<()> {
+    tx.execute(
+        "DELETE FROM main.notes WHERE deleted_at < ?1",
+        [oldest_deleted()],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Times are stored in UTC to the millisecond, so they sort as text.
@@ -618,15 +639,17 @@ mod tests {
             text: Some("one\ntwo\n"),
             ..Default::default()
         };
-        let same = change(&db, 1, same, "codex").await.unwrap().note;
-        assert_eq!(same, note);
+        let same = change(&db, 1, same, "codex").await.unwrap();
+        assert_eq!((same.note, same.edited), (note, false));
         // Without a title, the text's first line is the title.
         let untitled = NoteChange {
             title: Some(""),
             ..Default::default()
         };
-        let note = change(&db, 1, untitled, "user").await.unwrap().note;
+        let saved = change(&db, 1, untitled, "user").await.unwrap();
+        let note = saved.note;
         assert_eq!((&*note.title, &*note.text), ("one", "two"));
+        assert!(saved.edited);
         assert_eq!(db.get_note(1).await.unwrap(), Some(note));
     }
 
@@ -915,6 +938,81 @@ mod tests {
         assert_eq!(read(2).await.title, "mine", "it keeps its number");
         assert_eq!(read(3).await.title, "second");
         assert_eq!(write(&other, "next", "").await.id, 4);
+
+        // Both versions had revision 1. Whoever read the replaced one must not
+        // write over the new one.
+        let blind = NoteChange {
+            text: Some("edited"),
+            revision: Some(1),
+            ..Default::default()
+        };
+        let err = change(&other, 1, blind, "codex").await.unwrap_err();
+        assert!(matches!(why(err), NoteError::Changed { id: 1, .. }));
+    }
+
+    /// What was deleted in the restored database, a while ago or just now,
+    /// stays here, with the later text.
+    #[tokio::test]
+    async fn a_restore_does_not_delete_what_was_deleted_elsewhere() {
+        let db = test_db().await;
+        for title in ["long ago", "just now", "alive"] {
+            write(&db, title, "old").await;
+        }
+        let copy = db.backup().await.unwrap();
+        for id in 1..=3 {
+            age(&db, id, "updated_at", 60).await;
+        }
+
+        let other = test_db().await;
+        other.restore_backup(&copy.path).await.unwrap();
+        for id in 1..=3 {
+            let edit = NoteChange {
+                text: Some("later"),
+                ..Default::default()
+            };
+            change(&other, id, edit, "user").await.unwrap();
+        }
+        other.delete_note(2).await.unwrap();
+        other.delete_note(1).await.unwrap();
+        age(&other, 1, "deleted_at", NOTE_TRASH_DAYS + 10).await;
+        // Deleted here, but written on there.
+        db.delete_note(3).await.unwrap();
+
+        let from = other.dir.path().join("traz.db");
+        assert_eq!(db.restore_backup(&from).await.unwrap().restored_notes, 3);
+        for id in 1..=3 {
+            let note = db.get_note(id).await.unwrap().unwrap();
+            assert_eq!((note.state(), &*note.text), (NoteState::Open, "later"));
+        }
+    }
+
+    /// Deleted too long ago to be brought back, a note is as good as gone,
+    /// whether or not something has removed it yet.
+    #[tokio::test]
+    async fn a_restore_brings_back_a_note_deleted_long_ago() {
+        let db = test_db().await;
+        write(&db, "needed again", "").await;
+        let backup = db.backup().await.unwrap();
+        db.delete_note(1).await.unwrap();
+        age(&db, 1, "deleted_at", NOTE_TRASH_DAYS + 1).await;
+        let outcome = db.restore_backup(&backup.path).await.unwrap();
+        assert_eq!((outcome.restored_notes, outcome.renumbered_notes), (1, 0));
+        assert_eq!(titles(&db, NoteState::Open).await, ["needed again"]);
+    }
+
+    /// Notes alone are worth a backup, too: a restore can replace them.
+    #[tokio::test]
+    async fn notes_without_events_are_backed_up_before_a_restore() {
+        let db = test_db().await;
+        write(&db, "a", "").await;
+        let backup = db.backup().await.unwrap();
+        let outcome = db.restore_backup(&backup.path).await.unwrap();
+        let safety = outcome.safety_backup.unwrap();
+        assert_eq!(db.inspect_backup(&safety.path).await.unwrap().notes, 1);
+        // An empty memory has nothing to lose.
+        let empty = test_db().await;
+        let outcome = empty.restore_backup(&backup.path).await.unwrap();
+        assert!(outcome.safety_backup.is_none());
     }
 
     /// Backups made before notes existed, and databases of v0.1.1.

@@ -1,5 +1,6 @@
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::cmp::min;
+use std::collections::HashSet;
 
 use traz_db::RewindScope;
 
@@ -22,6 +23,10 @@ pub(crate) fn typed_char(key: &KeyEvent) -> Option<char> {
 /// are taken for it. Nobody types that fast.
 pub(crate) const PASTED_KEYS: usize = 4;
 
+/// Said when something is pasted where nothing can be typed. It also tells
+/// somebody who typed that fast why nothing happened.
+pub(crate) const PASTE_IGNORED: &str = "Pasted text is ignored here";
+
 /// The text that `key` adds when it is part of pasted text.
 pub(crate) fn pasted_char(key: &KeyEvent) -> Option<char> {
     match key.code {
@@ -41,14 +46,23 @@ pub(crate) fn is_text_key(event: &Event) -> bool {
 ///
 /// Windows reports a character that is on no key, such as a pasted "…" or an
 /// Alt code, by a release alone. So a release is taken for typed text if no key
-/// is down that it could belong to. An ASCII one has to come with other keys:
-/// alone, it can also be the end of the shortcut that led to this window.
+/// is down that it could belong to.
+///
+/// It can also be the end of a shortcut whose start went somewhere else: the
+/// Ctrl+V that the terminal pastes for, or the one that led to this window. So
+/// it does not count if Ctrl or Alt is down, if the character does have a key,
+/// or, for an ASCII one, if it comes alone.
 fn typed_events(events: Vec<Event>, keys_down: &mut Vec<char>) -> Vec<Event> {
-    let pressed = |e: &Event| {
-        matches!(e, Event::Key(KeyEvent { code: KeyCode::Char(_), kind, .. })
-            if *kind != KeyEventKind::Release)
-    };
-    let among_others = events.iter().any(pressed);
+    let pressed = events.iter().filter_map(|event| match event {
+        Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+            KeyCode::Char(c) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    });
+    let pressed: HashSet<char> = pressed.collect();
+    // Where one Latin letter or digit has a key, they all do.
+    let has_latin_keys = pressed.iter().any(char::is_ascii_alphanumeric);
     let typed = events.into_iter().filter_map(|event| {
         let Event::Key(key) = event else {
             return Some(event);
@@ -70,10 +84,13 @@ fn typed_events(events: Vec<Event>, keys_down: &mut Vec<char>) -> Vec<Event> {
             return None;
         }
         // With Shift let go first, "!" is released as "1".
-        if keys_down.pop().is_some() || (c.is_ascii() && !among_others) {
+        if keys_down.pop().is_some() {
             return None;
         }
-        Some(Event::Key(KeyCode::Char(c).into()))
+        let has_a_key = pressed.contains(&c) || (has_latin_keys && c.is_ascii_alphanumeric());
+        let alone = c.is_ascii() && pressed.is_empty();
+        let typed = typed_char(&key).is_some() && !has_a_key && !alone;
+        typed.then(|| Event::Key(KeyCode::Char(c).into()))
     });
     typed.collect()
 }
@@ -250,7 +267,8 @@ fn push_note(note: &mut String, text: &str) {
 
 /// Pasted text (terminals with bracketed paste deliver it in one piece). It
 /// goes where typing goes: into a note, a search or the compress summary.
-/// Elsewhere a paste is ignored rather than being read as a burst of commands.
+/// Elsewhere a paste is ignored, which is said, rather than being read as a
+/// burst of commands.
 pub async fn handle_paste(app: &mut App, text: &str) {
     match &mut app.mode {
         AppMode::Confirm(ConfirmAction::Compress(dialog)) if dialog.editing_note => {
@@ -261,7 +279,7 @@ pub async fn handle_paste(app: &mut App, text: &str) {
             app.filter_events().await;
         }
         AppMode::Notes => notes::paste(app, text),
-        _ => {}
+        _ => app.set_status(PASTE_IGNORED),
     }
 }
 
