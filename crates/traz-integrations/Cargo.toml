@@ -17,4 +17,5 @@ chrono = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 uuid = { workspace = true }
+tempfile = "3.27.0"
 

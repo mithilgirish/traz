@@ -67,7 +67,9 @@ impl Db {
     /// Whether this memory holds nothing, apart from deleted notes.
     pub async fn is_empty(&self) -> Result<bool> {
         let notes = self.count_notes().await?;
-        Ok(self.count_events().await? == 0 && notes.open + notes.done == 0)
+        Ok(self.count_events().await? == 0
+            && notes.open + notes.done == 0
+            && self.count_prompts().await? == 0)
     }
 
     /// The folder for this memory's safety copies. `None` if it has none,

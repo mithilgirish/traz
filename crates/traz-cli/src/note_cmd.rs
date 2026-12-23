@@ -12,6 +12,7 @@ use crate::cli::NotesCommand;
 use crate::confirm::Confirmation;
 use crate::display::{
     get_colors, print_empty, print_header, print_info, print_success, print_warning, relative_time,
+    shorten,
 };
 
 /// `traz note [<text>...]`.
@@ -352,13 +353,6 @@ fn entry(note: &Note, width: usize) -> Vec<String> {
         ));
     }
     lines
-}
-
-fn shorten(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((end, _)) => format!("{}…", text[..end].trim_end()),
-        None => text.to_owned(),
-    }
 }
 
 fn print_note(note: &Note) {

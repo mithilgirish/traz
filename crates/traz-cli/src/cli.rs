@@ -1,5 +1,9 @@
 use clap::{Parser, Subcommand};
 use traz_core::note::{NOTE_PERSON, parse_note_id};
+use traz_core::prompt::parse_prompt_id;
+
+/// How many prompts `traz prompts` lists.
+pub const LISTED_PROMPTS: usize = 20;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -419,9 +423,20 @@ pub enum Commands {
         command: Option<NotesCommand>,
     },
 
-    /// Show full details of a specific event, or an internal note
+    /// List the prompts you gave Claude Code, or search and delete them
+    ///
+    /// traz saves them only after `traz prompts on`: each with the start of the
+    /// reply, the branch, and the files that Claude Code changed. They are kept
+    /// apart from the timeline.
+    Prompts {
+        #[command(subcommand)]
+        command: Option<PromptsCommand>,
+    },
+
+    /// Show full details of a specific event, an internal note or a saved prompt
     Show {
-        /// Event ID, such as 42, or an internal note's, such as n3
+        /// Event ID, such as 42, an internal note's, such as n3, or a prompt's,
+        /// such as p12
         #[arg(value_parser = shown)]
         id: Shown,
 
@@ -664,20 +679,93 @@ pub enum NotesCommand {
     },
 }
 
+/// What to do with the saved prompts.
+#[derive(Subcommand, Debug)]
+pub enum PromptsCommand {
+    /// List the latest prompts
+    List {
+        /// How many to list
+        #[arg(short = 'n', long, default_value_t = LISTED_PROMPTS)]
+        limit: usize,
+
+        /// Output as raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Find the prompts that contain all of the given words
+    ///
+    /// Looks at the prompt, the reply, the branch and the names of the files.
+    Search {
+        /// The words, in any order
+        #[arg(required = true)]
+        words: Vec<String>,
+
+        /// How many to list
+        #[arg(short = 'n', long, default_value_t = LISTED_PROMPTS)]
+        limit: usize,
+
+        /// Output as raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show a whole prompt, and what came of it
+    Show {
+        /// The prompt, such as p12
+        #[arg(value_name = "PROMPT", value_parser = prompt_id)]
+        id: i64,
+
+        /// Output as raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Save every prompt you give Claude Code from now on
+    On,
+
+    /// Do not save prompts any more. The saved ones stay
+    Off,
+
+    /// Delete prompts for good, after asking
+    Delete {
+        /// The prompts, such as p12 p13
+        #[arg(value_name = "PROMPT", required_unless_present = "all", value_parser = prompt_id)]
+        ids: Vec<i64>,
+
+        /// Delete all of them
+        #[arg(long, conflicts_with = "ids")]
+        all: bool,
+
+        /// Delete without asking for confirmation
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
 /// What `traz show` is to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shown {
     Event(i64),
     Note(i64),
+    Prompt(i64),
 }
 
 fn shown(text: &str) -> Result<Shown, String> {
-    match text.parse() {
-        Ok(id) => Ok(Shown::Event(id)),
-        Err(_) => parse_note_id(text).map(Shown::Note).ok_or_else(|| {
-            "expected an event's number, such as 42, or an internal note's, such as n3".to_owned()
-        }),
+    if let Ok(id) = text.parse() {
+        return Ok(Shown::Event(id));
     }
+    let note = parse_note_id(text).map(Shown::Note);
+    note.or_else(|| parse_prompt_id(text).map(Shown::Prompt))
+        .ok_or_else(|| {
+            "expected the number of an event, such as 42, of an internal note, such as n3, or \
+             of a saved prompt, such as p12"
+                .to_owned()
+        })
+}
+
+fn prompt_id(text: &str) -> Result<i64, String> {
+    parse_prompt_id(text).ok_or_else(|| "expected a prompt's number, such as p12".to_owned())
 }
 
 fn note_id(text: &str) -> Result<i64, String> {
@@ -724,6 +812,29 @@ mod tests {
     }
 
     #[test]
+    fn prompts_are_deleted_by_number_or_all_at_once() {
+        for (args, expected) in [
+            (
+                &["prompts", "delete", "p12", "3"][..],
+                Some((vec![12, 3], false)),
+            ),
+            (&["prompts", "delete", "--all"], Some((vec![], true))),
+            (&["prompts", "delete"], None),
+            (&["prompts", "delete", "n3"], None),
+            (&["prompts", "delete", "p1", "--all"], None),
+        ] {
+            let parsed = match parse(args) {
+                Ok(Commands::Prompts {
+                    command: Some(PromptsCommand::Delete { ids, all, .. }),
+                }) => Some((ids, all)),
+                Ok(other) => panic!("{other:?}"),
+                Err(_) => None,
+            };
+            assert_eq!(parsed, expected, "{args:?}");
+        }
+    }
+
+    #[test]
     fn notes_and_events_are_told_apart() {
         let id = |arg| match parse(&["show", arg]) {
             Ok(Commands::Show { id, .. }) => Ok(id),
@@ -733,6 +844,7 @@ mod tests {
         assert_eq!(id("3"), Ok(Shown::Event(3)));
         assert_eq!(id("n3"), Ok(Shown::Note(3)));
         assert_eq!(id("N3"), Ok(Shown::Note(3)));
+        assert_eq!(id("p12"), Ok(Shown::Prompt(12)));
         let err = id("abc").unwrap_err();
         assert!(err.contains("such as n3"), "{err}");
 

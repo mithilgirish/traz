@@ -23,6 +23,7 @@ mod tests {
                 backup_keep: traz_core::config::DEFAULT_BACKUP_KEEP,
                 confirm_above: traz_core::config::DEFAULT_CONFIRM_ABOVE,
                 safety_copies: 0,
+                save_prompts: None,
                 safety_dir: None,
             },
             write_lock: tokio::sync::Mutex::new(()),

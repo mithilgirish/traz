@@ -15,7 +15,7 @@ use traz_core::note::{Note, NoteState, NoteText, note_label};
 
 use crate::database::Db;
 use crate::queries::dag::finish;
-use crate::queries::helpers::{MAX_FIELD_LEN, validate_field};
+use crate::queries::helpers::{MAX_FIELD_LEN, Merged, add_missing_rows, validate_field};
 
 /// Days a deleted note can still be brought back.
 pub const NOTE_TRASH_DAYS: i64 = 30;
@@ -317,15 +317,6 @@ impl Db {
     }
 }
 
-/// What [`merge_notes`] did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct MergedNotes {
-    /// Notes added, or replaced with a newer version.
-    pub restored: u64,
-    /// Those that needed a new number, because another note has theirs.
-    pub renumbered: u64,
-}
-
 /// Bring in the notes of the attached database `source`, for a restore.
 ///
 /// Unlike events, which a restore replaces, notes are merged: nothing else
@@ -339,7 +330,7 @@ pub(crate) async fn merge_notes(
     tx: &Transaction,
     source: &str,
     columns: &[String],
-) -> Result<MergedNotes> {
+) -> Result<Merged> {
     // A note that is out of reach counts as missing.
     remove_expired(tx).await?;
 
@@ -369,33 +360,12 @@ pub(crate) async fn merge_notes(
         )
         .await?;
 
-    let content = content.join(", ");
-
-    let missing = format!(
-        "FROM {source}.notes AS s
-         WHERE s.uuid NOT IN (SELECT uuid FROM main.notes)
-           AND (s.deleted_at IS NULL OR s.deleted_at >= ?1)"
+    let kept = format!(
+        "s.deleted_at IS NULL OR s.deleted_at >= '{}'",
+        oldest_deleted()
     );
-    let added = tx
-        .execute(
-            &format!(
-                "INSERT INTO main.notes (id, uuid, {content})
-                 SELECT id, uuid, {content} {missing}
-                   AND s.id NOT IN (SELECT id FROM main.notes)"
-            ),
-            [oldest_deleted()],
-        )
-        .await?;
-    let renumbered = tx
-        .execute(
-            &format!(
-                "INSERT INTO main.notes (uuid, {content})
-                 SELECT uuid, {content} {missing} ORDER BY s.id"
-            ),
-            [oldest_deleted()],
-        )
-        .await?;
-    Ok(MergedNotes {
+    let (added, renumbered) = add_missing_rows(tx, source, "notes", columns, &kept).await?;
+    Ok(Merged {
         restored: replaced + added + renumbered,
         renumbered,
     })

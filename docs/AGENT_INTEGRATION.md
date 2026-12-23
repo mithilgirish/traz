@@ -39,6 +39,8 @@ traz setup claude     # or traz init for every tool
 
 Registers traz with `claude mcp add`, adds the rules to `CLAUDE.md`, and installs hooks that record each turn that edits files: your prompt, Claude's reply, the files and their diff. Claude Code doesn't need to call `traz_add` for that work to be recorded.
 
+From v0.1.2, `traz prompts on` also saves the prompts of turns that edit nothing, such as questions (see [Saved prompts](./USER_GUIDE.md#saved-prompts)). `traz init` asks you about it once.
+
 ## OpenAI Codex CLI
 
 ```bash

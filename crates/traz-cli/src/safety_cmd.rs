@@ -100,10 +100,17 @@ fn describe_loss(lost: &LostMemory) -> String {
     )
 }
 
-fn amount(events: u64, notes: u64) -> String {
-    match notes {
-        0 => format!("{events} event(s)"),
-        _ => format!("{events} event(s) and {notes} internal note(s)"),
+fn amount(events: u64, notes: u64, prompts: u64) -> String {
+    let mut parts = vec![format!("{events} event(s)")];
+    if notes > 0 {
+        parts.push(format!("{notes} internal note(s)"));
+    }
+    if prompts > 0 {
+        parts.push(format!("{prompts} saved prompt(s)"));
+    }
+    match parts.pop() {
+        Some(last) if !parts.is_empty() => format!("{} and {last}", parts.join(", ")),
+        last => last.unwrap_or_default(),
     }
 }
 
@@ -134,13 +141,13 @@ async fn bring_back(db: &Db, confirmation: Confirmation<'_>) -> Result<()> {
     print_info(&format!(
         "This project had a memory before. Its safety copy from {} holds {}.",
         time(copy),
-        amount(content.events, content.notes)
+        amount(content.events, content.notes, content.prompts)
     ));
     if let Some((older, content)) = fuller(db, &copies, &content).await {
         print_info(&format!(
             "An older copy, from {}, holds {}. To bring back that one instead: traz restore {}",
             time(older),
-            amount(content.events, content.notes),
+            amount(content.events, content.notes, content.prompts),
             older.file_name()
         ));
     }
@@ -154,7 +161,11 @@ async fn bring_back(db: &Db, confirmation: Confirmation<'_>) -> Result<()> {
         print_success(&format!(
             "Brought back {}. Restart the AI tools that are open in this project, \
              so that they use it.",
-            amount(restored.restored_events, restored.restored_notes)
+            amount(
+                restored.restored_events,
+                restored.restored_notes,
+                restored.restored_prompts
+            )
         ));
     } else {
         print_info(&format!(
@@ -263,6 +274,14 @@ mod tests {
         drop(db);
         std::fs::remove_dir_all(dir.join("shop").join(".traz")).unwrap();
         project_db(dir).await
+    }
+
+    #[test]
+    fn an_amount_names_only_what_there_is() {
+        assert_eq!(amount(3, 0, 0), "3 event(s)");
+        assert_eq!(amount(0, 2, 0), "0 event(s) and 2 internal note(s)");
+        let all = "3 event(s), 2 internal note(s) and 40 saved prompt(s)";
+        assert_eq!(amount(3, 2, 40), all);
     }
 
     #[test]

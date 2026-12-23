@@ -123,6 +123,7 @@ pub fn print_interactive_help() {
         println!("  {g}note{r} {d}<text>{r}                      {s} Write a note");
         println!("  {g}notes{r}                             {s} Open the notes page");
         println!("  {g}notes{r} {d}list, search, done, ...{r}   {s} Read and change notes");
+        println!("  {g}prompts{r}                           {s} List your saved prompts");
 
         println!("  {line}");
         println!("  {y}System{r}");
@@ -138,7 +139,7 @@ pub fn print_interactive_help() {
         println!();
     } else {
         println!(
-            "\n  Interactive Commands\n  ──────────────────────────────────────────────────────────\n  Query:   recent, timeline, search, show, diff, context, stats, status, cuby\n  Mutate:  log, add, capture, undo, delete, rewind, compress\n  Notes:   note, notes\n  System:  setup, doctor, import, export\n  Modes:   tui, clear, /exit\n"
+            "\n  Interactive Commands\n  ──────────────────────────────────────────────────────────\n  Query:   recent, timeline, search, show, diff, context, stats, status, cuby\n  Mutate:  log, add, capture, undo, delete, rewind, compress\n  Notes:   note, notes, prompts\n  System:  setup, doctor, import, export\n  Modes:   tui, clear, /exit\n"
         );
     }
 }

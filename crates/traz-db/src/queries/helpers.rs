@@ -20,6 +20,47 @@ pub(crate) fn validate_field(name: &str, value: &str, max_len: usize) -> Result<
     Ok(())
 }
 
+/// What a restore did with a table whose rows it does not replace as a whole.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Merged {
+    /// Rows added, or replaced with a later version.
+    pub restored: u64,
+    /// Those that needed a new number, because another row has theirs.
+    pub renumbered: u64,
+}
+
+/// Copy the rows of `table` that are missing here from the attached database
+/// `source`, if `condition` holds for them (`s` is the row). `columns` are the
+/// (quoted) columns that both have. Returns how many kept their number, and how
+/// many got a new one because another row here has it.
+pub(crate) async fn add_missing_rows(
+    tx: &libsql::Transaction,
+    source: &str,
+    table: &str,
+    columns: &[String],
+    condition: &str,
+) -> Result<(u64, u64)> {
+    let columns: Vec<&str> = columns
+        .iter()
+        .map(String::as_str)
+        .filter(|column| *column != "\"id\"")
+        .collect();
+    let columns = columns.join(", ");
+    let missing = format!(
+        "FROM {source}.{table} AS s
+         WHERE s.uuid NOT IN (SELECT uuid FROM main.{table}) AND ({condition})"
+    );
+    let added = format!(
+        "INSERT INTO main.{table} (id, {columns})
+         SELECT id, {columns} {missing} AND s.id NOT IN (SELECT id FROM main.{table})"
+    );
+    let added = tx.execute(&added, ()).await?;
+    let renumbered =
+        format!("INSERT INTO main.{table} ({columns}) SELECT {columns} {missing} ORDER BY s.id");
+    let renumbered = tx.execute(&renumbered, ()).await?;
+    Ok((added, renumbered))
+}
+
 pub(crate) async fn collect_events(mut rows: libsql::Rows) -> Result<Vec<Event>> {
     let mut events = Vec::new();
     while let Some(row) = rows.next().await? {

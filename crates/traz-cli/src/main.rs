@@ -6,6 +6,7 @@ mod cuby;
 mod delete_cmd;
 mod display;
 mod note_cmd;
+mod prompt_cmd;
 mod safety_cmd;
 
 use anyhow::{Context, Result};
@@ -161,10 +162,8 @@ async fn run_command(
                         let _ = spinner_handle.join();
                         println!();
 
-                        let mut new_config = config.clone();
-                        new_config.embeddings_enabled = true;
-                        if let Err(e) = new_config.save() {
-                            eprintln!("Error saving configuration: {}", e);
+                        if let Err(e) = config.clone().set_embeddings_enabled(true) {
+                            eprintln!("Error saving configuration: {e:#}");
                             std::process::exit(1);
                         }
 
@@ -181,9 +180,7 @@ async fn run_command(
                         let _ = spinner_handle.join();
                         println!();
 
-                        let mut new_config = config.clone();
-                        new_config.embeddings_enabled = false;
-                        let _ = new_config.save();
+                        let _ = config.clone().set_embeddings_enabled(false);
 
                         eprintln!("Error initializing embedding model: {}", e);
                         std::process::exit(1);
@@ -274,6 +271,7 @@ async fn run_command(
                         if chosen.len() == 1 { "it" } else { "them" }
                     );
                 }
+                prompt_cmd::offer(&db, &env.project, Confirmation::from_yes(yes))?;
             }
             println!();
         }
@@ -650,10 +648,17 @@ async fn run_command(
             note_cmd::run_notes(&db, &config.db_path, command).await?;
         }
 
+        Commands::Prompts { command } => prompt_cmd::run_prompts(&db, command).await?,
+
         Commands::Show {
             id: Shown::Note(id),
             json,
         } => note_cmd::run_show(&db, id, json).await?,
+
+        Commands::Show {
+            id: Shown::Prompt(id),
+            json,
+        } => prompt_cmd::run_show(&db, id, json).await?,
 
         Commands::Show {
             id: Shown::Event(id),
@@ -799,6 +804,7 @@ async fn run_command(
         Commands::Stats { json } => {
             let count = db.count_events().await?;
             let notes = db.count_notes().await?;
+            let prompts = db.count_prompts().await?;
             let by_tool = db.get_stats().await?;
 
             if json {
@@ -809,6 +815,7 @@ async fn run_command(
                 let data = serde_json::json!({
                     "total_events": count,
                     "notes": { "open": notes.open, "done": notes.done },
+                    "prompts": prompts,
                     "db_path": config.db_path.display().to_string(),
                     "by_tool": tools,
                     "version": env!("CARGO_PKG_VERSION"),
@@ -821,6 +828,9 @@ async fn run_command(
                 print_header("traz stats");
                 println!("  Total events:   {}", count);
                 println!("  Internal notes: {}", note_cmd::describe_counts(notes));
+                if prompts > 0 {
+                    println!("  Saved prompts:  {prompts}");
+                }
                 println!("  Database:       {}", config.db_path.display());
                 if !by_tool.is_empty() {
                     println!();
@@ -1055,6 +1065,10 @@ async fn run_command(
                     print_doctor_backups(&database);
                     copies_work = safety_cmd::print_doctor_safety(&database).await;
                     print_doctor_capture();
+                    println!(
+                        "     - Your Prompts:     {DIM}{}{RESET}",
+                        prompt_cmd::describe(&database).await?
+                    );
                 }
                 Err(e) => {
                     println!(
@@ -1169,6 +1183,15 @@ async fn run_command(
     Ok(())
 }
 
+/// Run a command that was typed in interactive mode.
+async fn run_typed(command: Commands) -> Result<()> {
+    // Read anew each time: `prompts on` changes the settings, and so can another
+    // traz meanwhile.
+    let config = TrazConfig::resolve();
+    let db = Arc::new(Db::open(&config.db_path).await?);
+    run_command(command, &config, db, true).await
+}
+
 async fn run_interactive() -> Result<()> {
     let config = TrazConfig::resolve();
     let db = Arc::new(Db::open(&config.db_path).await?);
@@ -1199,33 +1222,23 @@ async fn run_interactive() -> Result<()> {
                 let tool: String = Input::with_theme(&ColorfulTheme::default())
                     .with_prompt("Which tool? (claude, codex, cursor, agy, opencode)")
                     .interact_text()?;
-                run_command(
-                    Commands::Setup {
-                        tool: tool.to_lowercase(),
-                    },
-                    &config,
-                    db.clone(),
-                    true,
-                )
+                run_typed(Commands::Setup {
+                    tool: tool.to_lowercase(),
+                })
                 .await?;
             }
             1 => {
                 let message: String = Input::with_theme(&ColorfulTheme::default())
                     .with_prompt("What are you working on right now?")
                     .interact_text()?;
-                run_command(
-                    Commands::Log {
-                        message,
-                        summary: None,
-                        files: None,
-                        event_type: "decision".to_string(),
-                        tool: "cli".to_string(),
-                        diff: false,
-                    },
-                    &config,
-                    db.clone(),
-                    true,
-                )
+                run_typed(Commands::Log {
+                    message,
+                    summary: None,
+                    files: None,
+                    event_type: "decision".to_string(),
+                    tool: "cli".to_string(),
+                    diff: false,
+                })
                 .await?;
             }
             3 => {
@@ -1316,7 +1329,7 @@ async fn run_interactive() -> Result<()> {
                             );
                         }
                         _ => {
-                            if let Err(e) = run_command(cmd, &config, db.clone(), true).await {
+                            if let Err(e) = run_typed(cmd).await {
                                 eprintln!("  \x1b[31m✗\x1b[0m Error: {}", e);
                             }
                         }

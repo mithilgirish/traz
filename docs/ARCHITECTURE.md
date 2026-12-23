@@ -40,7 +40,7 @@ traz runs entirely on your machine. There is no account or cloud service, and no
 
 **Git hooks.** `traz init` installs `post-commit`, `post-merge`, `post-checkout` and `pre-push`. They call traz by its full path: `traz capture` after a commit, `traz capture --range ORIG_HEAD..HEAD` in the background after a merge or merging pull, and `traz add` for branch switches and pushes. Each block sits between `# >>> traz` markers, keeps the hook's own exit status and other content, and logs failures to `.git/traz-hooks.log` instead of stopping git.
 
-**Claude Code hooks.** `traz init` adds hooks to `.claude/settings.local.json` that run `traz hook claude …`. At the start of a session they give Claude recent context; at the end of a turn that edited files they record one `task` event with the prompt, the reply, the files and their diff.
+**Claude Code hooks.** `traz init` adds hooks to `.claude/settings.local.json` that run `traz hook claude …`. At the start of a session they give Claude recent context; at the end of a turn that edited files they record one `task` event with the prompt, the reply, the files and their diff. From v0.1.2, if the user turned on `save_prompts`, they also save each prompt when it is given and add what came of it when Claude stops: the start of the reply, the files edited since, and the event. No hook runs when the user stops Claude in the middle, so the hook of the next prompt looks for a note of that at the end of Claude Code's transcript.
 
 **MCP.** Each AI tool starts its own `traz mcp` process and talks to it over stdin and stdout. The tool calls `traz_recent` to catch up and `traz_add` to record work.
 
@@ -56,12 +56,13 @@ The database is `.traz/traz.db` in your project, or a shared one in your system'
 - `events_fts` is an FTS5 index over titles, summaries, tools, types and files (`porter unicode61` tokenizer), kept in step by triggers.
 - `event_embeddings` holds a 384-dimension vector per event when embeddings are on.
 - `notes` (from v0.1.2) holds the [internal notes](./USER_GUIDE.md#internal-notes): title, text, who wrote each and who changed it last. Notes and events don't refer to each other, so nothing that deletes events touches a note. Each change to a note's text raises its `revision`; a writer that read an older one is refused instead of overwriting the change.
+- `prompts` (from v0.1.2) holds the [saved prompts](./USER_GUIDE.md#saved-prompts): the text, the start of the reply, the branch, commit and chat, the edited files, and the UUIDs of the events with the changes: after a restore, the ID of an event can belong to another one. No search index covers them, so none turns up in a search of the timeline or in an agent's context.
 
 Each event also records its git branch, its parent event, and which tool and subagent wrote it, which is what rollbacks, rollups and rewinds scope by. Opening a v0.1.0 database adds the new columns and index in place.
 
-Anything that deletes events first copies the database to `.traz/backups/` (the newest 5 automatic backups are kept). A restore replaces the events and merges the notes: it adds missing ones and keeps the later version of each. From v0.1.2, a [safety copy](./USER_GUIDE.md#safety-copies) of each project's memory also goes to the user data folder every day, written with the same `VACUUM INTO` as the backups.
+Anything that deletes events first copies the database to `.traz/backups/` (the newest 5 automatic backups are kept). A restore replaces the events and merges the notes and the saved prompts: it adds missing ones and keeps the later version of each. From v0.1.2, a [safety copy](./USER_GUIDE.md#safety-copies) of each project's memory also goes to the user data folder every day, written with the same `VACUUM INTO` as the backups.
 
-Every event and note passes through `traz_core::redact` when it is written and when it is read: recognisable secrets are replaced with `[REDACTED]`, diffs of secrets files are dropped, and terminal control characters are removed. Doing it on write covers every source (CLI, MCP, hooks, git capture, REST, import); doing it on read covers events stored before it existed.
+Every event, note and prompt passes through `traz_core::redact` when it is written and when it is read: recognisable secrets are replaced with `[REDACTED]`, diffs of secrets files are dropped, and terminal control characters are removed. Doing it on write covers every source (CLI, MCP, hooks, git capture, REST, import); doing it on read covers events stored before it existed.
 
 ## Search
 

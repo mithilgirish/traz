@@ -1,5 +1,6 @@
 mod arguments;
 mod notes;
+mod prompts;
 mod search;
 mod server;
 mod session;

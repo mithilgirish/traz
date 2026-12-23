@@ -49,7 +49,7 @@
 //! Only events are replaced. Internal notes are merged, so that a restore,
 //! usually done to undo a delete in the timeline, never removes a note or
 //! takes back a later change to one: see
-//! [`crate::queries::notes::merge_notes`].
+//! [`crate::queries::notes::merge_notes`]. So are saved prompts.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -59,7 +59,9 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 
 use crate::database::Db;
 use crate::queries::dag::{count, finish};
-use crate::queries::notes::{MergedNotes, merge_notes};
+use crate::queries::helpers::Merged;
+use crate::queries::notes::merge_notes;
+use crate::queries::prompts::merge_prompts;
 
 const BACKUP_DIR: &str = "backups";
 const AUTO_PREFIX: &str = "auto-";
@@ -169,12 +171,13 @@ pub struct BackupSummary {
     pub newest_event_at: Option<String>,
     /// Internal notes, without the deleted ones.
     pub notes: u64,
+    pub prompts: u64,
 }
 
 impl BackupSummary {
     /// How many things there are to bring back.
     pub fn total(&self) -> u64 {
-        self.events + self.notes
+        self.events + self.notes + self.prompts
     }
 
     pub fn is_empty(&self) -> bool {
@@ -192,6 +195,11 @@ pub struct RestoreOutcome {
     pub restored_notes: u64,
     /// How many of these got a new number, because another note has theirs.
     pub renumbered_notes: u64,
+    /// Saved prompts added from the backup, or replaced with its version because
+    /// more had come of them there.
+    pub restored_prompts: u64,
+    /// How many of these got a new number, because another prompt has theirs.
+    pub renumbered_prompts: u64,
     /// Events that were in the database before the restore.
     pub replaced_events: u64,
     /// The backup of the memory as it was just before the restore, unless
@@ -369,23 +377,23 @@ impl Db {
                 )
                 .await?;
             let row = rows.next().await?.context("COUNT returned no row")?;
-            let notes = if table_exists(&self.conn, SOURCE, "notes").await? {
-                let mut rows = self
-                    .conn
-                    .query(
-                        &format!("SELECT COUNT(*) FROM {SOURCE}.notes WHERE deleted_at IS NULL"),
-                        (),
-                    )
-                    .await?;
+            let count = async |table: &str, condition: &str| {
+                // Backups from before there was such a table do not have it.
+                if !table_exists(&self.conn, SOURCE, table).await? {
+                    return anyhow::Ok(0);
+                }
+                let sql = format!("SELECT COUNT(*) FROM {SOURCE}.{table} WHERE {condition}");
+                let mut rows = self.conn.query(&sql, ()).await?;
                 let row = rows.next().await?.context("COUNT returned no row")?;
-                row.get::<i64>(0)?.max(0) as u64
-            } else {
-                0
+                Ok(row.get::<i64>(0)?.max(0) as u64)
             };
+            let notes = count("notes", "deleted_at IS NULL").await?;
+            let prompts = count("prompts", "TRUE").await?;
             Ok(BackupSummary {
                 events: row.get::<i64>(0)?.max(0) as u64,
                 newest_event_at: row.get::<Option<String>>(1)?,
                 notes,
+                prompts,
             })
         }
         .await;
@@ -394,7 +402,8 @@ impl Db {
     }
 
     /// Replace the timeline with that of the backup at `source`, and bring in
-    /// the internal notes that are missing here or were changed later there.
+    /// the internal notes and saved prompts that are missing here or were changed
+    /// later there.
     ///
     /// The current memory is backed up first (unless automatic backups are
     /// off), and everything happens in one transaction: if anything fails,
@@ -428,7 +437,8 @@ impl Db {
         let replaced_events = count(tx, "SELECT COUNT(*) FROM main.events", ()).await?;
         // An empty database has nothing to lose, so it is not backed up.
         let notes = count(tx, "SELECT COUNT(*) FROM main.notes", ()).await?;
-        let safety_backup = if replaced_events > 0 || notes > 0 {
+        let prompts = count(tx, "SELECT COUNT(*) FROM main.prompts", ()).await?;
+        let safety_backup = if replaced_events > 0 || notes > 0 || prompts > 0 {
             self.backup_before_delete("restore").await?
         } else {
             None
@@ -487,7 +497,13 @@ impl Db {
             let columns = shared_columns(tx, "notes").await?;
             merge_notes(tx, SOURCE, &columns).await?
         } else {
-            MergedNotes::default()
+            Merged::default()
+        };
+        let prompts = if table_exists(tx, SOURCE, "prompts").await? {
+            let columns = shared_columns(tx, "prompts").await?;
+            merge_prompts(tx, SOURCE, &columns).await?
+        } else {
+            Merged::default()
         };
 
         Ok(RestoreOutcome {
@@ -495,6 +511,8 @@ impl Db {
             restored_embeddings,
             restored_notes: notes.restored,
             renumbered_notes: notes.renumbered,
+            restored_prompts: prompts.restored,
+            renumbered_prompts: prompts.renumbered,
             replaced_events,
             safety_backup,
         })
