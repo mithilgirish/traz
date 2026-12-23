@@ -851,6 +851,16 @@ async fn record_work(db: &Db, input: &HookInput, turn: &ClaudeTurn) -> Result<St
         Some(root) => crate::git::branch_name_in(Path::new(root)),
         None => crate::git::get_current_branch_normalized(),
     };
+    let mut metadata = serde_json::json!({ "prompts": turn.prompts });
+    // Which saved prompts these are, so that deleting one can name this event.
+    // They are the latest ones: both lists grow together, and only `prompts`
+    // starts anew if nothing was edited before the next prompt.
+    let earlier = turn.saved.len().saturating_sub(turn.prompts.len());
+    let saved = turn.saved[earlier..].iter();
+    let saved: Vec<_> = saved.filter_map(|p| p.uuid.as_deref()).collect();
+    if !saved.is_empty() {
+        metadata["saved_prompts"] = saved.into();
+    }
     let mut event = Event::new(
         "claude-code".to_string(),
         "task".to_string(),
@@ -860,7 +870,7 @@ async fn record_work(db: &Db, input: &HookInput, turn: &ClaudeTurn) -> Result<St
         None,
     )
     .with_branch(branch)
-    .with_metadata(serde_json::json!({ "prompts": turn.prompts }));
+    .with_metadata(metadata);
     if let Some(session) = input.session_id.clone() {
         event = event.with_session(session);
     }
@@ -1605,6 +1615,37 @@ mod tests {
             outcome(&["/repo/two.rs"], 1, "A minute.")
         );
         assert_eq!(db.count_events().await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_event_names_the_saved_prompts_that_it_holds() {
+        let (mut db, _dir) = saving_db().await;
+        // The question is in the event, although it led to no change.
+        ask(&db, "Rewrite the parser").await;
+        edit(&db, "/repo/parser.rs").await;
+        ask(&db, "What does the lexer return?").await;
+        stop(&db, "Tokens.").await;
+        // The same words again and again, once without a change.
+        for file in [Some("/repo/a.rs"), None, Some("/repo/b.rs")] {
+            ask(&db, "continue").await;
+            if let Some(file) = file {
+                edit(&db, file).await;
+            }
+            stop(&db, "Done.").await;
+        }
+        for (id, events) in [(1, &[1][..]), (2, &[1]), (3, &[2]), (4, &[]), (5, &[3])] {
+            let found = db.events_with_prompts(Some(&[id])).await.unwrap();
+            assert_eq!(found, events, "p{id}");
+        }
+        assert_eq!(db.events_with_prompts(None).await.unwrap(), [1, 2, 3]);
+
+        db.config.save_prompts = None;
+        ask(&db, "continue").await;
+        edit(&db, "/repo/c.rs").await;
+        stop(&db, "Done.").await;
+        let event = &db.get_recent_events(1).await.unwrap()[0];
+        let expected = serde_json::json!({ "prompts": ["continue"] });
+        assert_eq!(event.metadata.as_ref(), Some(&expected));
     }
 
     #[tokio::test]

@@ -183,8 +183,8 @@ impl Db {
     }
 
     /// The events that can hold the text of the prompts `ids`, or of any prompt,
-    /// or a reply to them: the ones that came of them, and those of the turns in
-    /// which they were given. A turn is one event, even if the user stopped it and
+    /// or a reply to them: the ones that came of them, and those that name them as
+    /// given in the same turn. A turn is one event, even if the user stopped it and
     /// then only asked something.
     pub async fn events_with_prompts(&self, ids: Option<&[i64]>) -> Result<Vec<i64>> {
         let ids = ids.map(serde_json::to_string).transpose()?;
@@ -197,8 +197,9 @@ impl Db {
                  WHERE {chosen})
              OR EXISTS (
                  SELECT 1 FROM json_each(
-                     CASE WHEN json_valid(metadata) THEN metadata ELSE '[]' END, '$.prompts') AS given
-                 JOIN prompts AS p ON p.session_id = events.session_id AND p.text = given.value
+                     CASE WHEN json_valid(metadata) THEN metadata ELSE '[]' END,
+                     '$.saved_prompts') AS given
+                 JOIN prompts AS p ON p.uuid = given.value
                  WHERE {chosen})
              ORDER BY id"
         );
@@ -493,18 +494,14 @@ mod tests {
     #[tokio::test]
     async fn the_events_that_hold_a_prompt_are_found() {
         let (db, _dir) = test_db().await;
-        let task = format!("use ghp_{} here", "a1B2".repeat(9));
-        let task = task.as_str();
-        let question = "what does the lexer return?";
-        let work = ask(&db, "chat", task).await;
-        let asked = ask(&db, "chat", question).await;
-        let elsewhere = ask(&db, "another chat", question).await;
+        let work = ask(&db, "chat", "rewrite the parser").await;
+        let asked = ask(&db, "chat", "what does the lexer return?").await;
+        let elsewhere = ask(&db, "another chat", "fix it").await;
         let (_, broken) = record(&db, "not from a prompt").await;
         // Both were given before Claude stopped. Only the first led to a change.
-        let [tool, kind, title] = ["claude-code", "task", task].map(String::from);
-        let event = Event::new(tool, kind, title, None, None, None)
-            .with_session("chat".into())
-            .with_metadata(serde_json::json!({ "prompts": [task, question] }));
+        let [tool, kind, title] = ["claude-code", "task", work.text.as_str()].map(String::from);
+        let given = serde_json::json!({ "saved_prompts": [work.uuid, asked.uuid] });
+        let event = Event::new(tool, kind, title, None, None, None).with_metadata(given);
         let turn = db.insert_event(&event).await.unwrap();
         let (fix, fix_uuid) = record(&db, "the fix").await;
         for (prompt, event) in [(&work, &event.uuid), (&elsewhere, &fix_uuid)] {
@@ -515,7 +512,7 @@ mod tests {
             db.answer_prompt(&prompt.uuid, &answer).await.unwrap();
         }
         // What cannot be read is no reason to refuse to delete a prompt.
-        let sql = "UPDATE events SET metadata = '{', session_id = 'chat' WHERE uuid = ?1";
+        let sql = "UPDATE events SET metadata = '{' WHERE uuid = ?1";
         db.conn.execute(sql, [broken]).await.unwrap();
         for (ids, events) in [
             (Some(vec![work.id]), vec![turn]),
