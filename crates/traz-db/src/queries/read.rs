@@ -763,7 +763,9 @@ fn sanitize_fts5_query(query: &str) -> String {
                     || *c == '.'
             })
             .collect();
-        if !cleaned.is_empty() {
+        // Only letters and numbers are in the index. A dash between two words is
+        // a word that nothing has.
+        if cleaned.chars().any(char::is_alphanumeric) {
             if !fts_query.is_empty() {
                 fts_query.push_str(" AND ");
             }

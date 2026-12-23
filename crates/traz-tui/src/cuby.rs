@@ -485,6 +485,7 @@ mod tests {
         assert!(app.watch.looking.is_none());
         // Unless somebody asked for its room.
         app.home = AppMode::Cuby;
+        config.set_git_hooks(true).unwrap();
         git_hooks_are_gone(dir.path());
         assert_eq!(look(&mut app).await, Some(Stopped::Commits));
     }

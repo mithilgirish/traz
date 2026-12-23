@@ -166,8 +166,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
             }
 
             let query = args.join(" ");
-            let filters = traz_db::SearchFilters::default();
-            let results = db.search_events(&query, &filters, 5).await?;
+            let results = db.ask(&query, 5).await?;
 
             if results.is_empty() {
                 let lines = vec![

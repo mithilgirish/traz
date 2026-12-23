@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -841,6 +841,8 @@ pub struct OpenTurn {
 /// in `data_dir`, the one that something happened in last first.
 pub fn open_turns(data_dir: &Path) -> Vec<OpenTurn> {
     const QUIET: Duration = Duration::from_secs(10 * 60);
+    /// The hook of an edit can still run when the user stops Claude.
+    const HOOK: TimeDelta = TimeDelta::seconds(5);
     let Ok(entries) = fs::read_dir(data_dir.join("sessions")) else {
         return Vec::new();
     };
@@ -866,13 +868,15 @@ pub fn open_turns(data_dir: &Path) -> Vec<OpenTurn> {
         let written = changed(&entry.path());
         let active = written.max(transcript.map(Path::new).and_then(changed));
         let is_quiet = active.is_none_or(|at| at.elapsed().is_ok_and(|age| age > QUIET));
-        // Work that Claude started by itself has no prompt.
         let asked_at = turn.saved.last().map(|prompt| prompt.asked_at);
-        let started = asked_at.or(written.map(DateTime::from));
-        // Nothing comes after that, so it is at the very end.
+        // Nothing comes after that, so it is at the very end. But an agent in the
+        // background can go on, and wake Claude up without a prompt.
         let was_stopped = || {
             let stopped_at = transcript.and_then(|chat| last_stopped(chat, 256 * 1024));
-            stopped_at > started
+            stopped_at.is_some_and(|at| {
+                let edited_at = written.map(DateTime::<Utc>::from);
+                asked_at < Some(at) && edited_at < Some(at + HOOK)
+            })
         };
         let turn = OpenTurn {
             chat: chat.to_owned(),
@@ -1754,6 +1758,19 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
+    /// The file with the turn in the chat of these tests.
+    fn open_turn(db: &Db) -> PathBuf {
+        let sessions = fs::read_dir(db.path().with_file_name("sessions")).unwrap();
+        let mut files = sessions.flatten().map(|file| file.path());
+        let is_turn = |file: &PathBuf| file.to_string_lossy().contains(TURN);
+        files.find(is_turn).unwrap()
+    }
+
+    fn set_time(file: &Path, at: SystemTime) {
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(at).unwrap();
+    }
+
     #[tokio::test]
     async fn an_open_turn_shows_what_claude_is_doing() {
         let (mut db, dir) = saving_db().await;
@@ -1780,6 +1797,10 @@ mod tests {
             write_transcript(&db, "user", "[Request interrupted by user]");
             assert!(!only().is_working, "the user stopped it");
             later().await;
+            edit(&db, "/repo/login.rs").await;
+            assert!(!only().is_working, "that hook was still running");
+            set_time(&open_turn(&db), SystemTime::now() + Duration::from_secs(6));
+            assert!(only().is_working, "an agent in the background goes on");
             ask(&db, "And the logout").await;
             assert!(only().is_working, "that was before this prompt");
 
@@ -1809,16 +1830,11 @@ mod tests {
         write_transcript(&db, "user", "Fix the login");
         ask(&db, "Fix the login").await;
         let is_working = || open_turns(dir.path())[0].is_working;
-        let sessions = fs::read_dir(dir.path().join("sessions")).unwrap();
-        let mut turn = sessions.flatten().map(|file| file.path());
-        let turn = turn.find(|file| file.to_string_lossy().contains(TURN));
         let age = |file: &Path, minutes: u64| {
-            let file = fs::File::options().write(true).open(file).unwrap();
-            let at = SystemTime::now() - Duration::from_secs(minutes * 60);
-            file.set_modified(at).unwrap();
+            set_time(file, SystemTime::now() - Duration::from_secs(minutes * 60));
         };
         // It thinks, or runs something, without an edit.
-        age(&turn.clone().unwrap(), 30);
+        age(&open_turn(&db), 30);
         assert!(is_working());
         age(&transcript(&db), 9);
         assert!(is_working());

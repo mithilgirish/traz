@@ -104,14 +104,17 @@ impl Pet {
         }
     }
 
-    /// The one that belongs to the memory at `db`.
-    fn new(db: &Path, config: &TrazConfig) -> Self {
+    /// The one that belongs to the memory at `db`, with the name and the colour
+    /// that it has in the settings, if it was given any.
+    fn new(db: &Path, config: Option<&TrazConfig>) -> Self {
         let memory = db.parent().filter(|dir| dir.ends_with(".traz"));
         let project = memory.and_then(Path::parent).and_then(Path::file_name);
         let mut pet = Self::default();
         if let Some(project) = project.map(|name| name.to_string_lossy().into_owned()) {
-            // FNV-1a: the same on every computer and in every version.
-            let hash = project.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            // FNV-1a: the same on every computer and in every version. On Windows
+            // "Shop" is the folder "shop", however somebody typed it.
+            let small = project.to_lowercase();
+            let hash = small.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
                 (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
             });
             pet = Self {
@@ -120,6 +123,9 @@ impl Pet {
                 project: Some(project),
             };
         }
+        let Some(config) = config else {
+            return pet;
+        };
         let name = config.cuby_name.as_deref().unwrap_or_default().trim();
         let name = name.chars().filter(|c| !c.is_control()).take(MAX_NAME);
         let name = name.collect::<String>();
@@ -196,8 +202,18 @@ struct Speech {
     forms: Vec<String>,
     /// For so many pictures more.
     left: u64,
-    /// It is about what the user just did.
-    is_reply: bool,
+    when: When,
+}
+
+/// When Cuby says something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum When {
+    /// At once and to the end: it is about what the user just did.
+    Reply,
+    /// At once, until there is something newer to say.
+    Now,
+    /// When what came before is said.
+    Later,
 }
 
 /// What is typed at the moment.
@@ -462,13 +478,17 @@ impl Room {
             return;
         };
         self.landed = Some((flight.thing, self.frame));
-        // That it is on its way is not to be said any more. The rest is.
-        self.speech.pop_front();
-        self.speech.push_front(Speech {
+        // That it is on its way is not to be said any more. The rest is, and the
+        // reply to a key even before this.
+        self.speech.retain(|speech| speech.when != When::Now);
+        let is_reply = |speech: &&Speech| speech.when == When::Reply;
+        let replies = self.speech.iter().take_while(is_reply).count();
+        let landed = Speech {
             forms: vec![flight.thing.landed(self.count(flight.thing))],
             left: seconds(5),
-            is_reply: false,
-        });
+            when: When::Now,
+        };
+        self.speech.insert(replies, landed);
         self.cheer();
     }
 
@@ -514,25 +534,27 @@ impl Room {
 
     // ── What Cuby says ──
 
-    /// Say something now, for so many seconds.
+    /// Say something now, for so many seconds, and forget the rest. Only the
+    /// reply to a key comes first.
     fn say(&mut self, time: u64, forms: Vec<String>) {
-        self.speech.clear();
-        self.say_next(time, forms);
+        self.speech.retain(|speech| speech.when == When::Reply);
+        self.speak(When::Now, time, forms);
     }
 
     /// Say something after that.
     fn say_next(&mut self, time: u64, forms: Vec<String>) {
-        self.speech.push_back(Speech {
-            forms,
-            left: seconds(time),
-            is_reply: false,
-        });
+        self.speak(When::Later, time, forms);
     }
 
     /// Say something about what the user just did.
     fn reply(&mut self, time: u64, forms: Vec<String>) {
-        self.say(time, forms);
-        self.speech[0].is_reply = true;
+        self.speech.clear();
+        self.speak(When::Reply, time, forms);
+    }
+
+    fn speak(&mut self, when: When, time: u64, forms: Vec<String>) {
+        let left = seconds(time);
+        self.speech.push_back(Speech { forms, left, when });
     }
 
     /// What Cuby says about a thing: the newest that it stands for.
@@ -694,7 +716,7 @@ pub fn hints(app: &App) -> &'static str {
 pub fn sentence(app: &App) -> (Vec<String>, bool) {
     let room = &app.room;
     let speech = room.speech.front();
-    let is_reply = speech.is_some_and(|speech| speech.is_reply);
+    let is_reply = speech.is_some_and(|speech| speech.when == When::Reply);
     if let Some(stopped) = app.watch.stopped
         // First what the user asks for.
         && !(is_reply || room.answer.is_some() || room.near.is_some())
@@ -821,15 +843,22 @@ async fn recount(app: &mut App, seen: Option<DateTime<Utc>>) -> Result<Option<Ve
     if row(app).is_none() {
         app.room.selected = None;
     }
-    meet(app);
+    // It can have another name by now. While somebody still writes the settings,
+    // it keeps the one it has.
+    if let Ok(config) = settings(app) {
+        app.room.pet = Pet::new(app.db.path(), Some(&config));
+    }
     Ok(seen.and_then(|seen| since(&headlines, seen)))
 }
 
 /// Find out which Cuby this project has.
 pub fn meet(app: &mut App) {
-    let db = app.db.path();
-    let config = TrazConfig::load_or_default(db.to_path_buf());
-    app.room.pet = Pet::new(db, &config);
+    app.room.pet = Pet::new(app.db.path(), settings(app).ok().as_ref());
+}
+
+/// The settings of the project, as they are now.
+fn settings(app: &App) -> Result<TrazConfig> {
+    TrazConfig::load(app.db.path().to_path_buf())
 }
 
 /// Take in what other programs wrote while the room is on the screen.
@@ -864,8 +893,10 @@ pub async fn live(app: &mut App) {
             None => app.room.work = turns.into_iter().find(|turn| turn.is_working),
         }
         app.room.looked = Some(Instant::now());
-        // The window can be closed at any time.
-        if app.room.seen.is_some_and(|seen| Utc::now() - seen >= VISIT) {
+        // The window can be closed at any time. Who comes in just now is asked
+        // first how long they were away.
+        let is_here = app.room.clock.is_some();
+        if is_here && app.room.seen.is_some_and(|seen| Utc::now() - seen >= VISIT) {
             note_visit(app);
         }
     }
@@ -916,6 +947,7 @@ async fn enter(app: &mut App) {
 
     (room.x, room.place) = (DOOR, Place::Floor);
     (room.near, room.selected) = (None, None);
+    room.speech.clear();
     room.glad = room.frame + seconds(6);
     let hello = format!("Hi! I'm {}", room.pet.name);
     match (seen, news, &room.pet.project) {
@@ -1113,12 +1145,15 @@ async fn ask(app: &mut App, question: String) {
 async fn feed(app: &mut App, text: String) {
     let branch = traz_integrations::git::get_current_branch_normalized();
     let event = Event::new("cuby".into(), "note".into(), text, None, None, None);
-    let saved = app.db.insert_event(&event.with_branch(branch)).await;
-    let id = match saved {
-        Ok(id) => id,
+    let event = event.with_branch(branch);
+    let (id, warning) = match app.db.insert_event_quietly(&event).await {
+        Ok(saved) => saved,
         // What was typed stays, to try again.
         Err(e) => return app.set_status(&format!("✗ {}", in_one_line(&e))),
     };
+    if let Some(warning) = warning {
+        app.set_status(&format!("✗ {warning}"));
+    }
     (app.room.typing, app.room.answer) = (None, None);
     let total = app.room.facts.total;
     let counted = match app.refresh(true).await {
@@ -1193,14 +1228,20 @@ fn change_color(app: &mut App) {
 
 /// Change this Cuby in the settings of the project. Returns whether it worked.
 fn change_pet(app: &mut App, change: impl FnOnce(&mut TrazConfig) -> Result<()>) -> bool {
-    let db = app.db.path().to_path_buf();
-    let mut config = TrazConfig::load_or_default(db.clone());
-    let changed = change(&mut config);
-    match &changed {
-        Ok(()) => app.room.pet = Pet::new(&db, &config),
-        Err(e) => app.set_status(&format!("✗ Not saved: {}", in_one_line(e))),
+    let changed = settings(app).and_then(|mut config| {
+        change(&mut config)?;
+        Ok(Pet::new(app.db.path(), Some(&config)))
+    });
+    match changed {
+        Ok(pet) => {
+            app.room.pet = pet;
+            true
+        }
+        Err(e) => {
+            app.set_status(&format!("✗ Not saved: {}", in_one_line(&e)));
+            false
+        }
     }
-    changed.is_ok()
 }
 
 #[cfg(test)]
@@ -1356,15 +1397,18 @@ pub(crate) mod tests {
 
     #[test]
     fn every_project_has_its_own_cuby() {
-        let config = TrazConfig::load_or_default("nowhere/traz.db".into());
+        let config = TrazConfig::load("nowhere/traz.db".into()).unwrap();
         let pet = |db: &str| {
-            let pet = Pet::new(Path::new(db), &config);
+            let pet = Pet::new(Path::new(db), None);
+            assert_eq!(pet, Pet::new(Path::new(db), Some(&config)));
             (pet.name.clone(), COLORS[pet.color].0, pet.project)
         };
         // These must never change: it would be another Cuby after an update.
         let cosmo = ("Cosmo".into(), "blue", Some("shop".into()));
         assert_eq!(pet("/home/me/shop/.traz/traz.db"), cosmo);
         assert_eq!(pet("/work/shop/.traz/traz.db"), cosmo);
+        let typed = ("Cosmo".into(), "blue", Some("SHOP".into()));
+        assert_eq!(pet("/work/SHOP/.traz/traz.db"), typed);
         let merlin = ("Merlin".into(), "mauve", Some("traz".into()));
         assert_eq!(pet("traz/.traz/traz.db"), merlin);
         // The memory that is not in a project.
@@ -1377,13 +1421,13 @@ pub(crate) mod tests {
         config.cuby_name = Some("  A name that is too long ".into());
         config.cuby_color = Some("teal".into());
         let db = Path::new("/home/me/shop/.traz/traz.db");
-        let pet = Pet::new(db, &config);
+        let pet = Pet::new(db, Some(&config));
         assert_eq!(pet.name, "A name that");
         assert_eq!(COLORS[pet.color].0, "teal");
         // What says nothing does not count.
         config.cuby_name = Some(" ".into());
         config.cuby_color = Some("plaid".into());
-        let pet = Pet::new(db, &config);
+        let pet = Pet::new(db, Some(&config));
         assert_eq!((&*pet.name, pet.color), ("Cosmo", 0));
         let light = pet.color_on(Color::White);
         assert_ne!(light, pet.color_on(Color::Black));
@@ -1421,6 +1465,28 @@ pub(crate) mod tests {
             home.keys("c").await;
         }
         assert_eq!(now(&home), ("Cosmo".into(), 0));
+
+        // Somebody edits the settings, and is in the middle of it.
+        home.keys("c").await;
+        let file = home.db.path().with_file_name("config.toml");
+        std::fs::write(&file, "cuby_name = \"Pi").unwrap();
+        home.add(("cli", "note", "a", 0)).await;
+        home.notice().await;
+        assert_eq!(home.room.facts.total, 1);
+        assert_eq!(now(&home), ("Cosmo".into(), 1));
+        home.keys("c").await;
+        assert_eq!(now(&home), ("Cosmo".into(), 1));
+        let status = home.status_message.clone().unwrap_or_default();
+        assert!(status.starts_with("✗ Not saved: "), "{status}");
+        assert!(status.contains("config.toml is invalid"), "{status}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "cuby_name = \"Pi");
+        // It is the Cuby of the project all the same.
+        home.come_back(0).await;
+        assert_eq!(now(&home), ("Cosmo".into(), 0));
+        std::fs::write(&file, "cuby_name = \"Pixel\"").unwrap();
+        home.add(("cli", "note", "b", 0)).await;
+        home.notice().await;
+        assert_eq!(now(&home), ("Pixel".into(), 0));
     }
 
     // ── What moves ──
@@ -1594,7 +1660,7 @@ pub(crate) mod tests {
         home.wait(20);
         let id = home.add(("git", "commit", "docs: e", 0)).await;
         home.notice().await;
-        assert_eq!(home.says(), format!("Got it! Your commit is #{id}."));
+        assert_eq!(home.says(), format!("Got it! The new commit is #{id}."));
         assert!(home.room.flights.is_empty());
         // Something that is gone is no news.
         home.wait(20);
@@ -1643,6 +1709,14 @@ pub(crate) mod tests {
         // Who was here just now needs no hello.
         home.come_back(0).await;
         assert_eq!(home.says(), "I remember 3 things about shop.");
+        // It is the same for who looked at another page for so long. What Cuby
+        // said before that does not matter any more.
+        home.keys("b").await;
+        assert!(home.says().starts_with("Done!"), "{}", home.says());
+        home.keys("\t").await;
+        home.room.seen = Some(Utc::now() - AWAY);
+        home.keys("\t\t").await;
+        assert_eq!(home.says(), "While you were away, Cursor fixed 2 bugs.");
         // A file that is no visit is like none.
         leave(&mut home);
         std::fs::write(visit_file(&home).unwrap(), "{").unwrap();
@@ -1698,6 +1772,61 @@ pub(crate) mod tests {
         home.room.see_claude(vec![turn(&["a.rs"], true)]);
         home.wait(2);
         assert_eq!(under(&home), None);
+    }
+
+    #[tokio::test]
+    async fn nothing_cuts_the_reply_to_a_key_short() {
+        let mut home = Home::with(&[("codex", "bug_fix", "a", 5)]).await;
+        home.wait(30);
+        let done = "Done! All 2 memories are backed up.";
+        // One is on its way already…
+        home.add(("codex", "bug_fix", "b", 0)).await;
+        home.notice().await;
+        home.keys("b").await;
+        home.wait(2);
+        assert_eq!(
+            (home.says().as_str(), home.room.count(Thing::Fireflies)),
+            (done, 2)
+        );
+        // …and more comes.
+        home.add(("codex", "decision", "c", 0)).await;
+        home.notice().await;
+        home.wait(1);
+        home.room.see_claude(vec![turn(&["a.rs"], true)]);
+        home.room.see_claude(vec![]);
+        home.wait(2);
+        assert_eq!(
+            (home.says().as_str(), home.room.count(Thing::Books)),
+            (done, 1)
+        );
+        // Then it is told what happened, once.
+        home.wait(2);
+        let mut told = Vec::new();
+        for _ in 0..15 {
+            told.push(home.says());
+            home.wait(1);
+        }
+        told.dedup();
+        assert_eq!(
+            told,
+            [
+                "Our first book!",
+                "Claude Code is done.",
+                "I remember 3 things about shop."
+            ]
+        );
+
+        // What is not on its way comes after the reply, too.
+        home.room.backed_up = None;
+        home.keys("b").await;
+        let id = home.add(("git", "commit", "docs: d", 0)).await;
+        home.notice().await;
+        assert!(home.says().starts_with("Done!"), "{}", home.says());
+        home.wait(6);
+        assert_eq!(home.says(), format!("Got it! The new commit is #{id}."));
+        // But another key gets its reply at once.
+        home.keys("p").await;
+        assert!(!home.says().starts_with("Got it!"), "{}", home.says());
     }
 
     // ── What the keys do ──
@@ -1966,5 +2095,20 @@ pub(crate) mod tests {
         // Unless you ask for it.
         home.app.home = AppMode::Cuby;
         assert!(home.pages().contains(&AppMode::Cuby));
+
+        // Whoever turns it off in a list that was opened there stays in traz.
+        let mut home = Home::with(&[("codex", "bug_fix", "a", 5), ("cli", "note", "b", 4)]).await;
+        home.app.home = AppMode::List;
+        home.wait(5);
+        home.press(KeyCode::Left).await;
+        home.keys("\ns").await;
+        assert_eq!((home.only, home.events.len()), (Some(Thing::Fireflies), 1));
+        home.selected_setting = crate::app::SETTINGS.len() - 1;
+        home.keys(" \u{1b}").await;
+        assert!(!home.settings.cuby);
+        home.keys("\u{1b}").await;
+        assert_eq!((&home.mode, home.only), (&AppMode::List, None));
+        assert_eq!(home.events.len(), 2);
+        assert!(home.press(KeyCode::Esc).await);
     }
 }

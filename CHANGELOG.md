@@ -30,7 +30,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `traz show` prints the changed lines of each file (#78).
 - `traz delete`, `undo`, `rewind`, `rollback`, `rollup` and `compress` list the events they will delete and ask first. `--yes` skips the question. **Scripts, and AI agents that run these commands, must now pass `--yes`**: without a terminal and without `--yes`, nothing is deleted and the command fails (#38).
 - `traz init --no-hooks` is remembered in `config.toml` (`git_hooks = false`), and `traz doctor` no longer calls these hooks missing (#81).
-- `traz cuby play` opens Cuby's room instead of the pet game, whose hunger and happiness had nothing to do with your project. `traz cuby feed` saves a `note`; it used to save a `decision` (#82).
+- `traz cuby play` opens Cuby's room instead of the pet game, whose hunger and happiness had nothing to do with your project. `traz cuby feed` saves a `note`; it used to save a `decision`. `traz cuby ask` understands a question in your own words; it used to find nothing unless an event had every word of it (#82).
 - `traz_compress` and `traz_delete` refuse arguments they do not know, as `traz_rollback` and `traz_rollup` already did, so a misspelled `dryRun` cannot delete anything (#38).
 
 ### Fixed
@@ -43,6 +43,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - TUI: event details, settings and dialogs had white text in the light theme, too pale to read (#76).
 - TUI: `Ctrl+C` quits. On the timeline it opened the dialog to compress old events, and on other pages it did nothing (#82).
 - TUI: on Windows, the settings window could leave one of its corners on the page when it closed (#82).
+- A search for words with a dash or a slash of its own between them, such as `login - bug`, found nothing (#82).
 - Claude Code: what it sends by itself in the middle of a turn, such as the notice that a background task has ended, made traz forget the prompt, so the event was called "Claude Code edited 6 file(s)". The report of a subagent was taken for a prompt. Both also got related history added to them, as if they were questions (#80).
 - `traz init --with-embeddings` rewrote all of `config.toml`, which removed the comments. It now changes only its own setting (#80).
 - File names with letters outside of ASCII, such as `café.txt`, were recorded as `"caf\303\251.txt"`, and a new file with such a name was missing from the diff of a Claude Code turn (#78).

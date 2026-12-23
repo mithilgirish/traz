@@ -170,6 +170,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_has_no_letter_or_number_is_no_word_to_search_for() {
+        let db = test_db().await;
+        for title in ["Login bug: the cookie stays", "Dark mode"] {
+            let event = Event::new("cli".into(), "note".into(), title.into(), None, None, None);
+            db.insert_event(&event).await.unwrap();
+        }
+        let filters = crate::queries::read::SearchFilters::default();
+        let search = async |query: &str| -> Vec<String> {
+            let found = db.search_events(query, &filters, 10).await.unwrap();
+            found.into_iter().map(|event| event.title).collect()
+        };
+        for query in [
+            "login - bug",
+            "login / bug",
+            "- login -- bug .",
+            "login_ bug",
+        ] {
+            assert_eq!(
+                search(query).await,
+                ["Login bug: the cookie stays"],
+                "{query}"
+            );
+        }
+        assert!(search("login - mode").await.is_empty());
+        // Without a word everything is listed, whatever else is typed.
+        for query in ["", " ", "!!!", "-", "--", "_ /"] {
+            assert_eq!(search(query).await.len(), 2, "{query:?}");
+        }
+        for question in ["-", "why - / ?"] {
+            assert!(db.ask(question, 8).await.unwrap().is_empty(), "{question}");
+        }
+        let found = db.ask("Why the login - and the cookie?", 8).await.unwrap();
+        assert_eq!(found[0].title, "Login bug: the cookie stays");
+    }
+
+    #[tokio::test]
     async fn test_search_with_tool_filter() {
         let db = test_db().await;
         db.insert_event(&sample_event("cursor", "feature", "Auth module"))

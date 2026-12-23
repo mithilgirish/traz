@@ -218,7 +218,8 @@ impl App {
         let pages = self.pages();
         let back = self.back.take().filter(|page| pages.contains(page));
         let page = back.unwrap_or_else(|| self.home.clone());
-        let quit = self.mode == page;
+        // A list of only some events is that of all events first.
+        let quit = self.mode == page && self.only.is_none();
         self.show_all();
         self.mode = page;
         quit
