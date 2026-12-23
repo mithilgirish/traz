@@ -6,8 +6,10 @@ use traz_core::Event;
 
 #[derive(Default, Debug, Clone)]
 pub struct SearchFilters<'a> {
-    pub tool: Option<&'a str>,
-    pub event_type: Option<&'a str>,
+    /// Events from any of these tools. Empty means every tool.
+    pub tools: Vec<&'a str>,
+    /// Events of any of these types. Empty means every type.
+    pub event_types: Vec<&'a str>,
     pub tag: Option<&'a str>,
     pub since: Option<DateTime<Utc>>,
     pub branch_names: Option<Vec<&'a str>>,
@@ -684,16 +686,26 @@ fn append_filter_predicates(
         format!("{}.", table_prefix)
     };
 
-    if let Some(t) = filters.tool {
-        sql.push_str(&format!(" AND {}tool = ?{}", pfx, param_idx));
-        params.push(libsql::Value::from(t.to_string()));
-        *param_idx += 1;
-    }
-
-    if let Some(et) = filters.event_type {
-        sql.push_str(&format!(" AND {}type = ?{}", pfx, param_idx));
-        params.push(libsql::Value::from(et.to_string()));
-        *param_idx += 1;
+    let branches = filters.branch_names.as_deref().unwrap_or_default();
+    for (column, names) in [
+        ("tool", filters.tools.as_slice()),
+        ("type", &filters.event_types),
+        ("branch_name", branches),
+    ] {
+        if names.is_empty() {
+            continue;
+        }
+        let ph: Vec<String> = (*param_idx..)
+            .take(names.len())
+            .map(|i| format!("?{i}"))
+            .collect();
+        sql.push_str(&format!(" AND {pfx}{column} IN ({})", ph.join(",")));
+        params.extend(
+            names
+                .iter()
+                .map(|name| libsql::Value::from(name.to_string())),
+        );
+        *param_idx += names.len();
     }
 
     if let Some(tag) = filters.tag {
@@ -705,20 +717,6 @@ fn append_filter_predicates(
         sql.push_str(&format!(" AND {}tags LIKE ?{} ESCAPE '\\'", pfx, param_idx));
         params.push(libsql::Value::from(like_pat));
         *param_idx += 1;
-    }
-
-    if let Some(branches) = filters.branch_names.as_ref().filter(|b| !b.is_empty()) {
-        let ph: String = branches
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("?{}", *param_idx + i))
-            .collect::<Vec<_>>()
-            .join(",");
-        sql.push_str(&format!(" AND {}branch_name IN ({})", pfx, ph));
-        for branch in branches {
-            params.push(libsql::Value::from(branch.to_string()));
-            *param_idx += 1;
-        }
     }
 
     if let Some(since) = filters.since {

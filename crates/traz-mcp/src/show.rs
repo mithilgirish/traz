@@ -27,7 +27,7 @@ pub(crate) fn definitions() -> [Value; 2] {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "number", "description": "The ID of the event to view" }
+                    "id": { "type": "integer", "description": "The ID of the event to view" }
                 },
                 "required": ["id"]
             }
@@ -89,9 +89,7 @@ pub(crate) fn event(mut event: Event) -> Result<String> {
 }
 
 /// The answer of `traz_diff`.
-pub(crate) async fn diff(db: &Db, params: &Value) -> Result<String> {
-    let [_, tool] = definitions();
-    let args = Arguments::check(&tool, params)?;
+pub(crate) async fn diff(db: &Db, args: &Arguments) -> Result<String> {
     let id = args.number("id").context("Missing required argument: id")?;
     let max_tokens = args.number("max_tokens").map(usize::try_from);
     let max_tokens = max_tokens.transpose()?.unwrap_or(DIFF_TOKENS);
@@ -103,13 +101,13 @@ pub(crate) async fn diff(db: &Db, params: &Value) -> Result<String> {
         return Ok("This event has no associated code diff.".to_owned());
     };
     let files = diff::split(&patch);
-    let Some(wanted) = args.text("file").filter(|file| !file.trim().is_empty()) else {
+    let Some(wanted) = args.words("file") else {
         if estimate_tokens(&patch) <= max_tokens {
             return Ok(patch);
         }
         return Ok(shorten(&files.iter().collect::<Vec<_>>(), id, max_tokens));
     };
-    let wanted_files = diff::matching(&files, &wanted);
+    let wanted_files = diff::matching(&files, wanted);
     if wanted_files.is_empty() {
         let names: Vec<String> = files.iter().map(FileDiff::to_string).collect();
         let more = names.len().saturating_sub(SHOW_FILES);
@@ -238,7 +236,9 @@ mod tests {
         let id = db.insert_event(&event_with(diff, &[])).await?;
         let mut arguments = arguments;
         arguments["id"] = json!(id);
-        super::diff(&db, &json!({ "arguments": arguments })).await
+        let [_, tool] = definitions();
+        let args = Arguments::check(&tool, &json!({ "arguments": arguments }))?;
+        super::diff(&db, &args).await
     }
 
     #[test]
@@ -398,11 +398,7 @@ mod tests {
     #[tokio::test]
     async fn diff_says_what_is_wrong_with_its_arguments() {
         for (arguments, expected) in [
-            (
-                json!({ "path": "a.rs" }),
-                "has no argument \"path\". It takes: ",
-            ),
-            (json!({ "max_tokens": "9" }), "must be a whole number"),
+            (json!({ "max_tokens": "all" }), "must be a whole number"),
             (
                 json!({ "max_tokens": 0 }),
                 "must be a whole number from 1 up, not 0.",

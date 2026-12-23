@@ -52,14 +52,12 @@ pub(crate) fn definitions() -> [Value; 2] {
 pub(crate) async fn call(
     db: &Db,
     name: &str,
-    params: &Value,
+    args: &Arguments,
     session: &McpSession,
 ) -> Result<String> {
-    let [read, save] = definitions();
     if name == "traz_save_note" {
-        save_note(db, Arguments::check(&save, params)?, session).await
+        save_note(db, args, session).await
     } else {
-        let args = Arguments::check(&read, params)?;
         match note_id(args)? {
             Some(id) => show(db, id, session).await,
             None => list(db, args).await,
@@ -67,11 +65,11 @@ pub(crate) async fn call(
     }
 }
 
-fn note_id(args: Arguments<'_>) -> Result<Option<i64>> {
-    let Some(id) = args.text("id") else {
+fn note_id(args: &Arguments) -> Result<Option<i64>> {
+    let Some(id) = args.words("id") else {
         return Ok(None);
     };
-    let known = parse_note_id(&id)
+    let known = parse_note_id(id)
         .with_context(|| format!("Argument 'id' must be a note's number such as n3, not {id:?}."));
     known.map(Some)
 }
@@ -109,10 +107,10 @@ pub(crate) async fn show(db: &Db, id: i64, session: &McpSession) -> Result<Strin
     ))
 }
 
-async fn list(db: &Db, args: Arguments<'_>) -> Result<String> {
+async fn list(db: &Db, args: &Arguments) -> Result<String> {
     let query = args.text("query").unwrap_or_default();
     let mut notes = db.notes().await?;
-    notes.retain(|n| n.state() != NoteState::Deleted && n.matches(&query));
+    notes.retain(|n| n.state() != NoteState::Deleted && n.matches(query));
     let (mut listed, mut done): (Vec<Note>, Vec<Note>) = notes
         .into_iter()
         .partition(|n| n.state() == NoteState::Open);
@@ -122,9 +120,8 @@ async fn list(db: &Db, args: Arguments<'_>) -> Result<String> {
         "" => String::new(),
         words => format!(" with {words:?}"),
     };
-    let state = args.text("state");
     let notes = |n: usize| if n == 1 { "note" } else { "notes" };
-    let (heading, none) = match state.as_deref() {
+    let (heading, none) = match args.text("state") {
         Some("done") => {
             listed = done;
             let others = match counts.0 {
@@ -202,16 +199,15 @@ fn entry(note: &Note) -> (String, bool) {
     (line, whole)
 }
 
-async fn save_note(db: &Db, args: Arguments<'_>, session: &McpSession) -> Result<String> {
+async fn save_note(db: &Db, args: &Arguments, session: &McpSession) -> Result<String> {
     let id = note_id(args)?;
     // Some agents fill in every argument. An empty one says nothing, and must
     // not remove the title or the text that the note has.
-    let [title, text, append] = ["title", "text", "append"]
-        .map(|name| args.text(name).filter(|text| !text.trim().is_empty()));
+    let [title, text, append] = ["title", "text", "append"].map(|name| args.words(name));
     let mut change = NoteChange {
-        title: title.as_deref(),
-        text: text.as_deref(),
-        append: append.as_deref(),
+        title,
+        text,
+        append,
         done: args.flag("done"),
         pinned: args.flag("pinned"),
         revision: None,
@@ -326,8 +322,13 @@ mod tests {
         }
 
         async fn call(&self, tool: &str, arguments: Value) -> Result<String, String> {
-            let params = json!({ "name": tool, "arguments": arguments });
-            let result = call(&self.db, tool, &params, &self.session).await;
+            let definitions = definitions();
+            let definition = definitions.iter().find(|d| d["name"] == tool).unwrap();
+            let args = Arguments::check(definition, &json!({ "arguments": arguments }));
+            let result = match args {
+                Ok(args) => call(&self.db, tool, &args, &self.session).await,
+                Err(e) => Err(e),
+            };
             result.map_err(|e| format!("{e:#}"))
         }
 

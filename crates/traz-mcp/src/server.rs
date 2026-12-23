@@ -6,9 +6,9 @@ use traz_core::Event;
 use traz_core::note::parse_note_id;
 use traz_db::Db;
 
-use crate::notes;
+use crate::arguments::{self, Arguments, nothing_changed};
 use crate::session::McpSession;
-use crate::show;
+use crate::{notes, search, show};
 
 #[allow(dead_code)]
 const STABLE_TOOLS: &[&str] = &[
@@ -27,15 +27,16 @@ const STABLE_TOOLS: &[&str] = &[
     "traz_save_note",
 ];
 
-const EXPERIMENTAL_TOOLS: &[&str] = &["traz_timeline", "traz_delete", "traz_compress"];
-
 /// Maximum line length accepted from stdin (10 MB).
 const MAX_LINE_LEN: usize = 10 * 1024 * 1024;
 
-/// What `traz_search` returns when the caller sets no limit or budget. The best
-/// matches come first, so a short answer rarely misses the one that matters.
-const SEARCH_LIMIT: u64 = 10;
-const SEARCH_MAX_TOKENS: u64 = 2000;
+/// What `format` can be.
+pub(crate) const FORMATS: [&str; 3] = ["markdown", "dense", "toon"];
+
+/// The types that agents are told to give their events. Others are allowed.
+const EVENT_TYPES: [&str; 8] = [
+    "bug_fix", "refactor", "feature", "decision", "debug", "test", "deploy", "revert",
+];
 
 /// Run the MCP (Model Context Protocol) stdio server. `notice` is something
 /// that the agent should know from the start.
@@ -243,30 +244,14 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "limit": { "type": "number", "description": "Number of events to retrieve (default 10, max 100)" },
-                    "format": { "type": "string", "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (AI-optimized, ~50-70% fewer tokens), or 'toon' (TOON encoding, maximally token-efficient)" },
-                    "max_tokens": { "type": "number", "description": "Optional token budget. Output is truncated to fit within this many tokens." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Number of events to retrieve (default 10, max 100)" },
+                    "format": { "type": "string", "enum": FORMATS, "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (AI-optimized, ~50-70% fewer tokens), or 'toon' (TOON encoding, maximally token-efficient)" },
+                    "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional token budget. Output is truncated to fit within this many tokens." },
                     "deduplicate": { "type": "boolean", "description": "Merge near-duplicate events to save tokens (default false)" }
                 }
             }
         }),
-        json!({
-            "name": "traz_search",
-            "description": "Search the traz engineering timeline for events matching a keyword. Searches across titles, summaries, tools, types, and filenames. Returns the best matches first, each with its event ID and a shortened summary: pass the ID to traz_show for the whole event. Use format='dense' for about half the tokens.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "The search term" },
-                    "tool": { "type": "string", "description": "Filter by tool" },
-                    "type": { "type": "string", "description": "Filter by event type" },
-                    "tag": { "type": "string", "description": "Filter by tag" },
-                    "limit": { "type": "number", "description": format!("Number of matches to return (default {SEARCH_LIMIT}, max 100)") },
-                    "format": { "type": "string", "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (one compact line per event, about half the tokens), or 'toon' (TOON encoding)" },
-                    "max_tokens": { "type": "number", "description": format!("Token budget (default {SEARCH_MAX_TOKENS}). Output is truncated to fit within this many tokens, and says how many matches were left out.") }
-                },
-                "required": ["query"]
-            }
-        }),
+        search::definition(),
         json!({
             "name": "traz_add",
             "description": "Add a new engineering event to the traz timeline. Use this to record bug fixes, refactors, decisions, or any context worth preserving.",
@@ -274,7 +259,7 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
                 "type": "object",
                 "properties": {
                     "tool":    { "type": "string", "description": "Name of your AI tool. Optional: traz records the MCP client's own name from initialize, and only uses this when the client sent none." },
-                    "type":    { "type": "string", "description": "Event category: bug_fix, refactor, feature, decision, debug, test, deploy, revert" },
+                    "type":    { "type": "string", "description": format!("Event category: {}", EVENT_TYPES.join(", ")) },
                     "title":   { "type": "string", "description": "One line under 100 characters saying what was done, e.g. \"Fix token refresh race\". Put details in summary." },
                     "summary": { "type": "string", "description": "1-3 sentences: what changed and why, and anything the next person should know" },
                     "files":   { "type": "array", "items": { "type": "string" }, "description": "The files changed (paths relative to the project root)" },
@@ -291,9 +276,9 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Optional search query to fetch only context relevant to your current task." },
-                    "limit": { "type": "number", "description": "Number of recent events to include (default 10)" },
-                    "format": { "type": "string", "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (AI-optimized, ~50-70% fewer tokens), or 'toon' (TOON encoding, maximally token-efficient)" },
-                    "max_tokens": { "type": "number", "description": "Optional token budget. Output is automatically truncated to fit, using progressive detail reduction." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Number of recent events to include (default 10)" },
+                    "format": { "type": "string", "enum": FORMATS, "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (AI-optimized, ~50-70% fewer tokens), or 'toon' (TOON encoding, maximally token-efficient)" },
+                    "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional token budget. Output is automatically truncated to fit, using progressive detail reduction." },
                     "deduplicate": { "type": "boolean", "description": "Merge near-duplicate events to save tokens (default false). Uses Jaccard similarity on titles." }
                 }
             }
@@ -357,8 +342,8 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "hours": { "type": "number", "description": "Number of hours to look back (default 24, max 168=1week)" },
-                    "format": { "type": "string", "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (AI-optimized, ~50-70% fewer tokens), or 'toon' (TOON encoding, maximally token-efficient)" }
+                    "hours": { "type": "integer", "minimum": 1, "description": "Number of hours to look back (default 24, max 168=1week)" },
+                    "format": { "type": "string", "enum": FORMATS, "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (AI-optimized, ~50-70% fewer tokens), or 'toon' (TOON encoding, maximally token-efficient)" }
                 }
             }
         }),
@@ -378,7 +363,7 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "number", "description": "The ID of the event to delete" }
+                    "id": { "type": "integer", "description": "The ID of the event to delete" }
                 },
                 "required": ["id"]
             }
@@ -389,7 +374,7 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "days": { "type": "integer", "minimum": 0, "maximum": 36500, "description": "Number of days old an event must be to be compressed (0 to 36500)" },
+                    "days": { "type": "integer", "minimum": 0, "maximum": traz_db::MAX_COMPRESS_DAYS, "description": format!("Number of days old an event must be to be compressed (0 to {})", traz_db::MAX_COMPRESS_DAYS) },
                     "summary": { "type": "string", "maxLength": 5000, "description": "The high-level summary of the events being compressed (not empty, at most 5000 bytes). Required unless dry_run is true." },
                     "dry_run": dry_run,
                     "confirm": confirm
@@ -407,14 +392,14 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
 /// the model could otherwise set to anything. A blank value, or one that
 /// normalizes to this client's own name `tool`, is accepted.
 fn reject_foreign_tool_args(
-    args: &Value,
+    args: &Arguments,
     tool: &str,
     operation: &str,
     cli_command: &str,
 ) -> Option<Value> {
     for key in ["tool", "target_tool"] {
-        let allowed = match args.get(key) {
-            None | Some(Value::Null) => true,
+        let allowed = match args.raw(key) {
+            None => true,
             Some(Value::String(claimed)) => {
                 let claimed = claimed.trim();
                 claimed.is_empty()
@@ -435,77 +420,6 @@ fn reject_foreign_tool_args(
     None
 }
 
-/// Argument names `traz_rollback` accepts.
-const ROLLBACK_ARGUMENTS: &[&str] = &["agent_id", "dry_run", "confirm", "tool", "target_tool"];
-/// Argument names `traz_rollup` accepts.
-const ROLLUP_ARGUMENTS: &[&str] = &[
-    "agent_id",
-    "summary",
-    "dry_run",
-    "confirm",
-    "tool",
-    "target_tool",
-];
-/// Argument names `traz_compress` accepts.
-const COMPRESS_ARGUMENTS: &[&str] = &["days", "summary", "dry_run", "confirm"];
-/// Argument names `traz_delete` accepts. It deletes one event, so it has no
-/// `dry_run`: being asked for one must be an error, not a delete.
-const DELETE_ARGUMENTS: &[&str] = &["id"];
-
-/// The error to return if a tool that deletes memory got arguments it would
-/// otherwise silently ignore. A non-object `arguments` (an array or string)
-/// would read as "no arguments", and an unknown name as "argument omitted":
-/// a misspelled `agentId` would target the main agent, and a misspelled
-/// `dryRun` would delete. Missing or `null` arguments mean none were given.
-fn reject_unexpected_arguments(params: &Value, allowed: &[&str], operation: &str) -> Option<Value> {
-    const MAX_LISTED: usize = 5;
-    let quoted = |names: &[&str]| {
-        names
-            .iter()
-            .map(|n| format!("'{}'", truncate_on_char_boundary(n, 64)))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    match params.get("arguments") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(map)) => {
-            let mut unknown: Vec<&str> = map
-                .keys()
-                .map(String::as_str)
-                .filter(|k| !allowed.contains(k))
-                .collect();
-            if unknown.is_empty() {
-                return None;
-            }
-            unknown.sort_unstable();
-            let more = unknown.len().saturating_sub(MAX_LISTED);
-            unknown.truncate(MAX_LISTED);
-            let more = if more > 0 {
-                format!(" and {more} more")
-            } else {
-                String::new()
-            };
-            Some(tool_err(&format!(
-                "{operation} does not accept the argument(s) {}{more}; it accepts only {}. \
-                 Nothing was deleted.",
-                quoted(&unknown),
-                quoted(allowed)
-            )))
-        }
-        Some(other) => {
-            let kind = match other {
-                Value::Array(_) => "an array",
-                Value::String(_) => "a string",
-                Value::Number(_) => "a number",
-                _ => "a boolean",
-            };
-            Some(tool_err(&format!(
-                "{operation} arguments must be a JSON object, not {kind}. Nothing was deleted."
-            )))
-        }
-    }
-}
-
 /// Most events a dry run lists, so that it cannot flood the agent's context.
 const DRY_RUN_LISTED: usize = 50;
 /// Most events listed when a large delete is refused.
@@ -524,21 +438,28 @@ enum DeleteMode {
     Confirmed,
 }
 
-/// Read `dry_run` and `confirm`, or return the error to reply with. Only true
-/// and false are accepted: a dry run asked for as `"true"` must not delete.
-fn delete_mode(args: &Value) -> Result<DeleteMode, Value> {
-    let flag = |name: &str| match args.get(name) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(value)) => Ok(*value),
-        Some(_) => Err(tool_err(&format!(
-            "Argument '{name}' must be true or false. Nothing was deleted."
-        ))),
-    };
-    Ok(match (flag("dry_run")?, flag("confirm")?) {
-        (true, _) => DeleteMode::DryRun,
-        (false, false) => DeleteMode::Unconfirmed,
-        (false, true) => DeleteMode::Confirmed,
-    })
+fn delete_mode(args: &Arguments) -> DeleteMode {
+    match (args.flag("dry_run"), args.flag("confirm")) {
+        (Some(true), _) => DeleteMode::DryRun,
+        (_, Some(true)) => DeleteMode::Confirmed,
+        _ => DeleteMode::Unconfirmed,
+    }
+}
+
+/// The summary that stands for the events a call deletes, or the error to reply
+/// with. A dry run is how an agent sees what to summarize, so it needs none.
+fn summary_of_deleted(args: &Arguments, mode: DeleteMode) -> Result<&str, Value> {
+    match args.text("summary") {
+        Some(summary) if summary.trim().is_empty() => Err(tool_err(
+            "The summary must not be empty. Nothing was deleted.",
+        )),
+        Some(summary) => Ok(summary),
+        None if mode == DeleteMode::DryRun => Ok(""),
+        None => Err(tool_err(
+            "Missing required argument: summary. Nothing was deleted. \
+             To see the events first, pass dry_run: true.",
+        )),
+    }
 }
 
 /// The reply to give instead of deleting `ids` (ascending), or `None` to go
@@ -622,42 +543,49 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
     let default_params = json!({});
     let params = req.get("params").unwrap_or(&default_params);
     let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-    let default_args = json!({});
-    let args = params.get("arguments").unwrap_or(&default_args);
-
-    if !session.experimental && EXPERIMENTAL_TOOLS.contains(&name) {
+    let tools = build_tool_definitions(session.experimental, db.config.confirm_above);
+    let mut tools = tools.as_array().into_iter().flatten();
+    let Some(tool) = tools.find(|tool| tool["name"] == name) else {
         return tool_err(&format!("Unknown tool: {}", name));
+    };
+    // The user says "look at n3" about an internal note.
+    if name == "traz_show"
+        && let Some(given) = arguments::given(params)
+        && let Some(id) = given["id"].as_str()
+        && id.trim_start().starts_with(['n', 'N'])
+        && let Some(id) = parse_note_id(id)
+    {
+        return answer(notes::show(db, id, session).await);
     }
+    let args = match Arguments::check(tool, params) {
+        Ok(args) => args,
+        Err(e) => return tool_err(&format!("{e}{}", nothing_changed(name))),
+    };
+    let mut reply = call_tool(db, name, &args, session).await;
+    // First, because a filter that was ignored changes what the answer means.
+    if let Some(ignored) = args.ignored()
+        && let Some(Value::String(text)) = reply.pointer_mut("/content/0/text")
+    {
+        text.insert_str(0, &format!("Ignored: {ignored}\n\n"));
+    }
+    reply
+}
 
+async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) -> Value {
     match name {
         "traz_recent" => {
-            let limit = args
-                .get("limit")
-                .and_then(|l| l.as_u64())
-                .unwrap_or(10)
-                .min(100) as u32;
-            let format =
-                traz_core::OutputFormat::from_str_opt(args.get("format").and_then(|f| f.as_str()));
-            let max_tokens = args
-                .get("max_tokens")
-                .and_then(|m| m.as_u64())
-                .map(|m| m as usize);
-            let deduplicate = args
-                .get("deduplicate")
-                .and_then(|d| d.as_bool())
-                .unwrap_or(false);
-
+            let limit = args.number("limit").unwrap_or(10).clamp(1, 100) as u32;
             match db.get_recent_events(limit).await {
                 Ok(events) => {
-                    let mut budget = match max_tokens {
+                    let mut budget = match max_tokens(args) {
                         Some(n) => traz_core::TokenBudget::new(n),
                         None => traz_core::TokenBudget::unlimited(),
                     };
                     let output = traz_core::build_optimized_context(
                         events,
-                        format,
+                        output_format(args),
                         &mut budget,
-                        deduplicate,
+                        args.flag("deduplicate").unwrap_or(false),
                         Some("Recent Events"),
                     );
                     tool_ok(&output)
@@ -665,128 +593,32 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                 Err(e) => tool_err(&e.to_string()),
             }
         }
-        "traz_search" => {
-            let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("");
-            if query.is_empty() {
-                return tool_err("Missing required argument: query");
-            }
-            let query = truncate_on_char_boundary(query, 500);
-
-            let tool_filter = args.get("tool").and_then(|v| v.as_str());
-            let type_filter = args.get("type").and_then(|v| v.as_str());
-            let tag_filter = args.get("tag").and_then(|v| v.as_str());
-
-            let limit = args
-                .get("limit")
-                .and_then(|l| l.as_u64())
-                .unwrap_or(SEARCH_LIMIT)
-                .clamp(1, 100) as usize;
-            let format =
-                traz_core::OutputFormat::from_str_opt(args.get("format").and_then(|f| f.as_str()));
-            let max_tokens = args
-                .get("max_tokens")
-                .and_then(|m| m.as_u64())
-                .unwrap_or(SEARCH_MAX_TOKENS) as usize;
-
-            let search_branch = traz_integrations::git::get_current_branch_normalized()
-                .filter(|b| !b.trim().is_empty());
-            let branch_names_owned: Vec<String> = if let Some(ref bn) = search_branch {
-                db.get_ancestor_branches(bn)
-                    .await
-                    .unwrap_or_else(|_| vec!["main".to_string()])
-            } else {
-                Vec::new()
-            };
-            let branch_refs: Vec<&str> = branch_names_owned.iter().map(|s| s.as_str()).collect();
-
-            let filters = traz_db::SearchFilters {
-                tool: tool_filter,
-                event_type: type_filter,
-                tag: tag_filter,
-                since: None,
-                branch_names: if branch_refs.is_empty() {
-                    None
-                } else {
-                    Some(branch_refs)
-                },
-            };
-
-            // One more than asked for tells whether the limit hides any match.
-            match db.hybrid_search(query, &filters, limit as u32 + 1).await {
-                Ok(results) if results.is_empty() => {
-                    tool_ok(&format!("[search] No events found matching \"{}\"", query))
-                }
-                Ok(results) => {
-                    // Results are already ordered by RRF score. Raw RRF values (~0.01–0.03)
-                    // are not percentages, so only the order is kept.
-                    let header = if results.len() > limit {
-                        let advice = if limit < 100 {
-                            "raise limit"
-                        } else {
-                            "narrow the query"
-                        };
-                        format!("Search Results (best {limit}, more match: {advice})")
-                    } else {
-                        "Search Results (best match first)".to_string()
-                    };
-                    let events = results.into_iter().take(limit).map(|(event, _)| event);
-                    let output = traz_core::build_optimized_context(
-                        events.collect(),
-                        format,
-                        &mut traz_core::TokenBudget::new(max_tokens),
-                        false,
-                        Some(&header),
-                    );
-                    tool_ok(&output)
-                }
-                Err(e) => tool_err(&e.to_string()),
-            }
-        }
+        "traz_search" => answer(search::search(db, args).await),
         "traz_add" => {
-            let resolved = match session.resolve_tool(args.get("tool").and_then(|t| t.as_str())) {
+            let resolved = match session.resolve_tool(args.text("tool")) {
                 Ok(resolved) => resolved,
                 Err(e) => return tool_err(&e.to_string()),
             };
-            let event_type = args
-                .get("type")
-                .and_then(|t| t.as_str())
-                .unwrap_or("misc")
-                .to_string();
-            let title = args
-                .get("title")
-                .and_then(|t| t.as_str())
-                .unwrap_or("Untitled")
-                .to_string();
-            let summary = args
-                .get("summary")
-                .and_then(|s| s.as_str())
-                .map(|s| s.to_string());
-            let files = args.get("files").and_then(|f| f.as_array()).map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            });
-
-            let diff = args
-                .get("diff")
-                .and_then(|d| d.as_str())
-                .map(|s| s.to_string());
-
-            let agent_id = args
-                .get("agent_id")
-                .and_then(|a| a.as_str())
-                .map(|s| s.to_string());
+            // One name per type, so that a search for it finds all of them.
+            let given_type = args.text("type").unwrap_or_default();
+            let known_type = EVENT_TYPES
+                .into_iter()
+                .find(|known| search::same_name(known, given_type));
+            let event_type = known_type.unwrap_or(given_type).to_owned();
+            let title = args.text("title").unwrap_or_default().to_owned();
+            let summary = args.text("summary").map(str::to_owned);
+            let files = args.texts("files");
 
             let mut event = Event::new(resolved.tool, event_type, title, summary, files, None);
             if let Some(reported) = resolved.reported_tool {
                 // Keep the name the caller claimed when it differs from the client's own.
                 event = event.with_metadata(json!({ "reported_tool": reported }));
             }
-            if let Some(d) = diff {
-                event = event.with_diff(d);
+            if let Some(diff) = args.text("diff") {
+                event = event.with_diff(diff.to_owned());
             }
-            if let Some(a) = agent_id.filter(|s| !s.trim().is_empty()) {
-                event = event.with_agent(a);
+            if let Some(agent) = args.words("agent_id") {
+                event = event.with_agent(agent.to_owned());
             }
             let branch = traz_integrations::git::get_current_branch_normalized();
             if let Some(b) = branch {
@@ -796,6 +628,10 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
 
             match db.insert_event(&event).await {
+                Ok(id) if event.event_type != given_type => tool_ok(&format!(
+                    "Event created with ID {id} and the type {}",
+                    event.event_type
+                )),
                 Ok(id) => tool_ok(&format!("Event created with ID {}", id)),
                 Err(e) => tool_err(&e.to_string()),
             }
@@ -805,23 +641,7 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             Err(e) => tool_err(&e.to_string()),
         },
         "traz_context" => {
-            let limit = args
-                .get("limit")
-                .and_then(|l| l.as_u64())
-                .unwrap_or(10)
-                .min(100) as u32;
-            let query = args.get("query").and_then(|q| q.as_str());
-            let format =
-                traz_core::OutputFormat::from_str_opt(args.get("format").and_then(|f| f.as_str()));
-            let max_tokens = args
-                .get("max_tokens")
-                .and_then(|m| m.as_u64())
-                .map(|m| m as usize);
-            let deduplicate = args
-                .get("deduplicate")
-                .and_then(|d| d.as_bool())
-                .unwrap_or(false);
-
+            let limit = args.number("limit").unwrap_or(10).clamp(1, 100) as u32;
             // Outside a git repo, events are stored with a NULL branch, so don't
             // filter by branch at all (filtering to "main" would hide them).
             let branch_names: Vec<String> =
@@ -840,7 +660,14 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             };
 
             match db
-                .get_context_optimized(query, limit, format, max_tokens, deduplicate, branch_filter)
+                .get_context_optimized(
+                    args.text("query"),
+                    limit,
+                    output_format(args),
+                    max_tokens(args),
+                    args.flag("deduplicate").unwrap_or(false),
+                    branch_filter,
+                )
                 .await
             {
                 Ok(ctx) => tool_ok(&ctx),
@@ -871,119 +698,75 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             tool_ok(&summary)
         }
         "traz_delete" => {
-            if let Some(err) = reject_unexpected_arguments(params, DELETE_ARGUMENTS, name) {
-                return err;
-            }
-            if let Some(id) = args.get("id").and_then(|i| i.as_i64()) {
-                match db.delete_event(id).await {
-                    Ok(true) => tool_ok(&format!("Event #{} deleted.", id)),
-                    Ok(false) => tool_err(&format!("Event #{} not found.", id)),
-                    Err(e) => tool_err(&e.to_string()),
-                }
-            } else {
-                tool_err("Missing required argument: id")
+            let id = args.number("id").unwrap_or_default();
+            match db.delete_event(id).await {
+                Ok(true) => tool_ok(&format!("Event #{} deleted.", id)),
+                Ok(false) => tool_err(&format!("Event #{} not found.", id)),
+                Err(e) => tool_err(&e.to_string()),
             }
         }
         "traz_compress" => {
-            if let Some(err) = reject_unexpected_arguments(params, COMPRESS_ARGUMENTS, name) {
-                return err;
-            }
-            let mode = match delete_mode(args) {
-                Ok(mode) => mode,
-                Err(err) => return err,
+            let mode = delete_mode(args);
+            // The schema allows no other days than the database does.
+            let days = args.number("days").unwrap_or_default();
+            let days = u32::try_from(days).unwrap_or(u32::MAX);
+            let summary = match summary_of_deleted(args, mode) {
+                Ok(summary) => summary,
+                Err(reply) => return reply,
             };
-            // Saturate rather than wrap: `as u32` would turn 2^32 + 1 into 1
-            // and compress nearly everything. Too large is then refused.
-            let days = args
-                .get("days")
-                .and_then(|d| d.as_u64())
-                .map(|d| u32::try_from(d).unwrap_or(u32::MAX));
-            let summary = args.get("summary").and_then(|s| s.as_str());
-            if let Some(summary) = summary
+            if !summary.is_empty()
                 && let Err(e) = traz_db::check_compress_summary(summary)
             {
                 return tool_err(&e.to_string());
             }
-            // A dry run is how an agent sees what to summarize, so it needs no
-            // summary.
-            let summary = summary.or((mode == DeleteMode::DryRun).then_some(""));
 
-            if let (Some(d), Some(s)) = (days, summary) {
-                let result = if mode == DeleteMode::Confirmed {
-                    db.compress_events(d, s).await
-                } else {
-                    let preview = match db.preview_compress(d).await {
-                        Ok(preview) => preview,
-                        Err(e) => return tool_err(&e.to_string()),
-                    };
-                    let which = format!("older than {d} days, on every branch and from every tool");
-                    if let Some(reply) =
-                        hold_back(db, name, mode, preview.event_ids(), &which).await
-                    {
-                        return reply;
-                    }
-                    db.compress_previewed(&preview, Some(s)).await
+            let result = if mode == DeleteMode::Confirmed {
+                db.compress_events(days, summary).await
+            } else {
+                let preview = match db.preview_compress(days).await {
+                    Ok(preview) => preview,
+                    Err(e) => return tool_err(&e.to_string()),
                 };
-                match result {
-                    Ok(outcome) => match outcome.epoch_event_id {
-                        Some(epoch) => tool_ok(&format!(
-                            "Compressed {} events older than {} days into new Epoch event #{}. {}",
-                            outcome.compressed_events,
-                            d,
-                            epoch,
-                            if outcome.backup.is_some() {
-                                "A backup was taken first."
-                            } else {
-                                "Automatic backups are off, so no backup was taken."
-                            }
-                        )),
-                        None => tool_ok(&format!(
-                            "No events older than {} days found. Nothing was compressed.",
-                            d
-                        )),
-                    },
-                    Err(e) => tool_err(&e.to_string()),
+                let which = format!("older than {days} days, on every branch and from every tool");
+                if let Some(reply) = hold_back(db, name, mode, preview.event_ids(), &which).await {
+                    return reply;
                 }
-            } else if args.get("days").is_some_and(|d| !d.is_u64()) {
-                tool_err(&format!(
-                    "days must be a whole number of days from 0 to {}",
-                    traz_db::MAX_COMPRESS_DAYS
-                ))
-            } else {
-                tool_err("Missing required arguments: days, summary")
+                db.compress_previewed(&preview, Some(summary)).await
+            };
+            match result {
+                Ok(outcome) => match outcome.epoch_event_id {
+                    Some(epoch) => tool_ok(&format!(
+                        "Compressed {} events older than {} days into new Epoch event #{}. {}",
+                        outcome.compressed_events,
+                        days,
+                        epoch,
+                        if outcome.backup.is_some() {
+                            "A backup was taken first."
+                        } else {
+                            "Automatic backups are off, so no backup was taken."
+                        }
+                    )),
+                    None => tool_ok(&format!(
+                        "No events older than {} days found. Nothing was compressed.",
+                        days
+                    )),
+                },
+                Err(e) => tool_err(&e.to_string()),
             }
         }
-        "traz_notes" | "traz_save_note" => answer(notes::call(db, name, params, session).await),
+        "traz_notes" | "traz_save_note" => answer(notes::call(db, name, args, session).await),
         "traz_show" => {
-            // The user says "look at n3" about an internal note.
-            if let Some(id) = args.get("id").and_then(Value::as_str)
-                && id.trim_start().starts_with(['n', 'N'])
-                && let Some(id) = parse_note_id(id)
-            {
-                return answer(notes::show(db, id, session).await);
-            }
-            if let Some(id_val) = args.get("id") {
-                if let Some(id) = id_val.as_i64() {
-                    match db.get_event(id).await {
-                        Ok(Some(event)) => answer(show::event(event)),
-                        Ok(None) => tool_err(&format!("Event {} not found.", id)),
-                        Err(e) => tool_err(&e.to_string()),
-                    }
-                } else {
-                    tool_err("Argument 'id' must be an integer.")
-                }
-            } else {
-                tool_err("Missing required argument: id")
+            let id = args.number("id").unwrap_or_default();
+            match db.get_event(id).await {
+                Ok(Some(event)) => answer(show::event(event)),
+                Ok(None) => tool_err(&format!("Event {} not found.", id)),
+                Err(e) => tool_err(&e.to_string()),
             }
         }
-        "traz_diff" => answer(show::diff(db, params).await),
+        "traz_diff" => answer(show::diff(db, args).await),
         "traz_checkpoint" => {
-            let summary = args
-                .get("summary")
-                .and_then(|s| s.as_str())
-                .unwrap_or("No summary provided.");
-
-            let owner = session.owner(args.get("agent_id").and_then(|a| a.as_str()));
+            let summary = args.text("summary").unwrap_or_default();
+            let owner = session.owner(args.text("agent_id"));
 
             let branch = traz_integrations::git::get_current_branch_normalized();
             match db
@@ -995,13 +778,7 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
         }
         "traz_rollback" => {
-            if let Some(err) = reject_unexpected_arguments(params, ROLLBACK_ARGUMENTS, name) {
-                return err;
-            }
-            let mode = match delete_mode(args) {
-                Ok(mode) => mode,
-                Err(err) => return err,
-            };
+            let mode = delete_mode(args);
             // A rollback deletes memory, so it is scoped to this client's own
             // events and needs a trustworthy client identity.
             let tool = match session.destructive_scope_tool() {
@@ -1011,21 +788,15 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             if let Some(err) = reject_foreign_tool_args(args, tool, "traz_rollback", "rollback") {
                 return err;
             }
-            // A mistyped agent_id must not silently fall back to rolling
-            // back the main agent.
-            let agent_id = match args.get("agent_id") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(a)) if a.trim().is_empty() => {
-                    return tool_err(
-                        "Argument 'agent_id' must not be empty; omit it to roll back the main \
-                         agent. Nothing was deleted.",
-                    );
-                }
-                Some(Value::String(a)) => Some(a.as_str()),
-                Some(_) => {
-                    return tool_err("Argument 'agent_id' must be a string. Nothing was deleted.");
-                }
-            };
+            // An empty agent_id must not silently fall back to rolling back the
+            // main agent.
+            let agent_id = args.text("agent_id");
+            if agent_id.is_some_and(|agent| agent.trim().is_empty()) {
+                return tool_err(
+                    "Argument 'agent_id' must not be empty; omit it to roll back the main agent. \
+                     Nothing was deleted.",
+                );
+            }
 
             let owner = traz_core::EventOwner::new(tool).with_agent(agent_id.map(str::to_owned));
             let branch = match traz_integrations::git::branch_for_deletion() {
@@ -1063,26 +834,17 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
         }
         "traz_rollup" => {
-            if let Some(err) = reject_unexpected_arguments(params, ROLLUP_ARGUMENTS, name) {
-                return err;
-            }
-            let mode = match delete_mode(args) {
-                Ok(mode) => mode,
-                Err(err) => return err,
+            let mode = delete_mode(args);
+            let agent_id = args.text("agent_id").unwrap_or_default();
+            let summary = match summary_of_deleted(args, mode) {
+                Ok(summary) => summary,
+                Err(reply) => return reply,
             };
-            let summary = args.get("summary").and_then(|s| s.as_str());
-            if let Some(summary) = summary
+            if !summary.is_empty()
                 && let Err(e) = traz_db::check_rollup_summary(summary)
             {
                 return tool_err(&e.to_string());
             }
-            // A dry run writes no summary, so it needs none.
-            let (Some(agent_id), Some(summary)) = (
-                args.get("agent_id").and_then(|s| s.as_str()),
-                summary.or((mode == DeleteMode::DryRun).then_some("")),
-            ) else {
-                return tool_err("Missing required arguments: agent_id, summary");
-            };
 
             // A rollup deletes memory, so it is scoped to this client's own
             // subagents and needs a trustworthy client identity.
@@ -1126,13 +888,7 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             }
         }
         "traz_recap" => {
-            let hours = args
-                .get("hours")
-                .and_then(|h| h.as_u64())
-                .unwrap_or(24)
-                .min(168) as i64;
-            let format =
-                traz_core::OutputFormat::from_str_opt(args.get("format").and_then(|f| f.as_str()));
+            let hours = args.number("hours").unwrap_or(24).clamp(1, 168);
 
             let since = chrono::Utc::now()
                 - chrono::Duration::try_hours(hours).unwrap_or(chrono::Duration::zero());
@@ -1149,8 +905,9 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                     let mut output =
                         format!("Recap — Last {} hours ({} events)\n", hours, events.len());
                     output.push_str("─────────────────────────────────────\n");
-                    match format {
-                        traz_core::OutputFormat::Dense | traz_core::OutputFormat::Toon => {
+                    match output_format(args) {
+                        format @ (traz_core::OutputFormat::Dense
+                        | traz_core::OutputFormat::Toon) => {
                             let mut budget = traz_core::TokenBudget::unlimited();
                             let dense = traz_core::build_optimized_context(
                                 events,
@@ -1187,9 +944,17 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
     }
 }
 
+pub(crate) fn output_format(args: &Arguments) -> traz_core::OutputFormat {
+    traz_core::OutputFormat::from_str_opt(args.text("format"))
+}
+
+fn max_tokens(args: &Arguments) -> Option<usize> {
+    usize::try_from(args.number("max_tokens")?).ok()
+}
+
 /// Truncate `s` to at most `max_bytes`, backing off to a UTF-8 char boundary
 /// so multi-byte characters (emoji, CJK, em-dashes) never cause a panic.
-fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> &str {
+pub(crate) fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -1293,14 +1058,27 @@ mod tests {
         assert_eq!(message, "There is no internal note n2");
 
         // "Show me n1" can end up at traz_show, whose IDs are events otherwise.
-        let (failed, note) = call("traz_show", json!({ "id": "n1" })).await;
-        assert!(!failed && note.starts_with("n1 Try Redis\n"), "{note}");
+        for arguments in [json!({ "id": "n1" }), json!("{\"id\": \"n1\"}")] {
+            let (failed, note) = call("traz_show", arguments).await;
+            assert!(!failed && note.starts_with("n1 Try Redis\n"), "{note}");
+        }
         let (failed, message) = call("traz_show", json!({ "id": 1 })).await;
         assert!(failed);
         assert_eq!(message, "Event 1 not found.");
 
         let (_, stats) = call("traz_stats", json!({})).await;
         assert!(stats.contains("Internal Notes: 1 open, 0 done"), "{stats}");
+
+        // An agent that fills in every argument, for a new note and for the list.
+        let new = json!({
+            "id": "", "title": "Try Kafka", "text": "", "append": "", "done": "", "pinned": ""
+        });
+        let (failed, saved) = call("traz_save_note", new).await;
+        assert!(!failed, "{saved}");
+        assert!(saved.starts_with("Internal note n2 is saved"), "{saved}");
+        let blank = json!({ "id": "", "query": "", "state": "" });
+        let (_, notes) = call("traz_notes", blank).await;
+        assert!(notes.starts_with("2 open notes:"), "{notes}");
         cleanup_test_env(test_dir);
     }
 
@@ -1450,8 +1228,10 @@ mod tests {
         );
 
         // A limit of 0 must not claim that nothing matches.
-        let text = search_text(&db, json!({ "query": "parser", "limit": 0 })).await;
-        assert_eq!(text.matches("### #").count(), 1, "{text}");
+        let nothing = call("traz_search", json!({ "query": "parser", "limit": 0 }));
+        let res = handle_tool_call(&db, &nothing, &McpSession::new(false, None)).await;
+        assert!(is_error(&res), "{res}");
+        assert!(self::text(&res).contains("from 1 up, not 0."), "{res}");
 
         for format in ["markdown", "dense", "toon"] {
             for max_tokens in [30, 60, 120] {
@@ -2145,9 +1925,13 @@ mod tests {
             (
                 "traz_rollback",
                 json!({ "agentId": "planner" }),
-                "'agentId'",
+                "no argument \"agentId\". It takes: agent_id, confirm, dry_run.",
             ),
-            ("traz_rollback", json!({ "agent": "planner" }), "'agent'"),
+            (
+                "traz_rollback",
+                json!({ "agent": "planner" }),
+                "no argument \"agent\"",
+            ),
             (
                 "traz_rollback",
                 json!({ "agent_id": "" }),
@@ -2159,16 +1943,24 @@ mod tests {
                 "must not be empty",
             ),
             // A non-object container would otherwise read as "no arguments".
-            ("traz_rollback", json!(["planner"]), "not an array"),
-            ("traz_rollback", json!("planner"), "not a string"),
-            ("traz_rollback", json!(1), "not a number"),
-            ("traz_rollback", json!(true), "not a boolean"),
+            (
+                "traz_rollback",
+                json!(["planner"]),
+                "must be a JSON object, not [\"planner\"]",
+            ),
+            ("traz_rollback", json!("planner"), "must be a JSON object"),
+            ("traz_rollback", json!(1), "must be a JSON object"),
+            ("traz_rollback", json!(true), "must be a JSON object"),
             (
                 "traz_rollup",
                 json!({ "agent_id": "planner", "summary": "s", "agentID": "x" }),
-                "'agentID'",
+                "no argument \"agentID\"",
             ),
-            ("traz_rollup", json!(["planner", "s"]), "not an array"),
+            (
+                "traz_rollup",
+                json!(["planner", "s"]),
+                "must be a JSON object",
+            ),
         ] {
             let res = handle_tool_call(&db, &raw(name, arguments.clone()), &claude).await;
             assert!(is_error(&res), "{name} {arguments}: {res}");
@@ -2450,17 +2242,13 @@ mod tests {
         let before = all_titles(&db).await;
         for (name, arguments) in &calls {
             for (extra, expect) in [
-                (
-                    json!({ "dry_run": "true" }),
-                    "'dry_run' must be true or false",
-                ),
-                (json!({ "dry_run": 1 }), "'dry_run' must be true or false"),
-                (
-                    json!({ "confirm": "yes" }),
-                    "'confirm' must be true or false",
-                ),
-                (json!({ "dryRun": true }), "'dryRun'"),
-                (json!({ "dry-run": true }), "'dry-run'"),
+                (json!({ "dry_run": "yes" }), "must be true or false, not"),
+                (json!({ "dry_run": 1 }), "must be true or false, not 1."),
+                (json!({ "dry_run": "" }), "must be true or false, not"),
+                (json!({ "confirm": " " }), "must be true or false, not"),
+                (json!({ "confirm": "yes" }), "must be true or false, not"),
+                (json!({ "dryRun": true }), "no argument \"dryRun\""),
+                (json!({ "dry-run": true }), "no argument \"dry-run\""),
             ] {
                 let arguments = with(arguments, extra.clone());
                 let res = handle_tool_call(&db, &call(name, arguments), &session).await;
@@ -2468,6 +2256,11 @@ mod tests {
                 assert!(text(&res).contains(expect), "{name} {extra}: {res}");
                 assert!(text(&res).contains("Nothing was deleted"), "{res}");
             }
+            // Some clients send every value as text.
+            let as_text = with(arguments, json!({ "dry_run": "true", "confirm": "true" }));
+            let res = handle_tool_call(&db, &call(name, as_text), &session).await;
+            assert!(!is_error(&res), "{name}: {res}");
+            assert!(text(&res).contains("would delete 1 event"), "{res}");
         }
         // traz_delete has no dry run, and must not delete when asked for one.
         let id = db.get_last_event_id().await.unwrap().unwrap();
@@ -2803,6 +2596,227 @@ mod tests {
         let res_diff = handle_tool_call(&db, &bad_diff, &McpSession::new(false, None)).await;
         assert_eq!(res_diff["isError"], true);
 
+        cleanup_test_env(test_dir);
+    }
+
+    /// Tools that change nothing, and answer in spite of an unknown argument.
+    const READING_TOOLS: [&str; 9] = [
+        "traz_recent",
+        "traz_search",
+        "traz_context",
+        "traz_stats",
+        "traz_recap",
+        "traz_show",
+        "traz_diff",
+        "traz_notes",
+        "traz_timeline",
+    ];
+
+    /// Whatever a wrong argument means, every tool says so, and does nothing if
+    /// it would save or delete something.
+    #[tokio::test]
+    async fn every_tool_says_what_is_wrong_with_its_arguments() {
+        let (db, test_dir) = setup_test_env("wrong_arguments").await;
+        let session = experimental_session("claude-code");
+        add_checkpoint(&db, &session, "cp", None).await;
+        add_note(&db, &session, "a note", None).await;
+        let before = all_titles(&db).await;
+
+        let tools = build_tool_definitions(true, 20);
+        for tool in tools.as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let ask = async |arguments: Value| {
+                let res = handle_tool_call(&db, &call(name, arguments), &session).await;
+                (is_error(&res), text(&res).to_owned())
+            };
+            let nothing = nothing_changed(name);
+            assert_eq!(nothing.is_empty(), READING_TOOLS.contains(&name), "{name}");
+
+            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+            let required = tool["inputSchema"]["required"].as_array();
+            let needs_none = required.is_none_or(Vec::is_empty);
+            let (failed, message) = ask(json!({ "wrong": 1 })).await;
+            assert_eq!(failed, !(nothing.is_empty() && needs_none), "{message}");
+            let mut start = format!("{name} has no argument \"wrong\". It takes: ");
+            if properties.is_empty() {
+                assert!(!message.contains("wrong"), "{message}");
+            } else {
+                if !failed {
+                    start.insert_str(0, "Ignored: ");
+                }
+                assert!(message.starts_with(&start), "{message}");
+                assert!(message.ends_with(nothing), "{message}");
+            }
+
+            for (argument, property) in properties {
+                // No type is written in a way that the check does not know.
+                let kind = property["type"].as_str().unwrap();
+                assert!(
+                    ["string", "integer", "boolean", "array"].contains(&kind),
+                    "{name} {argument}: {kind}"
+                );
+                let (failed, message) = ask(json!({ argument: { "a": 1 } })).await;
+                assert!(failed, "{name}: {message}");
+                let start = format!("Argument '{argument}' of {name} must be ");
+                assert!(message.starts_with(&start), "{message}");
+                assert!(message.ends_with(nothing), "{message}");
+            }
+            for argument in required.into_iter().flatten() {
+                let mut others = json!({});
+                for (other, property) in properties {
+                    if other != argument {
+                        others[other] = match property["type"].as_str() {
+                            Some("integer") => json!(5),
+                            Some("boolean") => json!(true),
+                            Some("array") => json!([]),
+                            _ => property["enum"].get(0).cloned().unwrap_or(json!("x")),
+                        };
+                    }
+                }
+                let (failed, message) = ask(others).await;
+                let argument = argument.as_str().unwrap();
+                let start = format!("Missing required argument: {argument} (");
+                assert!(failed && message.starts_with(&start), "{name}: {message}");
+                assert!(message.ends_with(nothing), "{message}");
+            }
+        }
+        assert_eq!(all_titles(&db).await, before);
+        assert!(db.notes().await.unwrap().is_empty());
+
+        // The instructions ask for this format, whether a tool has one or not.
+        for name in ["traz_stats", "traz_recent", "traz_notes", "traz_recap"] {
+            let dense = call(name, json!({ "format": "dense" }));
+            let res = handle_tool_call(&db, &dense, &session).await;
+            assert!(!is_error(&res), "{name}: {res}");
+        }
+        let json_format = call("traz_recent", json!({ "format": "json" }));
+        let res = handle_tool_call(&db, &json_format, &session).await;
+        assert_eq!(
+            text(&res),
+            "Argument 'format' of traz_recent must be one of \"markdown\", \"dense\", \"toon\", \
+             not \"json\"."
+        );
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn an_event_is_saved_whole_or_not_at_all() {
+        let (db, test_dir) = setup_test_env("add_arguments").await;
+        let session = initialized_session("claude-code");
+        let add = async |arguments: Value| {
+            let res = handle_tool_call(&db, &call("traz_add", arguments), &session).await;
+            (is_error(&res), text(&res).to_owned())
+        };
+        for (arguments, message) in [
+            (
+                json!({ "event_type": "bug_fix", "title": "a" }),
+                "traz_add has no argument \"event_type\". It takes: agent_id, diff, files, \
+                 summary, title, tool, type. Nothing was saved.",
+            ),
+            (
+                json!({ "type": "bug_fix", "title": "a", "files": "src/a.rs" }),
+                "Argument 'files' of traz_add must be a list such as [\"src/a.rs\", \
+                 \"src/b.rs\"], not \"src/a.rs\". Nothing was saved.",
+            ),
+        ] {
+            assert_eq!(add(arguments).await, (true, message.to_owned()));
+        }
+        assert!(db.get_all_events().await.unwrap().is_empty());
+
+        // A list sent as text used to be lost.
+        let (failed, message) = add(json!({
+            "type": "Bugfix", "title": "a", "files": "[\"src/a.rs\", \"b.rs\"]"
+        }))
+        .await;
+        assert!(!failed, "{message}");
+        let event = db.get_all_events().await.unwrap().remove(0);
+        assert_eq!(event.files.unwrap(), ["src/a.rs", "b.rs"]);
+        assert_eq!(event.event_type, "bug_fix");
+        let id = event.id.unwrap();
+        assert_eq!(
+            message,
+            format!("Event created with ID {id} and the type bug_fix")
+        );
+        // Other types are kept as they are.
+        let (_, message) = add(json!({ "type": "Design review", "title": "b" })).await;
+        assert_eq!(message, format!("Event created with ID {}", id + 1));
+        let event = db.get_event(id + 1).await.unwrap().unwrap();
+        assert_eq!(event.event_type, "Design review");
+
+        // Gemini CLI and Antigravity add arguments of their own to every call.
+        let (failed, message) = add(json!({
+            "type": "decision", "title": "c", "files": "", "wait_for_previous": true,
+            "toolAction": "Saving", "toolSummary": "a decision"
+        }))
+        .await;
+        assert!(!failed, "{message}");
+        assert_eq!(message, format!("Event created with ID {}", id + 2));
+        assert_eq!(db.get_event(id + 2).await.unwrap().unwrap().files, None);
+
+        // An event's ID works as it is written in traz's own answers.
+        for id in [json!(id), json!(format!("#{id}")), json!(id.to_string())] {
+            let show = call("traz_show", json!({ "id": id }));
+            let res = handle_tool_call(&db, &show, &session).await;
+            assert!(text(&res).contains("src/a.rs"), "{res}");
+        }
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn a_search_filter_without_events_names_the_ones_there_are() {
+        let (db, test_dir) = setup_test_env("search_filters").await;
+        let ask = async |filter: Value| {
+            let mut arguments = filter;
+            arguments["query"] = json!("parser");
+            search_text(&db, arguments).await
+        };
+        // There is nothing to name yet.
+        let text = ask(json!({ "type": "bugfix", "tag": "x" })).await;
+        assert_eq!(
+            text,
+            "[search] No events found matching \"parser\" with the type \"bugfix\" and with \
+             the tag \"x\""
+        );
+
+        for (tool, kind, title) in [
+            ("git", "commit", "Parser commit"),
+            ("git", "commit", "Parser again"),
+            ("claude-code", "bug_fix", "Parser fix"),
+            // Saved before traz_add knew that this is a bug_fix.
+            ("claude-code", "bugfix", "Parser hotfix"),
+        ] {
+            let [tool, kind, title] = [tool, kind, title].map(String::from);
+            let event = Event::new(tool, kind, title, None, None, None);
+            db.insert_event(&event).await.unwrap();
+        }
+        for filter in [
+            json!({ "type": "bug_fix" }),
+            json!({ "type": "bugfix" }),
+            json!({ "type": "Bug-Fix", "tool": "Claude Code" }),
+        ] {
+            let text = ask(filter).await;
+            assert!(text.contains("Parser fix"), "{text}");
+            assert!(text.contains("Parser hotfix"), "{text}");
+            assert!(!text.contains("Parser commit"), "{text}");
+        }
+        assert!(ask(json!({ "type": " " })).await.contains("Parser commit"));
+        assert_eq!(
+            ask(json!({ "type": "fix" })).await,
+            "This memory has no events of the type \"fix\". Its types: commit (2), bug_fix (1), \
+             bugfix (1)."
+        );
+        assert_eq!(
+            ask(json!({ "tool": "cursor" })).await,
+            "This memory has no events from the tool \"cursor\". Its tools: claude-code (2), \
+             git (2)."
+        );
+        assert_eq!(
+            ask(json!({ "type": "commit", "tool": "claude-code" })).await,
+            "[search] No events found matching \"parser\" with the type \"commit\" and with \
+             the tool \"claude-code\""
+        );
         cleanup_test_env(test_dir);
     }
 
