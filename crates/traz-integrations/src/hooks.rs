@@ -1748,6 +1748,12 @@ mod tests {
         }
     }
 
+    /// Wait until a file that changes now gets a later time than all before. On
+    /// Windows, that clock has steps of 16 ms.
+    async fn later() {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
     #[tokio::test]
     async fn an_open_turn_shows_what_claude_is_doing() {
         let (mut db, dir) = saving_db().await;
@@ -1773,6 +1779,7 @@ mod tests {
 
             write_transcript(&db, "user", "[Request interrupted by user]");
             assert!(!only().is_working, "the user stopped it");
+            later().await;
             ask(&db, "And the logout").await;
             assert!(only().is_working, "that was before this prompt");
 
@@ -1784,7 +1791,8 @@ mod tests {
         edit(&db, "/repo/logout.rs").await;
         let turn = only();
         assert_eq!((turn.title, turn.is_working), (None, true));
-        // …and work in another chat is a turn of its own.
+        // …and work in another chat is a turn of its own, here the latest.
+        later().await;
         let other = serde_json::json!({ "prompt": "Is Redis up?" });
         handle_hook(&db, "claude", "session-init", &claude("t", other))
             .await
