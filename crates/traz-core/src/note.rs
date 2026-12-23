@@ -226,7 +226,8 @@ fn clean(text: &str) -> String {
     sanitize_text(&text).into_owned()
 }
 
-pub(crate) fn one_line(text: &str) -> String {
+/// `text` on one line, without runs of blanks.
+pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

@@ -64,6 +64,8 @@ Anything that deletes events first copies the database to `.traz/backups/` (the 
 
 Every event, note and prompt passes through `traz_core::redact` when it is written and when it is read: recognisable secrets are replaced with `[REDACTED]`, diffs of secrets files are dropped, and terminal control characters are removed. Doing it on write covers every source (CLI, MCP, hooks, git capture, REST, import); doing it on read covers events stored before it existed.
 
+`traz scrub` (from v0.1.2) stores those the way they are shown. SQLite only marks replaced text as free, and the search index keeps words of deleted events for a while, so changing the rows is not enough. After that, in the same transaction, the index is rebuilt; then the whole file is written anew (`VACUUM`) and the `-wal` file beside it is emptied. Each backup and safety copy is cleaned in a copy of its own, which is checked before it takes the place of the old file, so an error or a power cut leaves the old one as it was.
+
 ## Search
 
 `traz search` and `traz_search` combine two lists:

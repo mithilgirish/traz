@@ -24,6 +24,7 @@ mod tests {
                 confirm_above: traz_core::config::DEFAULT_CONFIRM_ABOVE,
                 safety_copies: 0,
                 save_prompts: None,
+                secret_patterns: Vec::new(),
                 git_hooks: true,
                 cuby_name: None,
                 cuby_color: None,

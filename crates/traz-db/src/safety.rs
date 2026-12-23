@@ -75,9 +75,12 @@ impl Db {
     /// The folder for this memory's safety copies. `None` if it has none,
     /// because it is not a project's or they are turned off.
     pub fn safety_dir(&self) -> Option<PathBuf> {
-        if self.config.safety_copies == 0 {
-            return None;
-        }
+        self.safety_folder()
+            .filter(|_| self.config.safety_copies > 0)
+    }
+
+    /// The same if they are turned off: older ones can still be there.
+    pub(crate) fn safety_folder(&self) -> Option<PathBuf> {
         folder_of(&project_of(self.path())?, &self.config)
     }
 

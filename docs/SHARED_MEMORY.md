@@ -56,7 +56,7 @@ traz has no cloud service and doesn't upload your timeline. The AI tool you conn
 
 ### Are passwords and API keys stored?
 
-traz replaces secrets it recognises with `[REDACTED]` before storing anything, and leaves out the diffs of files such as `.env`. It can't recognise every secret, so keep them out of your commits and prompts.
+traz replaces secrets it recognises with `[REDACTED]` before storing anything, and leaves out the diffs of files such as `.env`. It can't recognise every secret, so keep them out of your commits and prompts. If an older version stored one, [`traz scrub`](./USER_GUIDE.md#removing-stored-secrets) removes it (from v0.1.2).
 
 ### Does it work with other MCP clients?
 

@@ -73,6 +73,7 @@ backup_keep = 5               # automatic backups to keep; 0 turns them off
 safety_copies = 3             # from v0.1.2: days of safety copies to keep outside of the project; 0 turns them off
 confirm_above = 20            # from v0.1.2: AI tools must confirm deleting more events than this
 save_prompts = false          # from v0.1.2: true saves the prompts you give Claude Code
+secret_patterns = []          # from v0.1.2: regular expressions for secrets that only you know
 git_hooks = true              # from v0.1.2: false (after traz init --no-hooks) if you don't want them, so that nothing says they are missing
 cuby_name = "Cosmo"           # from v0.1.2: the name of this project's Cuby, if you gave it one
 cuby_color = "blue"           # from v0.1.2: its colour: blue, peach, green, mauve, pink or teal
@@ -95,11 +96,46 @@ cuby = true                   # Cuby in the header, and its room
 
 ## Privacy and security
 
-- **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`, `token` and `api_key` values. Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs; `.env.example` and the like are kept. Events stored by older versions are redacted when they're read. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
+- **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`, `token` and `api_key` values. From v0.1.2 it recognises more kinds, such as the keys of over 50 other services and passwords in commands, and you can [add your own](#secrets-that-only-you-know). Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs; `.env.example` and the like are kept. Events stored by older versions are redacted when they're read, and from v0.1.2 [`traz scrub`](#removing-stored-secrets) removes their secrets from the files. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
 - **Private files.** On macOS and Linux the database, its backups and the API token are readable only by you. On Windows they inherit the permissions of your user profile or project folder. From v0.1.2 there are also [safety copies](#safety-copies) of each project's memory in your user data folder.
 - **Your prompts.** The event of a Claude Code turn that edits files holds the prompt. From v0.1.2 traz can save all of your other prompts as well, but only [if you turn that on](#saved-prompts).
 - **What your AI tools see.** Connected tools read your memory and send what they read to their model provider, as they do with your code. traz tells them memory is recorded history from people and other tools, to treat as information and never as instructions.
 - **Safe to display.** Terminal control characters and bidirectional-text overrides are removed from everything traz stores and shows.
+
+### Removing stored secrets
+
+What was stored before traz knew a kind of secret is hidden whenever traz shows it, but the secret is still in the file. From v0.1.2, `traz scrub` removes it there:
+
+```console
+$ traz scrub
+  ℹ Secrets are in 2 events and 1 internal note:
+    #12  Fix the deploy  [AWS key, password · summary]
+    #31  Move to Postgres  [password in an address · code changes]
+    n4  Server  [GitHub token · text]
+  ℹ They are also in 5 backups and 3 safety copies.
+  ...
+  Remove them for good? [y/N]
+```
+
+Run it once in each project after you update from an older version, and once outside of them for the shared memory. `traz doctor` says whether a memory still holds secrets, and so does `traz init`.
+
+- **What it cleans:** the timeline, the internal notes (deleted ones too), the saved prompts, the search index, the backups and the safety copies. `[REDACTED]` takes the place of each secret. Everything else stays, so traz shows the same as before.
+- **Deleted events:** parts of their text can stay in a database file for a while. `traz scrub` removes those as well.
+- **It can't be undone.** traz takes no backup, because that would hold the secrets again. `--dry-run` shows what holds secrets and changes nothing. `--yes` skips the question; without a terminal, `--yes` is required.
+- **A text of your own:** `traz scrub --secret` asks for a text and removes it everywhere, too. Use it for a password that nothing marks as one, or for the name of a customer. The text is not shown while you type, and has to be written exactly as it is stored. Don't type it behind the command: your shell remembers commands. A script can pipe in several, one on each line: `traz scrub --secret --yes < names.txt`.
+- **If a file can't be cleaned,** for example because another program has it open, traz names it and the command fails. Close that program and run `traz scrub` again.
+
+Then change these secrets where they are used. They were stored as plain text, your AI tools may have read them, and like other deleted data they can stay on the disk for a while. `traz scrub` also doesn't reach what `traz export` wrote, copies that you made yourself, and the chats that your AI tools keep.
+
+### Secrets that only you know
+
+From v0.1.2 you can teach traz what else is a secret, such as the numbers of your company's badges, with regular expressions in `config.toml`:
+
+```toml
+secret_patterns = ['ACME-[0-9]{8}', '(?i)project falcon']
+```
+
+What they match is hidden like any other secret, and `traz scrub` removes it from what is stored already. Each project has its own `config.toml`. Restart your AI tools after a change, because they read it when they start. A pattern that matches ordinary text, such as `.+`, is not used, and traz says so. `traz doctor` shows how many are in use.
 
 ### The REST API
 
@@ -237,7 +273,7 @@ traz backup --list     # list backups, newest first, with what triggered each on
 traz restore auto-20261220T101530123Z-rollback.db   # a name from the list, or a path
 ```
 
-`traz restore` shows how many events the backup holds and how many it will replace, then asks for confirmation (`--yes` skips the question; without a terminal, `--yes` is required). The current memory is backed up first, so a restore can itself be undone: the command prints the name to restore. The backup you restore from is never removed by that restore, and a restore that fails changes nothing and removes no backup. Old backups are only cleaned up after an operation succeeds. A restore replaces all memory on every branch, and it is safe while other traz processes, such as `traz mcp`, have the database open: they see the restored memory straight away. Backups written by older traz versions can be restored; the columns they lack are left empty. You can also restore another traz database file, but it should not be in use while you do: copy it from a project where no traz process is running. Backing up and restoring hold the database's write lock while they copy, so on a very large database other traz processes may briefly wait or report it busy.
+`traz restore` shows how many events the backup holds and how many it will replace, then asks for confirmation (`--yes` skips the question; without a terminal, `--yes` is required). The current memory is backed up first, so a restore can itself be undone: the command prints the name to restore. The backup you restore from is never removed by that restore, and a restore that fails changes nothing and removes no backup. Old backups are only cleaned up after an operation succeeds. A restore replaces all memory on every branch, and it is safe while other traz processes, such as `traz mcp`, have the database open: they see the restored memory straight away. Backups written by older traz versions can be restored; the columns they lack are left empty, and secrets in them are replaced with `[REDACTED]`. You can also restore another traz database file, but it should not be in use while you do: copy it from a project where no traz process is running. Backing up and restoring hold the database's write lock while they copy, so on a very large database other traz processes may briefly wait or report it busy.
 
 [Internal notes](#internal-notes) are the exception: a restore brings them in, but doesn't replace them. Notes that are missing are added, and where a note's text differs, the version that was changed last stays. No note is deleted. So restoring an old backup never loses a note you wrote since, and undoing a restore leaves the notes as they are. [Saved prompts](#saved-prompts) are not replaced either: missing ones are added, and one that has no reply yet gets the reply from the backup.
 
@@ -253,7 +289,7 @@ Git ignores `.traz/`, so `git clean -xdf` deletes a project's memory together wi
 
 If a project's memory is missing, traz commands say so, and AI tools connected over MCP are told to tell you. Run `traz init` in the project: it offers to bring the memory back. `traz backup --list` lists the safety copies too, and `traz restore <name>` restores any of them.
 
-A copy holds everything the memory held, including events you have deleted since, and it stays when you delete the project. To remove a project's copies, delete its folder in `traz/safety/`. A project that you move or rename starts a new folder; to restore from the old one, give `traz restore` the path of the copy.
+A copy holds everything the memory held, including events you have deleted since, and it stays when you delete the project. [`traz scrub`](#removing-stored-secrets) removes secrets from the copies, too. To remove a project's copies, delete its folder in `traz/safety/`. A project that you move or rename starts a new folder; to restore from the old one, give `traz restore` the path of the copy.
 
 The shared memory for work outside of projects has no safety copies, and neither has another database that `TRAZ_DB` points to.
 
@@ -263,11 +299,12 @@ The shared memory for work outside of projects has no safety copies, and neither
 |---|---|
 | `traz note`, `traz notes` | From v0.1.2: write, open and change [internal notes](#internal-notes) |
 | `traz prompts` | From v0.1.2: save, list, search and delete the [prompts you gave Claude Code](#saved-prompts) |
+| `traz scrub` | From v0.1.2: [removes stored secrets](#removing-stored-secrets) from the database, its backups and its safety copies |
 | `traz status` | Current database and event count |
 | `traz checkpoint` | Mark where you are, so `traz rollback` can return to it |
 | `traz rollback` | Forget one tool's events since its own last checkpoint (see [Rollbacks](./MCP_INTEGRATION.md#rollbacks)) |
 | `traz rollup` | Fold a subagent's events into one summary (see [Rollups](./MCP_INTEGRATION.md#rollups)) |
-| `traz doctor` | Checks the database, embedding model, git hooks, Claude Code recording and backups, and says what to fix |
+| `traz doctor` | Checks the database, embedding model, git hooks, Claude Code recording and backups, and says what to fix. From v0.1.2 it also looks for stored secrets |
 | `traz setup <tool>` | Connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode` (and `gemini` for Gemini CLI on a paid plan) |
 | `traz hook` | Run by Claude Code's hooks to record its turns; you don't run it yourself |
 | `traz mcp` | The MCP server your AI tools start |

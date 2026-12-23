@@ -4,6 +4,9 @@ mod backup_tests;
 mod database;
 mod queries;
 mod safety;
+mod scrub;
+#[cfg(test)]
+mod scrub_tests;
 
 pub use backup::{Backup, BackupError, BackupKind, BackupSummary, RestoreOutcome};
 pub use database::Db;
@@ -25,3 +28,4 @@ pub use queries::rollup::{
     RollupError, RollupOutcome, RollupPreview, RollupScope, check_rollup_summary,
 };
 pub use safety::{LostMemory, lost_memory};
+pub use scrub::{CopyResult, Finding, Item, Scrubbed, ScrubbedCopies};

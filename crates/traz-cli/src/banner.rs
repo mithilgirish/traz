@@ -130,6 +130,7 @@ pub fn print_interactive_help() {
         println!("  {g}setup{r} {d}<tool>{r}                     {s} Show integration setup steps");
         println!("  {g}doctor{r}                            {s} Troubleshoot installation");
         println!("  {g}import{r} / {g}export{r}                   {s} Import/Export events (JSON)");
+        println!("  {g}scrub{r} {d}[--secret]{r}                 {s} Remove stored secrets");
 
         println!("  {line}");
         println!("  {y}Modes{r}");
@@ -139,7 +140,7 @@ pub fn print_interactive_help() {
         println!();
     } else {
         println!(
-            "\n  Interactive Commands\n  ──────────────────────────────────────────────────────────\n  Query:   recent, timeline, search, show, diff, context, stats, status, cuby\n  Mutate:  log, add, capture, undo, delete, rewind, compress\n  Notes:   note, notes, prompts\n  System:  setup, doctor, import, export\n  Modes:   tui, clear, /exit\n"
+            "\n  Interactive Commands\n  ──────────────────────────────────────────────────────────\n  Query:   recent, timeline, search, show, diff, context, stats, status, cuby\n  Mutate:  log, add, capture, undo, delete, rewind, compress\n  Notes:   note, notes, prompts\n  System:  setup, doctor, import, export, scrub\n  Modes:   tui, clear, /exit\n"
         );
     }
 }

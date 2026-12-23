@@ -120,6 +120,13 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string())
     ));
+    if outcome.cleaned > 0 {
+        print_info(&format!(
+            "The backup held secrets in {} event(s), note(s) or prompt(s). They were replaced with \
+             [REDACTED].",
+            outcome.cleaned
+        ));
+    }
     let brought_in = [
         (
             outcome.restored_notes,

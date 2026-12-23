@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use traz_core::Event;
 use traz_core::diff::CUT;
 use traz_core::prompt::strip_tags;
-use traz_core::redact::sanitize_text;
+use traz_core::redact::{Cleaner, ExactTexts, sanitize_text};
 use traz_db::{Db, NewPrompt, PromptAnswer};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -823,6 +823,52 @@ fn keep_turn(state_path: &Path, turn: &ClaudeTurn) -> Result<()> {
     crate::git::write_atomic(state_path, &serde_json::to_string(turn)?)
 }
 
+/// How many turns that have not ended hold secrets, in the project with its memory
+/// in `data_dir`. traz v0.1.1 kept their prompts as they were typed. With `write`,
+/// the secrets and the texts in `exact` are removed from them.
+pub fn clean_open_turns(data_dir: &Path, exact: &ExactTexts, write: bool) -> Result<usize> {
+    let Ok(entries) = fs::read_dir(data_dir.join("sessions")) else {
+        return Ok(0);
+    };
+    let mut found = 0;
+    for entry in entries.flatten() {
+        // Also a file that was not finished when traz was interrupted.
+        let path = entry.path();
+        let is_turn = entry.file_name().to_string_lossy().contains(TURN);
+        let Some(text) = fs::read_to_string(&path).ok().filter(|_| is_turn) else {
+            continue;
+        };
+        let mut cleaner = Cleaner::with(exact);
+        let clean = match serde_json::from_str::<ClaudeTurn>(&text) {
+            Ok(mut turn) => {
+                for text in turn.prompts.iter_mut().chain(&mut turn.title) {
+                    *text = cleaner.clean(text).into_owned();
+                }
+                let saved = turn.saved.iter_mut().flat_map(|prompt| &mut prompt.files);
+                for file in turn.files.iter_mut().chain(saved) {
+                    *file = cleaner.clean_name(file).into_owned();
+                }
+                serde_json::to_string(&turn)?
+            }
+            Err(_) => cleaner.clean(&text).into_owned(),
+        };
+        if cleaner.kinds.is_empty() {
+            continue;
+        }
+        found += 1;
+        if write {
+            // The time says when something happened in the turn.
+            let changed = entry.metadata().and_then(|file| file.modified());
+            crate::git::write_atomic(&path, &clean)?;
+            if let Ok(changed) = changed {
+                let file = fs::OpenOptions::new().write(true).open(&path)?;
+                file.set_modified(changed)?;
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// A turn of Claude Code that has not ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenTurn {
@@ -1449,12 +1495,23 @@ mod tests {
         assert_eq!(prompt_title(&many), "why?");
 
         // Half a private key in a paste does not take the question with it.
+        let key = concat!(
+            "<pasted_content id=\"1\">\n-----BEGIN PRI",
+            "VATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASC\n</pasted_content id=\"1\">\nwhy is it refused?"
+        );
+        assert_eq!(prompt_title(key), "why is it refused?");
+        assert_eq!(
+            prompt_record(key),
+            "why is it refused?\n\n[pasted]\n[REDACTED] (private key)"
+        );
+        // Code that looks for one is not one.
         let code = "<pasted_content id=\"1\">\nif pem.startswith(\"-----BEGIN PRIVATE KEY-----\"):\n    \
                     return False\n</pasted_content id=\"1\">\nwhy does this return False?";
         assert_eq!(prompt_title(code), "why does this return False?");
         assert_eq!(
             prompt_record(code),
-            "why does this return False?\n\n[pasted]\nif pem.startswith(\"[REDACTED] (private key)"
+            "why does this return False?\n\n[pasted]\n\
+             if pem.startswith(\"-----BEGIN PRIVATE KEY-----\"):\n    return False"
         );
 
         assert!(is_automatic(
@@ -1982,6 +2039,54 @@ mod tests {
         stop(&db, "Done.").await;
         let event = &db.get_recent_events(1).await.unwrap()[0];
         assert_eq!(event.title, prompt);
+    }
+
+    #[tokio::test]
+    async fn turns_that_an_older_traz_kept_are_cleaned() {
+        let key = concat!("AK", "IAIOSFODNN7EXAMPLE");
+        let (db, dir) = saving_db().await;
+        let sessions = dir.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let old = sessions.join("claude_turn_61.json");
+        let text = format!(
+            r#"{{"prompts":["use {key}","go on with bluewhale"],"title":"use {key}","files":["a/bluewhale.rs"],"root":null,"saved":[{{"uuid":null,"asked_at":"2026-12-20T10:00:00Z","files":["b/bluewhale.rs"],"ended":false}}]}}"#
+        );
+        fs::write(&old, &text).unwrap();
+        set_time(&old, SystemTime::now() - Duration::from_secs(3 * 24 * 3600));
+        let time = fs::metadata(&old).unwrap().modified().unwrap();
+        let cut = sessions.join(".claude_turn_62.json.traz-tmp");
+        fs::write(&cut, &text[..50]).unwrap();
+        let clean = sessions.join("claude_turn_63.json");
+        fs::write(&clean, r#"{ "prompts": ["hi"], "files": [] }"#).unwrap();
+        let other = sessions.join("6d61696e.json");
+        fs::write(&other, key).unwrap();
+
+        let none = ExactTexts::default();
+        assert_eq!(clean_open_turns(dir.path(), &none, false).unwrap(), 2);
+        assert_eq!(fs::read_to_string(&old).unwrap(), text);
+        assert_eq!(clean_open_turns(dir.path(), &none, true).unwrap(), 2);
+        for file in [&old, &cut] {
+            let text = fs::read_to_string(file).unwrap();
+            assert!(!text.contains(key) && text.contains("[REDACTED]"), "{text}");
+        }
+        let turn: ClaudeTurn = serde_json::from_str(&fs::read_to_string(&old).unwrap()).unwrap();
+        assert_eq!(turn.prompts, ["use [REDACTED]", "go on with bluewhale"]);
+        assert_eq!(turn.files, ["a/bluewhale.rs"]);
+        assert_eq!(turn.saved[0].files, ["b/bluewhale.rs"]);
+        // It does not look as if Claude had just worked on it.
+        assert_eq!(fs::metadata(&old).unwrap().modified().unwrap(), time);
+        // Without a secret, and not a turn.
+        assert!(fs::read_to_string(&clean).unwrap().starts_with("{ "));
+        assert_eq!(fs::read_to_string(&other).unwrap(), key);
+
+        let exact = ExactTexts::from_lines("bluewhale").unwrap();
+        assert_eq!(clean_open_turns(dir.path(), &exact, true).unwrap(), 1);
+        let turn = fs::read_to_string(&old).unwrap();
+        assert!(!turn.contains("bluewhale"), "{turn}");
+        assert_eq!(clean_open_turns(dir.path(), &exact, true).unwrap(), 0);
+        let nowhere = dir.path().join("nowhere");
+        assert_eq!(clean_open_turns(&nowhere, &none, true).unwrap(), 0);
+        drop(db);
     }
 
     #[tokio::test]

@@ -139,6 +139,10 @@ impl Db {
         }
 
         let config = traz_core::TrazConfig::resolve();
+        // Before anything is written or read.
+        if !config.secret_patterns.is_empty() {
+            traz_core::redact::set_own_patterns(&config.secret_patterns);
+        }
         let db_instance = Self {
             conn,
             path: db_path.to_path_buf(),

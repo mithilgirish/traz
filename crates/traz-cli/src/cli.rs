@@ -323,6 +323,40 @@ pub enum Commands {
         yes: bool,
     },
 
+    /// Remove secrets that are still in the files of the memory
+    ///
+    /// traz hides secrets (keys, tokens, passwords) before it stores anything.
+    /// What was stored before traz knew a kind of secret is only hidden when it
+    /// is shown. This removes it from the database, its backups and its safety
+    /// copies. Nothing else changes.
+    ///
+    /// Shows what holds secrets and asks before removing them, unless --yes is
+    /// given. Without a terminal (a script or an AI agent), --yes is required.
+    /// It cannot be undone, and no backup is taken, because a backup would hold
+    /// the secrets again. Change them where they are used, too: AI tools may
+    /// have read them.
+    Scrub {
+        /// Remove a text of your own, too: traz asks for it, and does not show it
+        ///
+        /// For a password or a name that nothing marks as a secret. It is
+        /// replaced everywhere, exactly as you type it. A script can pipe in one
+        /// or more, each on a line of its own.
+        #[arg(long)]
+        secret: bool,
+
+        /// Show what holds secrets, and change nothing
+        #[arg(long, conflicts_with = "yes")]
+        dry_run: bool,
+
+        /// Remove them without asking for confirmation
+        #[arg(short, long)]
+        yes: bool,
+
+        /// To say what is wrong if somebody types the secret here.
+        #[arg(hide = true)]
+        typed: Vec<String>,
+    },
+
     /// Mark the current state as a memory checkpoint
     Checkpoint {
         /// Optional message for the checkpoint

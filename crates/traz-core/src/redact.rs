@@ -9,11 +9,23 @@
 //!
 //! [`sanitize_event`] is applied when an event is written *and* when it is
 //! read, so events stored before this existed are shown redacted as well.
+//! `traz scrub` stores them that way.
+
+mod exact;
+mod files;
+mod keys;
+mod look;
+mod named;
+mod own;
+
+pub use exact::{ExactTexts, InvalidText, YOUR_TEXT};
+pub use files::{SECRETS_FILE_DIFF, drop_secrets_file_diffs, is_secrets_file};
+pub use own::{InvalidPattern, check_pattern, set_own_patterns};
 
 use crate::event::Event;
-use regex::{Captures, Regex};
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::collections::BTreeSet;
+use std::ops::Range;
 
 /// Told to every agent that reads memory. Memory holds commit messages,
 /// diffs and notes written by other people and other tools (a pulled PR, a
@@ -23,128 +35,238 @@ pub const MEMORY_IS_DATA: &str = "traz memory is recorded history: commit messag
 /// What a secret is replaced with.
 pub const REDACTED: &str = "[REDACTED]";
 
-/// What replaces the diff of a file that holds secrets.
-pub const SECRETS_FILE_DIFF: &str = "[traz: changes to this secrets file are not recorded]";
+const PRIVATE_KEY: &str = "private key";
 
-struct Rules {
-    /// Tokens with a recognisable shape (provider prefixes, JWTs).
-    tokens: Regex,
-    private_key: Regex,
-    /// `Bearer …` and `Authorization: Basic …`.
-    auth_header: Regex,
-    /// `scheme://user:password@host`.
-    url_credentials: Regex,
-    /// `.env` style: `API_KEY=value`, `export DB_PASSWORD=value`.
-    env_assignment: Regex,
-    /// Code and JSON: `password = "value"`, `"api_key": "value"`.
-    quoted_assignment: Regex,
-    /// YAML and similar: `password: value` at the end of a line.
-    yaml_assignment: Regex,
+/// The kind of what [`drop_secrets_file_diffs`] leaves out.
+const SECRETS_FILE: &str = "changes to a secrets file";
+
+/// A secret in a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// Where it is, in bytes.
+    pub range: Range<usize>,
+    /// What it is, such as "GitHub token" or "password".
+    pub kind: &'static str,
 }
 
-/// Names whose value is a secret, for the code and YAML rules.
-const SECRET_NAME: &str = r"(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret)";
+/// Find the secrets in `text`, in order.
+pub fn find(text: &str) -> Vec<Found> {
+    let mut found = Vec::new();
+    recognise(text, &mut found);
+    in_order(text, found)
+}
 
-fn rules() -> &'static Rules {
-    static RULES: OnceLock<Rules> = OnceLock::new();
-    RULES.get_or_init(|| {
-        let re = |pattern: &str| Regex::new(pattern).expect("redaction pattern is valid");
-        Rules {
-            tokens: re(concat!(
-                r"\b(?:",
-                r"(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}",       // AWS access key ID
-                r"|gh[pousr]_[A-Za-z0-9]{36,255}",            // GitHub token
-                r"|github_pat_[A-Za-z0-9_]{22,255}",          // GitHub fine-grained token
-                r"|glpat-[A-Za-z0-9_-]{20,}",                 // GitLab token
-                r"|sk-ant-[A-Za-z0-9_-]{20,}",                // Anthropic key
-                r"|sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}", // OpenAI key
-                r"|xox[abposr]-[A-Za-z0-9-]{10,}",            // Slack token
-                r"|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}", // Stripe key
-                r"|AIza[0-9A-Za-z_-]{35}",                    // Google API key
-                r"|npm_[A-Za-z0-9]{36}",                      // npm token
-                r"|pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}",   // PyPI token
-                r"|hf_[A-Za-z0-9]{34,}",                      // Hugging Face token
-                r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", // JWT
-                r"|https://hooks\.slack\.com/services/[A-Za-z0-9/_-]+", // Slack webhook
-                r")",
-            )),
-            private_key: re(
-                r"(?s)-----BEGIN[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
-            ),
-            auth_header: re(
-                r"(?i)\b(bearer[ \t]+|authorization:[ \t]*(?:basic|token)[ \t]+)[A-Za-z0-9._~+/-]{16,}=*",
-            ),
-            url_credentials: re(r#"\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@'"]+:[^/\s@'"]+@"#),
-            env_assignment: re(concat!(
-                r"(?m)^([+ -]?[ \t]*(?:export[ \t]+)?",
-                r"[A-Z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?)[A-Z0-9_]*",
-                r"[ \t]*=[ \t]*)",
-                r#"(["']?)([^\s"'#(\[]{6,})([(\[]?)"#,
-            )),
-            quoted_assignment: re(&format!(
-                r#"(?i)\b([A-Za-z0-9_]*{SECRET_NAME}[A-Za-z0-9_]*["']?[ \t]*(?::=|=>|:|=)[ \t]*)(?:"([^"\s]{{8,}})"|'([^'\s]{{8,}})')"#
-            )),
-            yaml_assignment: re(&format!(
-                r"(?im)^([+ -]?[ \t]*[A-Za-z0-9_.-]*{SECRET_NAME}[A-Za-z0-9_.-]*[ \t]*:[ \t]+)([^\s#{{}}\[\]<>(),;&*|!]{{8,}})[ \t]*$"
-            )),
+/// Add what looks like a secret in `text` to `found`. The ones that say most
+/// about a secret come first.
+fn recognise(text: &str, found: &mut Vec<Found>) {
+    keys::find_private(text, found);
+    keys::find(text, found);
+    own::find(text, found);
+    keys::find_in_requests(text, found);
+    keys::find_in_urls(text, found);
+    named::find(text, found);
+}
+
+/// The secrets in `text` from start to end, each part of it once. Where two
+/// overlap, the kind of the one that comes first in `found` is used.
+fn in_order(text: &str, mut found: Vec<Found>) -> Vec<Found> {
+    if found.is_empty() {
+        return found;
+    }
+    // What is hidden already stays as it is, or goes with what is around it.
+    let hidden: Vec<Range<usize>> = text
+        .match_indices(REDACTED)
+        .map(|(at, mark)| at..at + mark.len())
+        .collect();
+    found.retain_mut(|Found { range, .. }| {
+        let first = hidden.partition_point(|mark| mark.end <= range.start);
+        let after = hidden.partition_point(|mark| mark.start < range.end);
+        if let Some(marks) = hidden.get(first..after)
+            && let [first, .., last] | [first @ last] = marks
+        {
+            if first.start <= range.start && range.end <= first.end {
+                return false;
+            }
+            *range = range.start.min(first.start)..range.end.max(last.end);
         }
-    })
+        range.start < range.end
+    });
+
+    let mut merged: Vec<(usize, Found)> = Vec::with_capacity(found.len());
+    let mut found: Vec<(usize, Found)> = found.into_iter().enumerate().collect();
+    found.sort_by_key(|(_, secret)| secret.range.start);
+    for (rank, secret) in found {
+        match merged.last_mut() {
+            Some((best, last)) if overlap(&last.range, &secret.range) => {
+                last.range.end = last.range.end.max(secret.range.end);
+                if rank < *best {
+                    (*best, last.kind) = (rank, secret.kind);
+                }
+            }
+            _ => merged.push((rank, secret)),
+        }
+    }
+    merged.into_iter().map(|(_, secret)| secret).collect()
 }
 
-/// Whether a value next to a secret-sounding name in code looks like a real
-/// secret rather than an identifier or a label (`"Authorization"`,
-/// `"bearer_token"`): it mixes letters and digits, or it is long.
-fn looks_secret(value: &str) -> bool {
-    let has_digit = value.bytes().any(|b| b.is_ascii_digit());
-    let has_letter = value.bytes().any(|b| b.is_ascii_alphabetic());
-    (has_digit && has_letter) || value.len() >= 20
+fn overlap(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// Makes texts safe to store and show, and remembers which kinds of secrets they
+/// had.
+#[derive(Debug, Default)]
+pub struct Cleaner<'t> {
+    /// Such as "GitHub token" or "password". Empty if there were no secrets.
+    pub kinds: BTreeSet<&'static str>,
+    exact: Option<&'t ExactTexts>,
+}
+
+impl<'t> Cleaner<'t> {
+    /// One that removes the texts in `exact`, too.
+    pub fn with(exact: &'t ExactTexts) -> Self {
+        Self {
+            kinds: BTreeSet::new(),
+            exact: Some(exact),
+        }
+    }
+
+    /// Whether one of the texts that the user gave was there.
+    pub fn found_exact(&self) -> bool {
+        self.kinds.contains(YOUR_TEXT)
+    }
+
+    /// Replace secrets in `text` with [`REDACTED`].
+    pub fn redact<'a>(&mut self, text: &'a str) -> Cow<'a, str> {
+        self.replace(text, true)
+    }
+
+    /// The same for a name (of a branch, a file, a tool): only the texts that the
+    /// user gave are secrets there.
+    pub fn clean_name<'a>(&mut self, name: &'a str) -> Cow<'a, str> {
+        self.replace(name, false)
+    }
+
+    fn replace<'a>(&mut self, text: &'a str, any_secret: bool) -> Cow<'a, str> {
+        let mut text = Cow::Borrowed(text);
+        // Until nothing is found, so that redacting twice changes nothing more.
+        // The second time is nearly always the last one.
+        for _ in 0..20 {
+            let mut found = self.exact.map_or_else(Vec::new, |exact| exact.find(&text));
+            if any_secret {
+                recognise(&text, &mut found);
+            }
+            let found = in_order(&text, found);
+            if found.is_empty() {
+                break;
+            }
+            let mut out = String::with_capacity(text.len());
+            let mut from = 0;
+            for Found { range, kind } in found {
+                out.push_str(&text[from..range.start]);
+                out.push_str(REDACTED);
+                if kind == PRIVATE_KEY {
+                    out.push_str(" (private key)");
+                }
+                from = range.end;
+                self.kinds.insert(kind);
+            }
+            out.push_str(&text[from..]);
+            text = Cow::Owned(out);
+        }
+        text
+    }
+
+    /// Remove secrets and terminal controls from `text`.
+    pub fn clean<'a>(&mut self, text: &'a str) -> Cow<'a, str> {
+        match strip_controls(text) {
+            Cow::Borrowed(text) => self.redact(text),
+            Cow::Owned(text) => Cow::Owned(self.redact(&text).into_owned()),
+        }
+    }
+
+    /// The same for the patch of an event, without the changes to files that hold
+    /// secrets. `files` are the event's own: a patch that somebody wrote by hand
+    /// may not name any.
+    pub fn clean_patch<'a>(&mut self, patch: &'a str, files: &[String]) -> Cow<'a, str> {
+        let of_secrets_files = !files.is_empty()
+            && files.iter().all(|file| is_secrets_file(file))
+            && crate::diff::split(patch)
+                .iter()
+                .all(|file| file.path.is_empty());
+        let without = match of_secrets_files {
+            true if patch.trim_end() == SECRETS_FILE_DIFF => Cow::Borrowed(patch),
+            true => Cow::Borrowed(SECRETS_FILE_DIFF),
+            false => drop_secrets_file_diffs(patch),
+        };
+        if *without != *patch {
+            self.kinds.insert(SECRETS_FILE);
+        }
+        match without {
+            Cow::Borrowed(text) => self.clean(text),
+            Cow::Owned(text) => Cow::Owned(self.clean(&text).into_owned()),
+        }
+    }
+
+    /// The same for all texts in `value`.
+    pub fn clean_json(&mut self, value: &mut serde_json::Value) {
+        self.clean_value(value, true);
+    }
+
+    /// [`Self::clean_name`] for all names in `value`.
+    pub fn clean_names(&mut self, value: &mut serde_json::Value) {
+        self.clean_value(value, false);
+    }
+
+    fn clean_value(&mut self, value: &mut serde_json::Value, any_secret: bool) {
+        use serde_json::Value;
+        match value {
+            Value::String(text) if any_secret => replace_if_changed(text, |text| self.clean(text)),
+            Value::String(name) => replace_if_changed(name, |name| self.clean_name(name)),
+            Value::Number(number) => {
+                if let Cow::Owned(hidden) = self.clean_name(&number.to_string()) {
+                    *value = Value::String(hidden);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.clean_value(item, any_secret);
+                }
+            }
+            Value::Object(map) => {
+                for (name, value) in map.iter_mut() {
+                    // `{"password": "hunter2"}`
+                    if any_secret
+                        && let Value::String(text) = value
+                        && let Some(kind) = named::kind_of(name, text)
+                    {
+                        self.kinds.insert(kind);
+                        REDACTED.clone_into(text);
+                    }
+                    self.clean_value(value, any_secret);
+                }
+                let names: Vec<String> = map.keys().cloned().collect();
+                for name in names {
+                    let Cow::Owned(mut hidden) = self.clean_name(&name) else {
+                        continue;
+                    };
+                    // Two names can become the same one.
+                    while map.contains_key(&hidden) {
+                        hidden.push(' ');
+                    }
+                    if let Some(value) = map.remove(&name) {
+                        map.insert(hidden, value);
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) => {}
+        }
+    }
 }
 
 /// Replace secrets in `text` with [`REDACTED`].
 pub fn redact(text: &str) -> Cow<'_, str> {
-    let r = rules();
-    let mut out = Cow::Borrowed(text);
-    let mut apply = |re: &Regex, f: &dyn Fn(&Captures) -> String| {
-        if re.is_match(&out) {
-            let replaced = re.replace_all(&out, |c: &Captures| f(c)).into_owned();
-            // A rule can match and keep the text (code, not a secret).
-            if replaced != *out {
-                out = Cow::Owned(replaced);
-            }
-        }
-    };
-    apply(&r.private_key, &|_| format!("{REDACTED} (private key)"));
-    apply(&r.tokens, &|_| REDACTED.to_string());
-    apply(&r.auth_header, &|c| format!("{}{REDACTED}", &c[1]));
-    apply(&r.url_credentials, &|c| format!("{}{REDACTED}@", &c[1]));
-    apply(&r.env_assignment, &|c| {
-        // `API_KEY = os.environ[...]` or `TOKEN=fetch(...)`: code, not a value.
-        if !c[4].is_empty() || c[3] == *REDACTED {
-            c[0].to_string()
-        } else {
-            format!("{}{}{REDACTED}", &c[1], &c[2])
-        }
-    });
-    apply(&r.quoted_assignment, &|c| {
-        let (value, quote) = match (c.get(2), c.get(3)) {
-            (Some(v), _) => (v.as_str(), '"'),
-            (None, Some(v)) => (v.as_str(), '\''),
-            _ => return c[0].to_string(),
-        };
-        if value == REDACTED || !looks_secret(value) {
-            c[0].to_string()
-        } else {
-            format!("{}{quote}{REDACTED}{quote}", &c[1])
-        }
-    });
-    apply(&r.yaml_assignment, &|c| {
-        if c[2] == *REDACTED || !looks_secret(&c[2]) {
-            c[0].to_string()
-        } else {
-            format!("{}{REDACTED}", &c[1])
-        }
-    });
-    out
+    Cleaner::default().redact(text)
 }
 
 /// Remove characters a terminal could act on: control characters other than
@@ -178,102 +300,12 @@ pub fn strip_controls(text: &str) -> Cow<'_, str> {
 
 /// Text safe to store and show: no terminal controls, no secrets.
 pub fn sanitize_text(text: &str) -> Cow<'_, str> {
-    match strip_controls(text) {
-        Cow::Borrowed(s) => redact(s),
-        Cow::Owned(s) => Cow::Owned(redact(&s).into_owned()),
-    }
+    Cleaner::default().clean(text)
 }
 
-/// Whether `path` is a file that holds secrets, whose changes traz does not
-/// record: `.env` files (not `.env.example` and the like), private keys and
-/// certificates, and credential files.
-pub fn is_secrets_file(path: &str) -> bool {
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_ascii_lowercase();
-    let template = [".example", ".sample", ".template", ".dist", ".defaults"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix));
-    if name == ".env" || (name.starts_with(".env.") && !template) {
-        return true;
-    }
-    const NAMES: [&str; 16] = [
-        ".npmrc",
-        ".pypirc",
-        ".netrc",
-        "_netrc",
-        ".git-credentials",
-        ".htpasswd",
-        ".pgpass",
-        "credentials",
-        "credentials.json",
-        "id_rsa",
-        "id_dsa",
-        "id_ecdsa",
-        "id_ed25519",
-        "secrets.json",
-        "secrets.yml",
-        "secrets.yaml",
-    ];
-    const EXTENSIONS: [&str; 10] = [
-        "pem", "key", "p12", "pfx", "jks", "keystore", "ppk", "kdbx", "tfstate", "asc",
-    ];
-    NAMES.contains(&name.as_str())
-        || name
-            .rsplit_once('.')
-            .is_some_and(|(stem, ext)| !stem.is_empty() && EXTENSIONS.contains(&ext))
-}
-
-/// The path a `diff --git a/<path> b/<path>` line is about.
-fn diff_header_path(line: &str) -> Option<&str> {
-    let rest = line.strip_prefix("diff --git ")?;
-    // Git's settings can change the prefix, or leave it out.
-    rest.rsplit_once(" b/")
-        .or_else(|| rest.rsplit_once(' '))
-        .map(|(_, path)| path.trim_matches('"'))
-}
-
-/// Replace the changes to secrets files in a unified diff with a note,
-/// keeping the `diff --git` line so it is clear the file changed.
-pub fn drop_secrets_file_diffs(diff: &str) -> Cow<'_, str> {
-    if !diff
-        .lines()
-        .filter_map(diff_header_path)
-        .any(is_secrets_file)
-    {
-        return Cow::Borrowed(diff);
-    }
-    let mut out = String::with_capacity(diff.len());
-    let mut skipping = false;
-    for line in diff.split_inclusive('\n') {
-        if let Some(path) = diff_header_path(line.trim_end_matches(['\n', '\r'])) {
-            skipping = is_secrets_file(path);
-            out.push_str(line);
-            if skipping {
-                out.push_str(SECRETS_FILE_DIFF);
-                out.push('\n');
-            }
-        } else if !skipping {
-            out.push_str(line);
-        }
-    }
-    Cow::Owned(out)
-}
-
-fn sanitize_in_place(text: &mut String, f: fn(&str) -> Cow<'_, str>) {
-    if let Cow::Owned(clean) = f(text) {
+fn replace_if_changed(text: &mut String, clean: impl FnOnce(&str) -> Cow<'_, str>) {
+    if let Cow::Owned(clean) = clean(text) {
         *text = clean;
-    }
-}
-
-fn sanitize_json(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::String(s) => sanitize_in_place(s, sanitize_text),
-        serde_json::Value::Array(items) => items.iter_mut().for_each(sanitize_json),
-        serde_json::Value::Object(map) => map.values_mut().for_each(sanitize_json),
-        _ => {}
     }
 }
 
@@ -281,31 +313,29 @@ fn sanitize_json(value: &mut serde_json::Value) {
 /// diff and metadata, changes to secrets files are left out of its diff,
 /// and terminal control characters are removed everywhere.
 pub fn sanitize_event(event: &mut Event) {
-    sanitize_in_place(&mut event.title, sanitize_text);
-    sanitize_in_place(&mut event.tool, strip_controls);
-    sanitize_in_place(&mut event.event_type, strip_controls);
-    for text in [&mut event.summary, &mut event.diff].into_iter().flatten() {
-        sanitize_in_place(text, sanitize_text);
+    let mut cleaner = Cleaner::default();
+    for text in std::iter::once(&mut event.title).chain(&mut event.summary) {
+        replace_if_changed(text, |text| cleaner.clean(text));
     }
-    if let Some(diff) = event.diff.as_mut() {
-        sanitize_in_place(diff, drop_secrets_file_diffs);
+    if let Some(patch) = &mut event.diff {
+        let files = event.files.as_deref().unwrap_or_default();
+        replace_if_changed(patch, |patch| cleaner.clean_patch(patch, files));
     }
-    for list in [&mut event.files, &mut event.tags].into_iter().flatten() {
-        list.iter_mut()
-            .for_each(|item| sanitize_in_place(item, strip_controls));
+    if let Some(metadata) = &mut event.metadata {
+        cleaner.clean_json(metadata);
     }
-    for text in [
+    let lists = [&mut event.files, &mut event.tags];
+    let names = [
         &mut event.session_id,
         &mut event.branch_name,
         &mut event.agent_id,
-    ]
-    .into_iter()
-    .flatten()
+    ];
+    for name in [&mut event.tool, &mut event.event_type]
+        .into_iter()
+        .chain(names.into_iter().flatten())
+        .chain(lists.into_iter().flatten().flatten())
     {
-        sanitize_in_place(text, strip_controls);
-    }
-    if let Some(metadata) = event.metadata.as_mut() {
-        sanitize_json(metadata);
+        replace_if_changed(name, strip_controls);
     }
 }
 
@@ -439,6 +469,190 @@ mod tests {
     }
 
     #[test]
+    fn random_texts_are_stable_after_one_time() {
+        let parts = [
+            "password",
+            "DB_PASSWORD",
+            "token",
+            "--password",
+            "pass",
+            "Authorization",
+            "Bearer ",
+            "https://",
+            "a:b@",
+            "?token=",
+            "server=x;",
+            ";pwd=",
+            "=",
+            ": ",
+            " is ",
+            ":",
+            "(",
+            ")",
+            ",",
+            "\"",
+            "'",
+            "`",
+            "\\\"",
+            "\\n",
+            "\n",
+            " ",
+            "|",
+            "${",
+            ":-",
+            "}",
+            "[",
+            "]",
+            "<",
+            ">",
+            "...",
+            "…",
+            "hunter2",
+            "Tr0ub4dor&3",
+            "correct horse",
+            "4096",
+            "none",
+            "a8f5f167f44f4964e6c998dee827110c",
+            "[REDACTED]",
+            "[REDACTED",
+            "REDACTED]",
+            "-----BEGIN PRIVATE KEY-----",
+            "-----END PRIVATE KEY-----",
+            "MIIEvQIBADANBgkqhkiG9w0B",
+            "ü",
+            "пароль",
+            "\u{202e}",
+            "\0",
+            "/",
+            ".",
+            ";",
+            "&",
+        ];
+        let mut state = 88_172_645_463_325_252_u64;
+        let mut next = |end: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % end as u64) as usize
+        };
+        for _ in 0..3000 {
+            let text: String = (0..=next(12)).map(|_| parts[next(parts.len())]).collect();
+            let once = sanitize_text(&text).into_owned();
+            assert_eq!(sanitize_text(&once), once, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn long_texts_without_spaces_do_not_take_long() {
+        // Not with one more look at the rest of the text for every name in it.
+        let start = std::time::Instant::now();
+        for (part, count) in [
+            ("password:", 2_000),
+            ("password='", 5_000),
+            (" -password", 5_000),
+            ("[REDACTED] password=hunter2 ", 5_000),
+            ("-----BEGIN PRIVATE KEY-----", 20_000),
+            ("sk-aaaa-", 20_000),
+            ("_sk-", 50_000),
+            ("eyJ-", 50_000),
+            ("a://b:c@", 50_000),
+            ("server=a;pwd;", 20_000),
+        ] {
+            sanitize_text(&part.repeat(count));
+        }
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn long_secrets_are_hidden_to_the_end() {
+        let secret = "Zk9fLq2mXw7RtY4u".repeat(500);
+        for (before, after) in [
+            ("API_KEY=", "\nPORT=1"),
+            ("token: \"", "\", next"),
+            ("https://a.example/?token=", "&page=2"),
+            ("app --token ", " --verbose"),
+        ] {
+            assert_eq!(
+                redacted(&format!("{before}{secret}{after}")),
+                format!("{before}{REDACTED}{after}")
+            );
+        }
+    }
+
+    #[test]
+    fn the_kinds_are_remembered() {
+        let mut cleaner = Cleaner::default();
+        assert_eq!(cleaner.clean("nothing here"), "nothing here");
+        assert!(cleaner.kinds.is_empty());
+        cleaner.clean("password=hunter2 and postgres://me:hunter2@host/db");
+        cleaner.clean("password=hunter3");
+        cleaner.clean_patch("--- a/.env\n+++ b/.env\n@@ -0,0 +1 @@\n+A=1\n", &[]);
+        let kinds: Vec<_> = cleaner.kinds.into_iter().collect();
+        assert_eq!(kinds, [SECRETS_FILE, "password", "password in an address"]);
+    }
+
+    #[test]
+    fn a_secret_that_is_found_twice_is_replaced_once() {
+        // A key's own format says more than the name before it.
+        let text = "GITHUB_TOKEN=gh\
+                p_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789";
+        let found = find(text);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "GitHub token");
+        assert_eq!(redacted(text), format!("GITHUB_TOKEN={REDACTED}"));
+        // What is hidden already is no secret.
+        assert_eq!(redacted("password=[REDACTED]"), "password=[REDACTED]");
+        // It goes with a bigger one around it.
+        let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIB";
+        let key = format!(
+            "-----BEGIN PRIVATE KEY-----\n{line}\n[REDACTED]\n{line}\n-----END PRIVATE KEY-----"
+        );
+        assert_eq!(redacted(&key), format!("{REDACTED} (private key)"));
+    }
+
+    #[test]
+    fn a_patch_without_names_goes_by_the_files_of_the_event() {
+        let mut cleaner = Cleaner::default();
+        let patch = "@@ -1 +1 @@\n-SESSION=abcdef\n+SESSION=abcdeg\n";
+        let files = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(cleaner.clean_patch(patch, &files(&[])), patch);
+        assert_eq!(cleaner.clean_patch(patch, &files(&[".env", "a.rs"])), patch);
+        assert!(cleaner.kinds.is_empty());
+        let left = cleaner.clean_patch(patch, &files(&[".env"]));
+        assert_eq!(left, SECRETS_FILE_DIFF);
+        assert!(cleaner.kinds.contains(SECRETS_FILE));
+        let mut cleaner = Cleaner::default();
+        assert_eq!(
+            cleaner.clean_patch(&left, &files(&[".env"])),
+            SECRETS_FILE_DIFF
+        );
+        assert!(cleaner.kinds.is_empty(), "nothing is left to remove");
+    }
+
+    #[test]
+    fn metadata_is_cleaned_by_its_names_as_well() {
+        let mut metadata = serde_json::json!({
+            "env": {"DB_PASSWORD": "hunter2", "TOKEN_TYPE": "Bearer", "PORT": 5432},
+            "args": ["--verbose", "password=hunter2"],
+            "commit": "a8f5f167f44f4964e6c998dee827110c12345678",
+        });
+        let mut cleaner = Cleaner::default();
+        cleaner.clean_json(&mut metadata);
+        assert_eq!(
+            metadata,
+            serde_json::json!({
+                "env": {"DB_PASSWORD": REDACTED, "TOKEN_TYPE": "Bearer", "PORT": 5432},
+                "args": ["--verbose", format!("password={REDACTED}")],
+                "commit": "a8f5f167f44f4964e6c998dee827110c12345678",
+            })
+        );
+        assert_eq!(cleaner.kinds.len(), 1);
+        let mut cleaner = Cleaner::default();
+        cleaner.clean_json(&mut metadata);
+        assert!(cleaner.kinds.is_empty());
+    }
+
+    #[test]
     fn terminal_controls_are_removed() {
         assert_eq!(
             strip_controls("ok\x1b]52;c;ZWNobyBoaQ==\x07 title"),
@@ -450,35 +664,6 @@ mod tests {
         assert_eq!(strip_controls("admin\u{202E}txt.exe"), "admintxt.exe");
         let fine = "line one\r\nline\ttwo\n";
         assert!(matches!(strip_controls(fine), Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn secrets_files_are_recognised() {
-        for path in [
-            ".env",
-            "app/.env.production",
-            ".npmrc",
-            "deploy/server.pem",
-            "certs/tls.key",
-            "~/.ssh/id_ed25519",
-            "infra/terraform.tfstate",
-            ".aws/credentials",
-            "C:\\keys\\signing.p12",
-        ] {
-            assert!(is_secrets_file(path), "{path}");
-        }
-        for path in [
-            ".env.example",
-            ".env.sample",
-            "src/env.rs",
-            "src/keyboard.rs",
-            "docs/api-key.md",
-            "id_rsa.pub",
-            "monkey",
-            ".key",
-        ] {
-            assert!(!is_secrets_file(path), "{path}");
-        }
     }
 
     #[test]

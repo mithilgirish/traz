@@ -8,6 +8,7 @@ mod display;
 mod note_cmd;
 mod prompt_cmd;
 mod safety_cmd;
+mod scrub_cmd;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -143,6 +144,9 @@ async fn run_command(
                 Confirmation::Unavailable
             };
             safety_cmd::offer_lost_memory(&db, confirmation).await;
+            if db_existed && let Some(hint) = scrub_cmd::hint(&db).await? {
+                print_warning(&hint);
+            }
 
             if with_embeddings {
                 println!("  Downloading embedding model (all-MiniLM-L6-v2, ~90MB)...");
@@ -589,6 +593,20 @@ async fn run_command(
 
         Commands::Restore { backup, yes } => {
             backup_cmd::run_restore(&db, &backup, Confirmation::from_yes(yes)).await?;
+        }
+
+        Commands::Scrub {
+            secret,
+            dry_run,
+            yes,
+            typed,
+        } => {
+            let options = scrub_cmd::Options {
+                secret,
+                dry_run,
+                typed,
+            };
+            scrub_cmd::run_scrub(&db, options, Confirmation::from_yes(yes)).await?;
         }
 
         Commands::Checkpoint {
@@ -1048,6 +1066,7 @@ async fn run_command(
             let mut db_healthy = false;
             let mut fts5_supported = false;
             let mut copies_work = true;
+            let mut no_secrets = true;
 
             match Db::open(&config.db_path).await {
                 Ok(database) => {
@@ -1068,6 +1087,7 @@ async fn run_command(
                     print_doctor_backups(&database);
                     copies_work = safety_cmd::print_doctor_safety(&database).await;
                     print_doctor_capture(config.git_hooks);
+                    no_secrets = scrub_cmd::print_doctor_secrets(&database).await?;
                     println!(
                         "     - Your Prompts:     {DIM}{}{RESET}",
                         prompt_cmd::describe(&database).await?
@@ -1118,6 +1138,10 @@ async fn run_command(
             if db_healthy && fts5_supported && !copies_work {
                 println!(
                     "  {YELLOW}⚠ No safety copy of this memory can be saved. The reason is above.{RESET}"
+                );
+            } else if db_healthy && fts5_supported && !no_secrets {
+                println!(
+                    "  {YELLOW}⚠ traz works, but there are still secrets in the file of this memory. `traz scrub` removes them.{RESET}"
                 );
             } else if db_healthy && fts5_supported && (!embeddings_enabled || model_ok) {
                 println!(
@@ -1843,6 +1867,7 @@ mod tests {
             vec!["rollback"],
             vec!["rollup", "-a", "planner", "-s", "done"],
             vec!["compress", "-s", "done"],
+            vec!["scrub"],
         ] {
             for (flag, expected) in [(None, false), (Some("--yes"), true), (Some("-y"), true)] {
                 let arguments = ["traz"].into_iter().chain(command.clone()).chain(flag);
@@ -1853,7 +1878,8 @@ mod tests {
                         | Commands::Rewind { yes, .. }
                         | Commands::Rollback { yes, .. }
                         | Commands::Rollup { yes, .. }
-                        | Commands::Compress { yes, .. },
+                        | Commands::Compress { yes, .. }
+                        | Commands::Scrub { yes, .. },
                     ) => yes,
                     _ => panic!("parsed as another command: {command:?}"),
                 };
