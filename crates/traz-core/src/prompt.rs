@@ -160,14 +160,14 @@ pub fn short_reply(message: &str) -> String {
 /// An agent often stops more than once for a prompt: with a report while the
 /// tests still run, with "I'll wait", with the outcome when a background task
 /// has ended. So the latest reply is kept, and of those before it the one that
-/// says most.
+/// says most, or the later one of two that were cut.
 pub fn with_reply(old: Option<&str>, new: &str) -> String {
     let size = |reply: &str| match reply.ends_with(CUT) {
         true => usize::MAX,
         false => reply.chars().count(),
     };
     let before = old.map(|old| match old.split_once(LATER) {
-        Some((first, latest)) if size(latest) > size(first) => latest,
+        Some((first, latest)) if size(latest) >= size(first) => latest,
         Some((first, _)) => first,
         None => old,
     });
@@ -315,6 +315,7 @@ mod tests {
     #[test]
     fn the_latest_reply_and_the_one_that_says_most_are_kept() {
         let report = short_reply(&"The clock is read once now, and here is why. ".repeat(40));
+        let correction = short_reply(&"Two tests failed, so I changed this as well. ".repeat(40));
         let waiting = "The tests run in the background, and I'll check the results at the end.";
         let outcome = "All 214 tests pass.";
         let kept = |replies: &[&str]| {
@@ -335,6 +336,7 @@ mod tests {
             (&[waiting, &report, outcome], both(&report, outcome)),
             (&[&report, waiting, outcome], both(&report, outcome)),
             (&[&report, waiting, waiting], both(&report, waiting)),
+            (&[&report, &correction, outcome], both(&correction, outcome)),
             // The same words are kept once.
             (&[waiting, waiting], waiting.to_owned()),
             (&[waiting, outcome, waiting], waiting.to_owned()),

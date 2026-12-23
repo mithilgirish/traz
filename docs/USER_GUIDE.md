@@ -427,10 +427,10 @@ traz prompts delete p12 p13         # for good, after asking; --all deletes all 
 
 - Saved prompts are in the same database as the timeline, but they are not part of it. Searching the timeline doesn't find them, Claude doesn't get them as context, and rewinding, rolling back or compressing never touches them.
 - While they are saved, AI tools connected over MCP can read them, and are told to do so only when you ask: "What did I ask about Redis last week?" Restart an AI tool that is open after you turn this on or off.
-- A prompt is saved when you send it. If you stop Claude in the middle, the prompt stays, without a reply. If you write again while Claude is still working, the reply goes to the last prompt, and each prompt gets the files that Claude edited after it.
+- A prompt is saved when you send it. If you stop Claude in the middle, the prompt stays, without a reply and with the files edited until then. If you write again while Claude is still working, the reply goes to the last prompt, and each prompt gets the files that Claude edited after it.
 - What Claude Code sends by itself, for example when a background task has ended, is not saved as a prompt.
 - Secrets are replaced with `[REDACTED]` in prompts and replies as well (see [Privacy and security](#privacy-and-security)).
-- Deleting a prompt doesn't delete the event that came of it, and the event of a turn that edited files has your prompt as its title. `traz prompts delete` names these events, and `traz delete <id>` deletes one.
+- Deleting a prompt doesn't delete the event of its turn, which can hold the prompt and the reply, too. `traz prompts delete` names these events, and `traz delete <id>` deletes one.
 - Backups and safety copies hold the prompts, too. Deleting a prompt doesn't remove it from copies taken before, and restoring one of those brings it back.
 - Only Claude Code tells traz about prompts so far.
 

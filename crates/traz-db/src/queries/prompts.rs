@@ -65,8 +65,8 @@ pub struct PromptAnswer<'a> {
 }
 
 impl Db {
-    /// Save a prompt and return its number.
-    pub async fn save_prompt(&self, new: &NewPrompt<'_>) -> Result<i64> {
+    /// Save a prompt and return it, now with its number.
+    pub async fn save_prompt(&self, new: &NewPrompt<'_>) -> Result<Prompt> {
         let prompt = sanitize_text(new.text.trim());
         validate_field("tool", new.tool, MAX_FIELD_LEN)?;
         validate_field("prompt", &prompt, MAX_SUMMARY_LEN)?;
@@ -86,15 +86,16 @@ impl Db {
                 ],
             )
             .await?;
-            Ok(tx.last_insert_rowid())
+            let saved = read_prompt(tx, "id", tx.last_insert_rowid()).await?;
+            saved.context("the saved prompt is not there")
         })
         .await
     }
 
-    /// Add what came of the prompt `id`. Called again, files and events add up,
+    /// Add what came of the prompt `uuid`. Called again, files and events add up,
     /// and so do the replies, up to a point (see [`with_reply`]). Nothing happens
     /// if there is nothing to add, or if the prompt was deleted.
-    pub async fn answer_prompt(&self, id: i64, answer: &PromptAnswer<'_>) -> Result<()> {
+    pub async fn answer_prompt(&self, uuid: &str, answer: &PromptAnswer<'_>) -> Result<()> {
         let reply = answer.reply.map(str::trim).filter(|r| !r.is_empty());
         if reply.is_none() && answer.files.is_empty() && answer.event.is_none() {
             return Ok(());
@@ -102,7 +103,7 @@ impl Db {
         // Hide secrets before cutting: half of one would not be recognised.
         let reply = reply.map(|reply| short_reply(&sanitize_text(reply)));
         self.change_prompts("answering a prompt", async |tx| {
-            let Some(mut prompt) = read_prompt(tx, id).await? else {
+            let Some(mut prompt) = read_prompt(tx, "uuid", uuid).await? else {
                 return Ok(());
             };
             for file in answer.files {
@@ -154,7 +155,7 @@ impl Db {
     }
 
     pub async fn get_prompt(&self, id: i64) -> Result<Option<Prompt>> {
-        read_prompt(&self.conn, id).await
+        read_prompt(&self.conn, "id", id).await
     }
 
     /// The prompts just before and just after `prompt` in the same chat.
@@ -179,6 +180,34 @@ impl Db {
             }
         }
         Ok(around)
+    }
+
+    /// The events that can hold the text of the prompts `ids`, or of any prompt,
+    /// or a reply to them: the ones that came of them, and those of the turns in
+    /// which they were given. A turn is one event, even if the user stopped it and
+    /// then only asked something.
+    pub async fn events_with_prompts(&self, ids: Option<&[i64]>) -> Result<Vec<i64>> {
+        let ids = ids.map(serde_json::to_string).transpose()?;
+        let chosen = "(?1 IS NULL OR p.id IN (SELECT value FROM json_each(?1)))";
+        let sql = format!(
+            "SELECT id FROM events
+             WHERE uuid IN (
+                 SELECT event.value FROM prompts AS p, json_each(
+                     CASE WHEN json_valid(p.events) THEN p.events ELSE '[]' END) AS event
+                 WHERE {chosen})
+             OR EXISTS (
+                 SELECT 1 FROM json_each(
+                     CASE WHEN json_valid(metadata) THEN metadata ELSE '[]' END, '$.prompts') AS given
+                 JOIN prompts AS p ON p.session_id = events.session_id AND p.text = given.value
+                 WHERE {chosen})
+             ORDER BY id"
+        );
+        let mut rows = self.conn.query(&sql, params![text(ids.as_deref())]).await?;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next().await? {
+            events.push(row.get(0)?);
+        }
+        Ok(events)
     }
 
     pub async fn count_prompts(&self) -> Result<u64> {
@@ -251,9 +280,14 @@ fn stamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-async fn read_prompt(conn: &libsql::Connection, id: i64) -> Result<Option<Prompt>> {
-    let sql = format!("SELECT {COLUMNS} FROM prompts WHERE id = ?1");
-    let mut rows = conn.query(&sql, [id]).await?;
+/// The prompt whose `key`, a column that is unique, is `value`.
+async fn read_prompt(
+    conn: &libsql::Connection,
+    key: &str,
+    value: impl Into<libsql::Value>,
+) -> Result<Option<Prompt>> {
+    let sql = format!("SELECT {COLUMNS} FROM prompts WHERE {key} = ?1");
+    let mut rows = conn.query(&sql, [value.into()]).await?;
     match rows.next().await? {
         Some(row) => Ok(Some(row_to_prompt(&row)?)),
         None => Ok(None),
@@ -300,7 +334,7 @@ mod tests {
         (db, dir)
     }
 
-    async fn ask(db: &Db, session: &str, text: &str) -> i64 {
+    async fn ask(db: &Db, session: &str, text: &str) -> Prompt {
         let prompt = NewPrompt {
             tool: "claude-code",
             session_id: Some(session),
@@ -320,7 +354,7 @@ mod tests {
     #[tokio::test]
     async fn a_prompt_is_saved_with_where_it_was_given() {
         let (db, _dir) = test_db().await;
-        let id = db
+        let prompt = db
             .save_prompt(&NewPrompt {
                 tool: "claude-code",
                 session_id: Some("chat"),
@@ -330,7 +364,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let prompt = db.get_prompt(id).await.unwrap().unwrap();
+        assert_eq!(db.get_prompt(1).await.unwrap().as_ref(), Some(&prompt));
         assert_eq!((prompt.id, prompt.label().as_str()), (1, "p1"));
         assert_eq!(prompt.text, "why is it slow?");
         assert_eq!(prompt.branch.as_deref(), Some("main"));
@@ -353,7 +387,7 @@ mod tests {
     #[tokio::test]
     async fn what_comes_of_a_prompt_adds_up() {
         let (db, _dir) = test_db().await;
-        let id = ask(&db, "chat", "fix it").await;
+        let Prompt { id, uuid, .. } = ask(&db, "chat", "fix it").await;
         let files = ["a.rs".to_owned(), "b.rs".to_owned()];
         let (fix, fix_uuid) = record(&db, "the fix").await;
         let (more, more_uuid) = record(&db, "more").await;
@@ -363,7 +397,7 @@ mod tests {
                 reply: nothing,
                 ..Default::default()
             };
-            db.answer_prompt(id, &answer).await.unwrap();
+            db.answer_prompt(&uuid, &answer).await.unwrap();
             assert_eq!(get().await.answered_at, None);
         }
 
@@ -372,7 +406,7 @@ mod tests {
             files: &files[..1],
             event: Some(&fix_uuid),
         };
-        db.answer_prompt(id, &answer).await.unwrap();
+        db.answer_prompt(&uuid, &answer).await.unwrap();
         let prompt = get().await;
         let first = "Fixed. The tests run in the background.";
         assert_eq!(prompt.reply.as_deref(), Some(first));
@@ -389,7 +423,7 @@ mod tests {
             event: Some(&more_uuid),
         };
         for _ in 0..2 {
-            db.answer_prompt(id, &answer).await.unwrap();
+            db.answer_prompt(&uuid, &answer).await.unwrap();
         }
         let prompt = get().await;
         let both = format!("{first}\n\n[later]\nThey pass.");
@@ -397,7 +431,7 @@ mod tests {
         assert_eq!(prompt.files, files);
         assert_eq!(prompt.events, [fix, more], "each once");
         // It may be deleted by now.
-        db.answer_prompt(99, &answer).await.unwrap();
+        db.answer_prompt("gone", &answer).await.unwrap();
         assert_eq!(db.count_prompts().await.unwrap(), 1);
     }
 
@@ -405,14 +439,14 @@ mod tests {
     async fn secrets_are_hidden_before_the_reply_is_cut() {
         let (db, _dir) = test_db().await;
         let key = format!("ghp_{}", "a1B2".repeat(9));
-        let id = ask(&db, "chat", &format!("use {key} please")).await;
+        let prompt = ask(&db, "chat", &format!("use {key} please")).await;
         // The cut goes right through the key.
         let reply = format!("{} {key}", "x".repeat(MAX_REPLY - 10));
         let answer = PromptAnswer {
             reply: Some(&reply),
             ..Default::default()
         };
-        db.answer_prompt(id, &answer).await.unwrap();
+        db.answer_prompt(&prompt.uuid, &answer).await.unwrap();
         let sql = "SELECT text || reply FROM prompts";
         let mut rows = db.conn.query(sql, ()).await.unwrap();
         let stored: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
@@ -453,21 +487,61 @@ mod tests {
         assert_eq!(db.delete_prompts(None).await.unwrap(), 2);
         assert_eq!(db.count_prompts().await.unwrap(), 0);
         // A number is never used again, so an old "p4" cannot mean a new prompt.
-        assert_eq!(ask(&db, "a", "new").await, 5);
+        assert_eq!(ask(&db, "a", "new").await.id, 5);
+    }
+
+    #[tokio::test]
+    async fn the_events_that_hold_a_prompt_are_found() {
+        let (db, _dir) = test_db().await;
+        let task = format!("use ghp_{} here", "a1B2".repeat(9));
+        let task = task.as_str();
+        let question = "what does the lexer return?";
+        let work = ask(&db, "chat", task).await;
+        let asked = ask(&db, "chat", question).await;
+        let elsewhere = ask(&db, "another chat", question).await;
+        let (_, broken) = record(&db, "not from a prompt").await;
+        // Both were given before Claude stopped. Only the first led to a change.
+        let [tool, kind, title] = ["claude-code", "task", task].map(String::from);
+        let event = Event::new(tool, kind, title, None, None, None)
+            .with_session("chat".into())
+            .with_metadata(serde_json::json!({ "prompts": [task, question] }));
+        let turn = db.insert_event(&event).await.unwrap();
+        let (fix, fix_uuid) = record(&db, "the fix").await;
+        for (prompt, event) in [(&work, &event.uuid), (&elsewhere, &fix_uuid)] {
+            let answer = PromptAnswer {
+                event: Some(event),
+                ..Default::default()
+            };
+            db.answer_prompt(&prompt.uuid, &answer).await.unwrap();
+        }
+        // What cannot be read is no reason to refuse to delete a prompt.
+        let sql = "UPDATE events SET metadata = '{', session_id = 'chat' WHERE uuid = ?1";
+        db.conn.execute(sql, [broken]).await.unwrap();
+        for (ids, events) in [
+            (Some(vec![work.id]), vec![turn]),
+            (Some(vec![asked.id]), vec![turn]),
+            (Some(vec![elsewhere.id]), vec![fix]),
+            (Some(vec![asked.id, elsewhere.id]), vec![turn, fix]),
+            (Some(vec![]), vec![]),
+            (None, vec![turn, fix]),
+        ] {
+            let found = db.events_with_prompts(ids.as_deref()).await.unwrap();
+            assert_eq!(found, events, "{ids:?}");
+        }
     }
 
     #[tokio::test]
     async fn a_prompt_never_points_to_another_event() {
         let (db, _dir) = test_db().await;
-        let id = ask(&db, "chat", "fix it").await;
+        let prompt = ask(&db, "chat", "fix it").await;
         let backup = db.backup().await.unwrap();
         let (event, uuid) = record(&db, "the fix").await;
         let answer = PromptAnswer {
             event: Some(&uuid),
             ..Default::default()
         };
-        db.answer_prompt(id, &answer).await.unwrap();
-        let events = async || db.get_prompt(id).await.unwrap().unwrap().events;
+        db.answer_prompt(&prompt.uuid, &answer).await.unwrap();
+        let events = async || db.get_prompt(prompt.id).await.unwrap().unwrap().events;
         assert_eq!(events().await, [event]);
         let with_fix = db.backup().await.unwrap();
 
@@ -486,7 +560,7 @@ mod tests {
     #[tokio::test]
     async fn prompts_stay_out_of_the_timeline_and_come_back_with_a_restore() {
         let (db, _dir) = test_db().await;
-        let id = ask(&db, "chat", "find the flamingo").await;
+        let id = ask(&db, "chat", "find the flamingo").await.id;
         record(&db, "an event").await;
         let filters = crate::SearchFilters::default();
         let found = db.hybrid_search("flamingo", &filters, 10).await.unwrap();
@@ -518,14 +592,14 @@ mod tests {
     #[tokio::test]
     async fn an_old_prompt_with_a_new_number_stays_in_its_place() {
         let (old, _old_dir) = test_db().await;
-        let first = ask(&old, "chat", "first").await;
+        let first = ask(&old, "chat", "first").await.id;
         // Nobody asks two things in the same millisecond.
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         ask(&old, "chat", "second").await;
         let copy = old.backup().await.unwrap();
         // The memory was lost, and the chat went on in a new one.
         let (db, _dir) = test_db().await;
-        assert_eq!(ask(&db, "chat", "third").await, first);
+        assert_eq!(ask(&db, "chat", "third").await.id, first);
 
         let restored = db.restore_backup(&copy.path).await.unwrap();
         let brought_in = (restored.restored_prompts, restored.renumbered_prompts);
@@ -553,15 +627,15 @@ mod tests {
     #[tokio::test]
     async fn a_restore_completes_a_prompt_but_takes_nothing_from_it() {
         let (db, _dir) = test_db().await;
-        let id = ask(&db, "chat", "fix it").await;
+        let Prompt { id, uuid, .. } = ask(&db, "chat", "fix it").await;
         let without = db.backup().await.unwrap();
-        let (fix, uuid) = record(&db, "the fix").await;
+        let (fix, fix_uuid) = record(&db, "the fix").await;
         let answer = PromptAnswer {
             reply: Some("Fixed."),
             files: &["a.rs".to_owned()],
-            event: Some(&uuid),
+            event: Some(&fix_uuid),
         };
-        db.answer_prompt(id, &answer).await.unwrap();
+        db.answer_prompt(&uuid, &answer).await.unwrap();
         let answered = db.get_prompt(id).await.unwrap().unwrap();
         let with = db.backup().await.unwrap();
 

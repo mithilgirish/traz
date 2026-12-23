@@ -1,7 +1,9 @@
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::SystemTime;
 use traz_core::Event;
@@ -18,6 +20,8 @@ pub struct HookInput {
         alias = "session_id"
     )]
     pub session_id: Option<String>,
+    /// The file in which Claude Code keeps the chat.
+    pub transcript_path: Option<String>,
     pub cwd: Option<String>,
     #[serde(alias = "query", alias = "input", alias = "message")]
     pub prompt: Option<String>,
@@ -97,6 +101,7 @@ pub async fn handle_hook(
 ) -> Result<String> {
     let input: HookInput = serde_json::from_str(stdin_data).unwrap_or(HookInput {
         session_id: None,
+        transcript_path: None,
         cwd: None,
         prompt: None,
         tool_name: None,
@@ -461,17 +466,19 @@ struct ClaudeTurn {
 }
 
 /// A saved prompt (see [`traz_core::prompt`]) that something can still come of.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedPrompt {
-    /// Its number. `None` if it was not saved: what comes of it does not belong
-    /// to an earlier prompt.
-    id: Option<i64>,
+    /// Its UUID, because its number can be another prompt's if the memory was
+    /// deleted or restored. `None` if it was not saved: what comes of it does not
+    /// belong to an earlier prompt.
+    uuid: Option<String>,
+    asked_at: DateTime<Utc>,
     /// The files edited since it was given that were not added to it yet.
     files: Vec<String>,
-    /// Whether Claude has stopped since. It can go on by itself, say because a
-    /// background task has ended, and that still belongs to the prompt until
-    /// there is a newer one.
-    answered: bool,
+    /// Whether Claude has stopped since, by itself or because the user stopped it.
+    /// It can go on by itself, say because a background task has ended, and that
+    /// still belongs to the prompt until there is a newer one.
+    ended: bool,
 }
 
 /// Most files that a turn or a prompt is given.
@@ -698,6 +705,7 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
 
     match event_type {
         "session-init" => {
+            let asked_at = Utc::now();
             remove_stale_turns(&sessions);
             let prompt = input.prompt.as_deref().unwrap_or_default();
             // Claude Code's own messages can also come in the middle of a turn.
@@ -713,7 +721,7 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
                 turn.title = Some(prompt_title(&own, &pasted)).filter(|t| !t.is_empty());
             }
             let record = prompt_record(&own, &pasted);
-            let id = match db.config.saves_prompts() {
+            let uuid = match db.config.saves_prompts() {
                 true => save_prompt(db, input, cwd.as_deref(), &record)
                     .await
                     // Claude Code must get the prompt all the same.
@@ -722,11 +730,20 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
                 false => None,
             };
             // The earlier ones stay, even if no file was edited yet: the user may
-            // have added this one while Claude works on them.
+            // have added this one while Claude works on them. If they stopped
+            // Claude instead, nothing more comes of those.
+            if turn.saved.iter().any(|p| p.uuid.is_some() && !p.ended)
+                && let Some(stopped_at) = input.transcript_path.as_deref().and_then(last_stopped)
+            {
+                for earlier in &mut turn.saved {
+                    earlier.ended |= earlier.asked_at < stopped_at;
+                }
+            }
             turn.saved.push(SavedPrompt {
-                id,
+                uuid,
+                asked_at,
                 files: Vec::new(),
-                answered: false,
+                ended: false,
             });
             turn.prompts.push(record);
         }
@@ -746,14 +763,30 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
                 add_file(&mut turn.files, &file);
                 let latest = turn.saved.len().saturating_sub(1);
                 for (n, prompt) in turn.saved.iter_mut().enumerate() {
-                    if !prompt.answered || n == latest {
+                    if !prompt.ended || n == latest {
                         add_file(&mut prompt.files, &file);
                     }
                 }
             }
         }
         "summarize" => {
-            let _ = fs::remove_file(&state_path);
+            // What Claude does by itself from now on goes to the last prompt. This
+            // comes first, because recording takes a while, and an agent in the
+            // background can edit a file in the meantime.
+            let mut next = ClaudeTurn::default();
+            if db.config.saves_prompts()
+                && let Some(last) = turn.saved.last().filter(|p| p.uuid.is_some())
+            {
+                next.saved.push(SavedPrompt {
+                    files: Vec::new(),
+                    ended: true,
+                    ..last.clone()
+                });
+            }
+            if next.saved.is_empty() || keep_turn(&state_path, &next).is_err() {
+                let _ = fs::remove_file(&state_path);
+            }
+
             let event = match turn.files.is_empty() {
                 true => Ok(None),
                 false => record_work(db, input, &turn).await.map(Some),
@@ -764,23 +797,39 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
             // The reply and the files are kept even if the event is not.
             let recorded = event.as_ref().ok().and_then(Option::as_deref);
             let answered = answer_prompts(db, input, &turn.saved, recorded).await;
-            if let Some(id) = turn.saved.last().and_then(|prompt| prompt.id) {
-                let next = ClaudeTurn {
-                    saved: vec![SavedPrompt {
-                        id: Some(id),
-                        files: Vec::new(),
-                        answered: true,
-                    }],
-                    ..Default::default()
-                };
-                let _ = crate::git::write_atomic(&state_path, &serde_json::to_string(&next)?);
-            }
             return event.and(answered);
         }
         _ => return Ok(()),
     }
-    let _ = crate::git::write_atomic(&state_path, &serde_json::to_string(&turn)?);
+    let _ = keep_turn(&state_path, &turn);
     Ok(())
+}
+
+/// Keep `turn` for the next hook call.
+fn keep_turn(state_path: &Path, turn: &ClaudeTurn) -> Result<()> {
+    crate::git::write_atomic(state_path, &serde_json::to_string(turn)?)
+}
+
+/// When the user last stopped Claude in the middle of its work. No hook runs then,
+/// but Claude Code writes it into the transcript of the chat.
+fn last_stopped(transcript: &str) -> Option<DateTime<Utc>> {
+    const NOTE: &str = "[Request interrupted by user";
+    // A long chat has hundreds of megabytes, and what counts is near the end.
+    const TAIL: u64 = 4 * 1024 * 1024;
+    let mut file = fs::File::open(transcript).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(TAIL);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    let tail = String::from_utf8_lossy(&tail);
+    let mut notes = tail.lines().rev().filter(|line| line.contains(NOTE));
+    notes.find_map(|line| {
+        let entry: Value = serde_json::from_str(line).ok()?;
+        // Other entries can quote it.
+        let text = entry["message"]["content"][0]["text"].as_str()?;
+        let is_one = entry["type"] == "user" && text.starts_with(NOTE);
+        entry["timestamp"].as_str().filter(|_| is_one)?.parse().ok()
+    })
 }
 
 /// Write the `task` event of a turn that edited files. Returns its UUID.
@@ -824,20 +873,20 @@ async fn record_work(db: &Db, input: &HookInput, turn: &ClaudeTurn) -> Result<St
     Ok(event.uuid)
 }
 
-/// Save a prompt with where it was given. Returns its number.
-async fn save_prompt(db: &Db, input: &HookInput, dir: Option<&Path>, text: &str) -> Result<i64> {
+/// Save a prompt with where it was given. Returns its UUID.
+async fn save_prompt(db: &Db, input: &HookInput, dir: Option<&Path>, text: &str) -> Result<String> {
     let (branch, commit) = (
         dir.and_then(crate::git::branch_name_in),
         dir.and_then(crate::git::commit_in),
     );
-    db.save_prompt(&NewPrompt {
+    let new = NewPrompt {
         tool: "claude-code",
         session_id: input.session_id.as_deref(),
         branch: branch.as_deref(),
         commit: commit.as_deref(),
         text,
-    })
-    .await
+    };
+    Ok(db.save_prompt(&new).await?.uuid)
 }
 
 /// Add what came of a turn to its saved prompts: to each the files edited since
@@ -848,17 +897,19 @@ async fn answer_prompts(
     saved: &[SavedPrompt],
     event: Option<&str>,
 ) -> Result<()> {
+    let mut result = Ok(());
     for (n, prompt) in saved.iter().enumerate() {
-        let Some(id) = prompt.id else { continue };
+        let Some(uuid) = &prompt.uuid else { continue };
         let last = n + 1 == saved.len();
         let answer = PromptAnswer {
             reply: input.last_assistant_message.as_deref().filter(|_| last),
             files: &prompt.files,
             event: event.filter(|_| !prompt.files.is_empty()),
         };
-        db.answer_prompt(id, &answer).await?;
+        // If this fails, the next one still gets what came of it.
+        result = result.and(db.answer_prompt(uuid, &answer).await);
     }
-    Ok(())
+    result
 }
 
 /// Remove the saved turns of sessions untouched for a week (a session that
@@ -889,6 +940,8 @@ fn remove_stale_turns(sessions: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::path::PathBuf;
 
     async fn setup_test_env(test_name: &str) -> (Db, std::path::PathBuf) {
         let ts = SystemTime::now()
@@ -1427,10 +1480,26 @@ mod tests {
     }
 
     async fn ask(db: &Db, prompt: &str) -> String {
-        let input = claude("s", serde_json::json!({ "prompt": prompt }));
-        handle_hook(db, "claude", "session-init", &input)
+        let extra = serde_json::json!({ "prompt": prompt, "transcript_path": transcript(db) });
+        handle_hook(db, "claude", "session-init", &claude("s", extra))
             .await
             .unwrap()
+    }
+
+    fn transcript(db: &Db) -> PathBuf {
+        db.path().with_file_name("chat.jsonl")
+    }
+
+    /// Claude Code writes `text` into the transcript of the chat.
+    fn write_transcript(db: &Db, role: &str, text: &str) {
+        let entry = serde_json::json!({
+            "type": role,
+            "message": { "role": role, "content": [{ "type": "text", "text": text }] },
+            "timestamp": Utc::now(),
+        });
+        let mut options = fs::OpenOptions::new();
+        let mut file = options.create(true).append(true).open(transcript(db));
+        writeln!(file.as_mut().unwrap(), "{entry}").unwrap();
     }
 
     async fn edit(db: &Db, file: &str) {
@@ -1536,6 +1605,58 @@ mod tests {
             outcome(&["/repo/two.rs"], 1, "A minute.")
         );
         assert_eq!(db.count_events().await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn nothing_more_comes_of_a_prompt_that_was_stopped() {
+        let (db, _dir) = saving_db().await;
+        write_transcript(&db, "assistant", &"é".repeat(3 << 20));
+        ask(&db, "Migrate to Postgres").await;
+        write_transcript(&db, "user", "[Request interrupted by user]");
+        ask(&db, "Fix the typo in the README").await;
+        edit(&db, "/repo/README.md").await;
+        write_transcript(&db, "user", "[Request interrupted by user for tool use]");
+        ask(&db, "Fix the parser").await;
+        edit(&db, "/repo/parser.rs").await;
+        // Claude still works on this one when the next one comes.
+        for role in ["assistant", "user"] {
+            write_transcript(&db, role, "What is [Request interrupted by user]?");
+        }
+        write_transcript(&db, "assistant", "[Request interrupted by user] is a note.");
+        ask(&db, "and the lexer").await;
+        edit(&db, "/repo/lexer.rs").await;
+        stop(&db, "Both are fixed.").await;
+        let parser = ["/repo/parser.rs", "/repo/lexer.rs"];
+        for (id, expected) in [
+            (1, outcome(&[], 0, "")),
+            (2, outcome(&["/repo/README.md"], 1, "")),
+            (3, outcome(&parser, 1, "")),
+            (4, outcome(&["/repo/lexer.rs"], 1, "Both are fixed.")),
+        ] {
+            assert_eq!(came_of(&db, id).await, expected, "p{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_reply_does_not_go_to_a_prompt_of_another_chat() {
+        let (lost, lost_dir) = saving_db().await;
+        ask(&lost, "Run the tests").await;
+        stop(&lost, "They run in the background.").await;
+        // The database is replaced, and there p1 is a prompt of another chat.
+        let (db, dir) = saving_db().await;
+        let other = claude("t", serde_json::json!({ "prompt": "Is Redis up?" }));
+        handle_hook(&db, "claude", "session-init", &other)
+            .await
+            .unwrap();
+        for file in fs::read_dir(lost_dir.path().join("sessions")).unwrap() {
+            let file = file.unwrap();
+            let to = dir.path().join("sessions").join(file.file_name());
+            fs::copy(file.path(), to).unwrap();
+        }
+        edit(&db, "/repo/a.rs").await;
+        stop(&db, "They pass now.").await;
+        assert_eq!(db.count_events().await.unwrap(), 1);
+        assert_eq!(came_of(&db, 1).await, outcome(&[], 0, ""));
     }
 
     #[tokio::test]
@@ -1761,30 +1882,67 @@ mod tests {
         assert_eq!(first_line(&"x".repeat(200), 10).chars().count(), 10);
     }
 
+    fn git(repo: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Make a repository at `repo`, with the file a.txt in its only commit.
+    fn make_repo(repo: &Path) {
+        fs::create_dir_all(repo).unwrap();
+        fs::write(repo.join("a.txt"), "one\n").unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "Dev"],
+            &["config", "user.email", "dev@example.com"],
+            &["config", "commit.gpgsign", "false"],
+            &["add", "a.txt"],
+            &["commit", "-q", "-m", "first"],
+        ] {
+            git(repo, args);
+        }
+    }
+
+    #[tokio::test]
+    async fn work_that_is_done_while_a_turn_is_recorded_is_not_lost() {
+        let (db, dir) = saving_db().await;
+        let repo = dir.path().join("repo");
+        make_repo(&repo);
+        // While git makes the diff, this shows what the hook of an agent in the
+        // background would find and add to.
+        let look = "cat ../sessions/claude_turn_* > ../found; cat";
+        git(&repo, &["config", "filter.look.clean", look]);
+        fs::write(repo.join(".gitattributes"), "a.txt filter=look\n").unwrap();
+        fs::write(repo.join("a.txt"), "two\n").unwrap();
+
+        ask(&db, "Change it").await;
+        let tool_input = serde_json::json!({ "file_path": repo.join("a.txt") });
+        let mut extra = serde_json::json!({ "cwd": repo, "tool_input": tool_input });
+        extra["tool_name"] = "Edit".into();
+        handle_hook(&db, "claude", "file-edit", &claude("s", extra))
+            .await
+            .unwrap();
+        stop(&db, "Changed.").await;
+        assert_eq!(came_of(&db, 1).await, outcome(&["a.txt"], 1, "Changed."));
+        let found = fs::read_to_string(dir.path().join("found")).unwrap();
+        let found: ClaudeTurn = serde_json::from_str(&found).unwrap();
+        assert!(found.files.is_empty() && found.prompts.is_empty());
+        assert_eq!(found.saved.len(), 1);
+    }
+
     #[tokio::test]
     async fn a_turn_diff_includes_new_files_and_ignores_files_outside_the_repo() {
         let (db, dir) = setup_test_env("claude_diff").await;
         let repo = dir.join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&repo)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.name", "Dev"]);
-        git(&["config", "user.email", "dev@example.com"]);
-        git(&["config", "commit.gpgsign", "false"]);
-        fs::write(repo.join("a.txt"), "one\n").unwrap();
-        git(&["add", "a.txt"]);
-        git(&["commit", "-q", "-m", "first"]);
+        make_repo(&repo);
         // Claude edits a tracked file, writes a new one, and updates its
         // own plan file outside the repository.
         fs::write(repo.join("a.txt"), "two\n").unwrap();

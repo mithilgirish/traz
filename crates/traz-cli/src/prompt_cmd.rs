@@ -119,7 +119,7 @@ async fn delete(db: &Db, ids: Option<Vec<i64>>, confirmation: Confirmation<'_>) 
         return Ok(false);
     }
     let count = prompts.len();
-    let events = events_of(&prompts);
+    let events = event_list(&db.events_with_prompts(ids.as_deref()).await?);
     if matches!(confirmation, Confirmation::Ask(_)) {
         if ids.is_some() {
             print_info("These prompts will be deleted for good:");
@@ -163,13 +163,9 @@ async fn delete(db: &Db, ids: Option<Vec<i64>>, confirmation: Confirmation<'_>) 
     Ok(true)
 }
 
-/// The events that came of `prompts`, by their numbers. They have the prompt as
-/// their title, so deleting it does not remove its text.
-fn events_of(prompts: &[Prompt]) -> Option<String> {
+/// The events `ids` in words, or `None` if there are none.
+fn event_list(ids: &[i64]) -> Option<String> {
     const NAMED: usize = 20;
-    let mut ids: Vec<i64> = prompts.iter().flat_map(|p| p.events.clone()).collect();
-    ids.sort_unstable();
-    ids.dedup();
     let named: Vec<_> = ids.iter().take(NAMED).map(i64::to_string).collect();
     let named = named.join(", ");
     match ids.len() {
@@ -433,6 +429,15 @@ mod tests {
         assert!(!delete(&db, None, Confirmation::Given).await.unwrap());
     }
 
+    #[test]
+    fn events_are_named_up_to_a_point() {
+        assert_eq!(event_list(&[]), None);
+        assert_eq!(event_list(&[7]).as_deref(), Some("event 7"));
+        assert_eq!(event_list(&[1, 7]).as_deref(), Some("events 1, 7"));
+        let many = event_list(&(1..=23).collect::<Vec<_>>()).unwrap();
+        assert!(many.ends_with("19, 20 and 3 more"), "{many}");
+    }
+
     #[tokio::test]
     async fn a_prompt_is_printed_with_what_came_of_it() {
         let (db, _dir) = db_with(&["first", "Fix the test\nIt fails on Windows.", "thanks"]).await;
@@ -445,7 +450,8 @@ mod tests {
             files: &files,
             event: Some(&event.uuid),
         };
-        db.answer_prompt(2, &answer).await.unwrap();
+        let uuid = known(&db, 2).await.unwrap().uuid;
+        db.answer_prompt(&uuid, &answer).await.unwrap();
         // Tests have no terminal, so there are no colours.
         let prompt = known(&db, 2).await.unwrap();
         assert_eq!(
@@ -477,15 +483,6 @@ mod tests {
         let first = known(&db, 1).await.unwrap();
         assert_eq!(entry(&first, 2), ["p1  first  [just now · main]"]);
 
-        // Deleting it leaves the event, and that has the prompt as its title.
-        assert_eq!(events_of(std::slice::from_ref(&first)), None);
-        let mut both = [prompt.clone(), first];
-        assert_eq!(events_of(&both).as_deref(), Some("event 1"));
-        both[1].events = vec![1, 7];
-        assert_eq!(events_of(&both).as_deref(), Some("events 1, 7"));
-        both[1].events = (1..=23).collect();
-        let events = events_of(&both).unwrap();
-        assert!(events.ends_with("19, 20 and 3 more"), "{events}");
         for command in [
             &["list", "-n", "1"][..],
             &["search", "clock"],

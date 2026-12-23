@@ -160,7 +160,8 @@ mod tests {
             reply: Some("**Fixed.** The clock was read twice.\n\nMore."),
             ..Default::default()
         };
-        db.answer_prompt(1, &answer).await.unwrap();
+        let uuid = db.get_prompt(1).await.unwrap().unwrap().uuid;
+        db.answer_prompt(&uuid, &answer).await.unwrap();
         let day = chrono::Utc::now().format("%Y-%m-%d");
 
         let list = call(&db, json!({})).await.unwrap();
@@ -201,7 +202,8 @@ mod tests {
             files: &files,
             event: Some(&event.uuid),
         };
-        db.answer_prompt(2, &answer).await.unwrap();
+        let uuid = db.get_prompt(2).await.unwrap().unwrap().uuid;
+        db.answer_prompt(&uuid, &answer).await.unwrap();
         let shown = call(&db, json!({ "id": "P2" })).await.unwrap();
         let (first, rest) = shown.split_once('\n').unwrap();
         assert!(
