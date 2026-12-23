@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use traz_core::note::{NOTE_PERSON, parse_note_id};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -17,6 +18,8 @@ use clap::{Parser, Subcommand};
                   traz recap\n  \
                   traz context\n  \
                   traz show 42\n  \
+                  traz note \"Try the new cache\"\n  \
+                  traz notes\n  \
                   traz capture\n  \
                   traz setup claude\n  \
                   traz doctor\n  \
@@ -378,10 +381,45 @@ pub enum Commands {
         yes: bool,
     },
 
-    /// Show full details of a specific event
+    /// Write an internal note: an idea, a to-do, something to remember
+    ///
+    /// Internal notes are kept apart from the timeline, and you and your AI
+    /// agents can both read them. The first line is the note's title.
+    ///
+    /// Without any text, it opens an editor, or reads the note from a pipe:
+    /// `git diff --stat | traz note`.
+    Note {
+        /// The note
+        #[arg(value_name = "TEXT")]
+        words: Vec<String>,
+
+        /// Text below the title (`-` reads it from a pipe)
+        #[arg(long, allow_hyphen_values = true)]
+        text: Option<String>,
+
+        /// Keep the note at the top of the list
+        #[arg(long)]
+        pin: bool,
+
+        /// The AI agent that writes the note (it is yours without this)
+        #[arg(long, default_value = NOTE_PERSON, hide_default_value = true)]
+        tool: String,
+    },
+
+    /// Open the internal notes, or list, search and change them
+    ///
+    /// Without a command, it opens the notes page of the terminal UI. Where
+    /// the output is not a terminal, it lists the open notes instead.
+    Notes {
+        #[command(subcommand)]
+        command: Option<NotesCommand>,
+    },
+
+    /// Show full details of a specific event, or an internal note
     Show {
-        /// Event ID to display
-        id: i64,
+        /// Event ID, such as 42, or an internal note's, such as n3
+        #[arg(value_parser = shown)]
+        id: Shown,
 
         /// Output as raw JSON
         #[arg(long, default_value_t = false)]
@@ -499,10 +537,216 @@ pub enum Commands {
     },
 }
 
+/// What to do with the internal notes.
+#[derive(Subcommand, Debug)]
+pub enum NotesCommand {
+    /// List the open notes
+    List {
+        /// List the notes that are done instead
+        #[arg(long, group = "which")]
+        done: bool,
+
+        /// List the recently deleted notes instead
+        #[arg(long, group = "which")]
+        deleted: bool,
+
+        /// List the open, done and recently deleted notes
+        #[arg(long, group = "which")]
+        all: bool,
+
+        /// Output as raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Find the open and done notes that contain all of the given words
+    Search {
+        /// The words, in any order
+        #[arg(required = true)]
+        words: Vec<String>,
+
+        /// Output as raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show a whole note
+    Show {
+        /// The note, such as n3
+        #[arg(value_name = "NOTE", value_parser = note_id)]
+        id: i64,
+
+        /// Output as raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Change a note
+    ///
+    /// Without an option, it opens the note in an editor.
+    Edit {
+        /// The note, such as n3
+        #[arg(value_name = "NOTE", value_parser = note_id)]
+        id: i64,
+
+        /// Replace the title
+        #[arg(long, allow_hyphen_values = true)]
+        title: Option<String>,
+
+        /// Replace the text below the title (`-` reads it from a pipe)
+        #[arg(long, allow_hyphen_values = true, conflicts_with = "append")]
+        text: Option<String>,
+
+        /// Add this below the text (`-` reads it from a pipe)
+        #[arg(long, allow_hyphen_values = true)]
+        append: Option<String>,
+
+        /// The AI agent that changes the note (it is you without this)
+        #[arg(long, default_value = NOTE_PERSON, hide_default_value = true)]
+        tool: String,
+    },
+
+    /// Mark notes as done
+    Done {
+        /// The notes, such as n3 n5
+        #[arg(value_name = "NOTE", required = true, value_parser = note_id)]
+        ids: Vec<i64>,
+    },
+
+    /// Mark notes that are done as open again
+    Open {
+        /// The notes, such as n3 n5
+        #[arg(value_name = "NOTE", required = true, value_parser = note_id)]
+        ids: Vec<i64>,
+    },
+
+    /// Keep notes at the top of the list
+    Pin {
+        /// The notes, such as n3 n5
+        #[arg(value_name = "NOTE", required = true, value_parser = note_id)]
+        ids: Vec<i64>,
+    },
+
+    /// Stop keeping notes at the top of the list
+    Unpin {
+        /// The notes, such as n3 n5
+        #[arg(value_name = "NOTE", required = true, value_parser = note_id)]
+        ids: Vec<i64>,
+    },
+
+    /// Delete notes; `traz notes restore` can bring them back for 30 days
+    Delete {
+        /// The notes, such as n3 n5
+        #[arg(value_name = "NOTE", required = true, value_parser = note_id)]
+        ids: Vec<i64>,
+
+        /// Delete them for good, after asking
+        #[arg(long)]
+        forever: bool,
+
+        /// With --forever, delete without asking for confirmation
+        #[arg(short, long, requires = "forever")]
+        yes: bool,
+    },
+
+    /// Bring deleted notes back
+    Restore {
+        /// The notes, such as n3 n5
+        #[arg(value_name = "NOTE", required = true, value_parser = note_id)]
+        ids: Vec<i64>,
+    },
+}
+
+/// What `traz show` is to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    Event(i64),
+    Note(i64),
+}
+
+fn shown(text: &str) -> Result<Shown, String> {
+    match text.parse() {
+        Ok(id) => Ok(Shown::Event(id)),
+        Err(_) => parse_note_id(text).map(Shown::Note).ok_or_else(|| {
+            "expected an event's number, such as 42, or an internal note's, such as n3".to_owned()
+        }),
+    }
+}
+
+fn note_id(text: &str) -> Result<i64, String> {
+    parse_note_id(text).ok_or_else(|| "expected a note's number, such as n3".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    fn parse(args: &[&str]) -> Result<Commands, String> {
+        Cli::try_parse_from(std::iter::once("traz").chain(args.iter().copied()))
+            .map(|cli| cli.command.expect("a command"))
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_note_needs_no_quotes() {
+        for args in [
+            &["note", "buy", "milk", "--pin"][..],
+            &["note", "--pin", "buy milk"],
+        ] {
+            let Commands::Note {
+                words,
+                text,
+                pin,
+                tool,
+            } = parse(args).unwrap()
+            else {
+                panic!("{args:?}");
+            };
+            assert_eq!(words.join(" "), "buy milk");
+            assert_eq!((text, pin, tool.as_str()), (None, true, "user"));
+        }
+        // A list as text starts with a hyphen.
+        let Ok(Commands::Note { text, .. }) = parse(&["note", "List", "--text", "- a\n- b"]) else {
+            panic!();
+        };
+        assert_eq!(text.as_deref(), Some("- a\n- b"));
+        // A mistyped option is an error, not part of the note.
+        let err = parse(&["note", "buy", "milk", "--pinn"]).unwrap_err();
+        assert!(err.contains("--pinn"), "{err}");
+    }
+
+    #[test]
+    fn notes_and_events_are_told_apart() {
+        let id = |arg| match parse(&["show", arg]) {
+            Ok(Commands::Show { id, .. }) => Ok(id),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(id("3"), Ok(Shown::Event(3)));
+        assert_eq!(id("n3"), Ok(Shown::Note(3)));
+        assert_eq!(id("N3"), Ok(Shown::Note(3)));
+        let err = id("abc").unwrap_err();
+        assert!(err.contains("such as n3"), "{err}");
+
+        // Where only a note can be meant, a plain number will do.
+        let Ok(Commands::Notes {
+            command: Some(NotesCommand::Done { ids }),
+        }) = parse(&["notes", "done", "n3", "5"])
+        else {
+            panic!();
+        };
+        assert_eq!(ids, [3, 5]);
+        for args in [
+            &["notes", "done"][..],
+            &["notes", "done", "x"],
+            &["notes", "list", "--done", "--all"],
+            &["notes", "edit", "n1", "--text", "a", "--append", "b"],
+            &["notes", "delete", "n1", "--yes"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
 
     #[test]
     fn the_command_line_is_well_formed() {

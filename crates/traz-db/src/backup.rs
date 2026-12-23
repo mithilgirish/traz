@@ -45,6 +45,11 @@
 //! in within one `IMMEDIATE` transaction that starts with a safety backup of
 //! the current memory. Backups from older traz versions, whose tables may
 //! lack newer columns, restore with those columns left at their defaults.
+//!
+//! Only events are replaced. Internal notes are merged, so that a restore,
+//! usually done to undo a delete in the timeline, never removes a note or
+//! takes back a later change to one: see
+//! [`crate::queries::notes::merge_notes`].
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -54,6 +59,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 
 use crate::database::Db;
 use crate::queries::dag::{count, finish};
+use crate::queries::notes::{MergedNotes, merge_notes};
 
 const BACKUP_DIR: &str = "backups";
 const AUTO_PREFIX: &str = "auto-";
@@ -154,6 +160,8 @@ pub struct BackupSummary {
     pub events: u64,
     /// Timestamp of the newest event, if any.
     pub newest_event_at: Option<String>,
+    /// Internal notes, without the deleted ones.
+    pub notes: u64,
 }
 
 /// Result of [`Db::restore_backup`].
@@ -161,6 +169,11 @@ pub struct BackupSummary {
 pub struct RestoreOutcome {
     pub restored_events: u64,
     pub restored_embeddings: u64,
+    /// Internal notes added from the backup, or replaced with its version
+    /// because that was the later one.
+    pub restored_notes: u64,
+    /// How many of these got a new number, because another note has theirs.
+    pub renumbered_notes: u64,
     /// Events that were in the database before the restore.
     pub replaced_events: u64,
     /// The backup of the memory as it was just before the restore, unless
@@ -337,9 +350,23 @@ impl Db {
                 )
                 .await?;
             let row = rows.next().await?.context("COUNT returned no row")?;
+            let notes = if table_exists(&self.conn, SOURCE, "notes").await? {
+                let mut rows = self
+                    .conn
+                    .query(
+                        &format!("SELECT COUNT(*) FROM {SOURCE}.notes WHERE deleted_at IS NULL"),
+                        (),
+                    )
+                    .await?;
+                let row = rows.next().await?.context("COUNT returned no row")?;
+                row.get::<i64>(0)?.max(0) as u64
+            } else {
+                0
+            };
             Ok(BackupSummary {
                 events: row.get::<i64>(0)?.max(0) as u64,
                 newest_event_at: row.get::<Option<String>>(1)?,
+                notes,
             })
         }
         .await;
@@ -347,7 +374,8 @@ impl Db {
         result
     }
 
-    /// Replace all memory with the contents of the backup at `source`.
+    /// Replace the timeline with that of the backup at `source`, and bring in
+    /// the internal notes that are missing here or were changed later there.
     ///
     /// The current memory is backed up first (unless automatic backups are
     /// off), and everything happens in one transaction: if anything fails,
@@ -380,7 +408,8 @@ impl Db {
     async fn restore_in_tx(&self, tx: &libsql::Transaction) -> Result<RestoreOutcome> {
         let replaced_events = count(tx, "SELECT COUNT(*) FROM main.events", ()).await?;
         // An empty database has nothing to lose, so it is not backed up.
-        let safety_backup = if replaced_events > 0 {
+        let notes = count(tx, "SELECT COUNT(*) FROM main.notes", ()).await?;
+        let safety_backup = if replaced_events > 0 || notes > 0 {
             self.backup_before_delete("restore").await?
         } else {
             None
@@ -434,9 +463,19 @@ impl Db {
         tx.execute("INSERT INTO events_fts(events_fts) VALUES('rebuild')", ())
             .await?;
 
+        // Backups from before there were notes have no such table.
+        let notes = if table_exists(tx, SOURCE, "notes").await? {
+            let columns = shared_columns(tx, "notes").await?;
+            merge_notes(tx, SOURCE, &columns).await?
+        } else {
+            MergedNotes::default()
+        };
+
         Ok(RestoreOutcome {
             restored_events,
             restored_embeddings,
+            restored_notes: notes.restored,
+            renumbered_notes: notes.renumbered,
             replaced_events,
             safety_backup,
         })

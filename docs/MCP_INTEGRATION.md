@@ -27,6 +27,8 @@ When a tool connects, traz sends it short instructions: read the latest events a
 | `traz_checkpoint` | Save where a session got to, so a new chat can pick it up |
 | `traz_rollback` | Forget what this client (or one of its subagents) wrote since its own last checkpoint |
 | `traz_rollup` | Fold a subagent's events into one summary |
+| `traz_notes` | From v0.1.2: list the [internal notes](#internal-notes), or read one |
+| `traz_save_note` | From v0.1.2: write an internal note, or change one, when you ask for it |
 
 Three more are off by default because they may change: `traz_timeline`, `traz_delete` and `traz_compress`. Set `TRAZ_EXPERIMENTAL=1` in the server's environment to turn them on.
 
@@ -45,6 +47,28 @@ Token counts are estimates (3.5 bytes per token), so treat a budget as approxima
 ### Checkpoints
 
 When a chat gets long, the agent calls `traz_checkpoint` with a summary of where things stand, and you start a new chat. The new session calls `traz_recent`, finds the checkpoint, and carries on from it.
+
+### Internal notes
+
+From v0.1.2, agents can read and write your [internal notes](USER_GUIDE.md#internal-notes): rough notes, ideas and to-dos, numbered `n1`, `n2` and so on.
+
+- **`traz_notes`** lists the open notes, one line each. `state` (`open`, `done` or `all`) and `query` (words that a note must contain) choose which, and `id` returns the whole of one note. `traz_show` takes `n3`, too.
+- **`traz_save_note`** writes a new note (`title`, `text`, `pinned`). With an `id` it changes that note: `append` adds to its text, `text` replaces it, and `done: true` marks it as done.
+
+```json
+{ "name": "traz_save_note", "arguments": { "title": "Login test is flaky on Windows", "text": "Failed twice in CI today." } }
+{ "name": "traz_notes", "arguments": { "id": "n3" } }
+{ "name": "traz_save_note", "arguments": { "id": "n3", "done": true } }
+```
+
+The notes are yours, so the instructions tell agents to read or write one only when you ask for it, and not to start on one by themselves. The server itself sees to these:
+
+- **No deleting.** There is no tool that deletes a note. You do that in the terminal UI or on the command line.
+- **No blind overwriting.** `text` replaces a note only if the agent has read it in this session and nobody has changed it since. Otherwise the call is refused, and the agent is told to read the note first. A new `title` is refused, too, if the note was changed after the agent read it. `append` always works, and an empty `title` or `text` changes nothing.
+- **Names.** Every note records who wrote it and who changed it last, by the client's name (see [Event ownership](#event-ownership)).
+- **Clear errors.** An argument with an unknown name or of the wrong type is refused, and the error says what is expected.
+
+When Claude Code starts a session, traz tells it how many notes are open, but not what they say.
 
 ## Event ownership
 

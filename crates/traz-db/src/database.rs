@@ -296,6 +296,11 @@ impl Db {
                 .await?;
         }
 
+        // Step 6: Create the table of internal notes
+        self.conn
+            .execute_batch(crate::queries::notes::CREATE_TABLE)
+            .await?;
+
         Ok(())
     }
 

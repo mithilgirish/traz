@@ -58,6 +58,12 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
     print_info(&format!(
         "Current memory: {current} event(s). Restoring replaces all of it."
     ));
+    if summary.notes > 0 {
+        print_info(
+            "Internal notes are not replaced: those that are missing here or newer in the \
+             backup are brought in.",
+        );
+    }
     let backups_off = db.config.backup_keep == 0;
     if backups_off && current > 0 {
         print_warning(
@@ -91,12 +97,26 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string())
     ));
+    if outcome.restored_notes > 0 {
+        print_success(&format!(
+            "Brought in {} internal note(s).{}",
+            outcome.restored_notes,
+            match outcome.renumbered_notes {
+                0 => String::new(),
+                n => format!(" {n} got a new number, because another note has theirs."),
+            }
+        ));
+    }
     match outcome.safety_backup {
-        Some(safety) => print_info(&format!(
-            "The {} event(s) it replaced were backed up first. To undo: traz restore {}",
-            outcome.replaced_events,
-            safety.file_name()
-        )),
+        Some(safety) => {
+            print_info(&format!(
+                "The memory as it was before is backed up. To undo: traz restore {}",
+                safety.file_name()
+            ));
+            if outcome.restored_notes > 0 {
+                print_info("Undoing it leaves the internal notes as they are now.");
+            }
+        }
         None if outcome.replaced_events == 0 => {}
         None => print_warning("The replaced memory was not backed up (backup_keep = 0)."),
     }

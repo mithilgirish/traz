@@ -1,9 +1,149 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::cmp::min;
+use std::collections::HashSet;
 
 use traz_db::RewindScope;
 
 use crate::app::{App, AppMode, CompressDialog, ConfirmAction, MAX_COMPRESS_NOTE};
+use crate::notes;
+
+/// The character that `key` types, if it types one. With Ctrl or Alt a key is
+/// a shortcut, but with both it is text: that is how Windows reports AltGr,
+/// which types "@" and "{" on many keyboards.
+pub(crate) fn typed_char(key: &KeyEvent) -> Option<char> {
+    let KeyCode::Char(c) = key.code else {
+        return None;
+    };
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    (ctrl == alt).then_some(c)
+}
+
+/// Where a terminal does not mark pasted text, this many keys without a pause
+/// are taken for it. Nobody types that fast.
+pub(crate) const PASTED_KEYS: usize = 4;
+
+/// Said when something is pasted where nothing can be typed. It also tells
+/// somebody who typed that fast why nothing happened.
+pub(crate) const PASTE_IGNORED: &str = "Pasted text is ignored here";
+
+/// The text that `key` adds when it is part of pasted text.
+pub(crate) fn pasted_char(key: &KeyEvent) -> Option<char> {
+    match key.code {
+        KeyCode::Enter => Some('\n'),
+        KeyCode::Tab => Some('\t'),
+        _ => typed_char(key),
+    }
+}
+
+/// Whether `event` is a key that types text, or its release.
+pub(crate) fn is_text_key(event: &Event) -> bool {
+    matches!(event, Event::Key(key) if pasted_char(key).is_some())
+}
+
+/// The events in which something is typed, without those in which a key is only
+/// let go. `keys_down` holds the characters whose keys are down.
+///
+/// Windows reports a character that is on no key, such as a pasted "…" or an
+/// Alt code, by a release alone. So a release is taken for typed text if no key
+/// is down that it could belong to.
+///
+/// It can also be the end of a shortcut whose start went somewhere else: the
+/// Ctrl+V that the terminal pastes for, or the one that led to this window. So
+/// it does not count if Ctrl or Alt is down, if the character does have a key,
+/// or, for an ASCII one, if it comes alone.
+fn typed_events(events: Vec<Event>, keys_down: &mut Vec<char>) -> Vec<Event> {
+    let pressed = events.iter().filter_map(|event| match event {
+        Event::Key(key) if key.kind != KeyEventKind::Release => match key.code {
+            KeyCode::Char(c) => Some(c),
+            _ => None,
+        },
+        _ => None,
+    });
+    let pressed: HashSet<char> = pressed.collect();
+    // Where one Latin letter or digit has a key, they all do.
+    let has_latin_keys = pressed.iter().any(char::is_ascii_alphanumeric);
+    let typed = events.into_iter().filter_map(|event| {
+        let Event::Key(key) = event else {
+            return Some(event);
+        };
+        let released = key.kind == KeyEventKind::Release;
+        let KeyCode::Char(c) = key.code else {
+            return (!released).then_some(event);
+        };
+        let down = keys_down.iter().position(|k| *k == c);
+        if !released {
+            // The release of an emoji is not reported.
+            if down.is_none() && c.len_utf16() == 1 {
+                keys_down.push(c);
+            }
+            return Some(event);
+        }
+        if let Some(down) = down {
+            keys_down.remove(down);
+            return None;
+        }
+        // With Shift let go first, "!" is released as "1".
+        if keys_down.pop().is_some() {
+            return None;
+        }
+        let has_a_key = pressed.contains(&c) || (has_latin_keys && c.is_ascii_alphanumeric());
+        let alone = c.is_ascii() && pressed.is_empty();
+        let typed = typed_char(&key).is_some() && !has_a_key && !alone;
+        typed.then(|| Event::Key(KeyCode::Char(c).into()))
+    });
+    typed.collect()
+}
+
+/// Handle everything that arrived since the screen was drawn last. Returns
+/// whether to quit.
+///
+/// `windows` is for what is special there. Pasted text is not marked, there is
+/// a key for every character: such bursts are turned back into pasted text, so
+/// that a pasted line break does not continue a list, and a pasted "uy" is no
+/// command that deletes something. And see [`typed_events`].
+pub async fn handle_events(
+    app: &mut App,
+    mut events: Vec<Event>,
+    windows: bool,
+) -> anyhow::Result<bool> {
+    if windows {
+        events = typed_events(events, &mut app.keys_down);
+    }
+    let mut events = events
+        .into_iter()
+        .filter(|e| !matches!(e, Event::Key(key) if key.kind == KeyEventKind::Release))
+        .peekable();
+    while let Some(event) = events.next() {
+        match event {
+            Event::Paste(text) => handle_paste(app, &text).await,
+            Event::Key(key) => {
+                let mut burst = vec![key];
+                while let Some(Event::Key(next)) = events.next_if(|next| {
+                    windows
+                        && pasted_char(&key).is_some()
+                        && matches!(next, Event::Key(next) if pasted_char(next).is_some())
+                }) {
+                    burst.push(next);
+                }
+                // The same key over and over is one that is held down.
+                let held = burst.iter().all(|k| k.code == key.code);
+                if burst.len() >= PASTED_KEYS && !held {
+                    let text: String = burst.iter().filter_map(pasted_char).collect();
+                    handle_paste(app, &text).await;
+                    continue;
+                }
+                for key in burst {
+                    if handle_input(app, key).await? {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
 
 /// "branch 'x'", or "events outside git" when there is no branch.
 pub(crate) fn branch_label(branch: Option<&str>) -> String {
@@ -125,14 +265,21 @@ fn push_note(note: &mut String, text: &str) {
     }
 }
 
-/// Pasted text (terminals with bracketed paste deliver it in one piece).
-/// Only the compress note takes it; elsewhere a paste is ignored rather than
-/// being read as a burst of commands.
-pub fn handle_paste(app: &mut App, text: &str) {
-    if let AppMode::Confirm(ConfirmAction::Compress(dialog)) = &mut app.mode
-        && dialog.editing_note
-    {
-        push_note(&mut dialog.note, text);
+/// Pasted text (terminals with bracketed paste deliver it in one piece). It
+/// goes where typing goes: into a note, a search or the compress summary.
+/// Elsewhere a paste is ignored, which is said, rather than being read as a
+/// burst of commands.
+pub async fn handle_paste(app: &mut App, text: &str) {
+    match &mut app.mode {
+        AppMode::Confirm(ConfirmAction::Compress(dialog)) if dialog.editing_note => {
+            push_note(&mut dialog.note, text);
+        }
+        AppMode::Search => {
+            push_note(&mut app.search_query, text);
+            app.filter_events().await;
+        }
+        AppMode::Notes => notes::paste(app, text),
+        _ => app.set_status(PASTE_IGNORED),
     }
 }
 
@@ -153,15 +300,11 @@ async fn handle_compress_key(
             KeyCode::Backspace => {
                 dialog.note.pop();
             }
-            // Ctrl/Alt chords are shortcuts, not text.
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                push_note(&mut dialog.note, &c.to_string());
+            _ => {
+                if let Some(c) = typed_char(&key) {
+                    push_note(&mut dialog.note, &c.to_string());
+                }
             }
-            _ => {}
         }
         app.mode = AppMode::Confirm(ConfirmAction::Compress(dialog));
         return Ok(());
@@ -284,10 +427,11 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
         return Ok(false);
     }
     if key.code == KeyCode::Char('?')
-        && matches!(
-            app.mode,
-            AppMode::List | AppMode::Detail(_) | AppMode::Diff(_)
-        )
+        && match app.mode {
+            AppMode::List | AppMode::Detail(_) | AppMode::Diff(_) => true,
+            AppMode::Notes => !notes::is_typing(app),
+            _ => false,
+        }
     {
         app.show_help = true;
         return Ok(false);
@@ -295,9 +439,13 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
 
     match &app.mode {
         AppMode::List => match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => {
-                return Ok(true);
+            KeyCode::Char('q') => return Ok(true),
+            KeyCode::Esc if !app.search_query.is_empty() => {
+                app.search_query.clear();
+                app.filter_events().await;
             }
+            KeyCode::Esc => return Ok(app.leave_page()),
+            KeyCode::Char('n') | KeyCode::Tab | KeyCode::BackTab => notes::open(app).await,
             KeyCode::Up | KeyCode::Char('k') => {
                 app.selected = app.selected.saturating_sub(1);
             }
@@ -460,6 +608,12 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
                             return Ok(false);
                         }
                     }
+                    ConfirmAction::PurgeNote { id, .. } => {
+                        let id = *id;
+                        app.mode = AppMode::Notes;
+                        notes::purge(app, id).await;
+                        return Ok(false);
+                    }
                     // Handled by `handle_compress_key`.
                     ConfirmAction::Compress(_) => {}
                 }
@@ -546,6 +700,7 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
             }
             _ => {}
         },
+        AppMode::Notes => return notes::handle_key(app, key).await,
     }
 
     Ok(false)
@@ -1238,21 +1393,21 @@ mod tests {
     #[tokio::test]
     async fn pastes_go_into_the_note_only() {
         let (_dir, mut app) = app_with_old_events(1).await;
-        handle_paste(&mut app, "y");
+        handle_paste(&mut app, "y").await;
         assert_eq!(app.mode, AppMode::List, "a paste is not a command");
 
         handle_input(&mut app, press(KeyCode::Char('c')))
             .await
             .unwrap();
-        handle_paste(&mut app, "ignored while not typing");
+        handle_paste(&mut app, "ignored while not typing").await;
         assert_eq!(compress_state(&app).note, "");
         handle_input(&mut app, press(KeyCode::Char('e')))
             .await
             .unwrap();
-        handle_paste(&mut app, "line one\r\nline two\n\nyes\u{7}");
+        handle_paste(&mut app, "line one\r\nline two\n\nyes\u{7}").await;
         assert_eq!(compress_state(&app).note, "line one line two yes");
 
-        handle_paste(&mut app, &"x".repeat(2 * MAX_COMPRESS_NOTE));
+        handle_paste(&mut app, &"x".repeat(2 * MAX_COMPRESS_NOTE)).await;
         assert_eq!(compress_state(&app).note.chars().count(), MAX_COMPRESS_NOTE);
     }
 

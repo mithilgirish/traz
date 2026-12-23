@@ -3,9 +3,12 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use traz_core::note::NoteState;
 
 use crate::app::{App, AppMode, ConfirmAction};
 use crate::diff::render_diff;
+use crate::editor::columns;
+use crate::notes::Focus;
 
 // Dynamic Developer Color Theme (Catppuccin Mocha & Latte inspired)
 pub struct Theme {
@@ -179,82 +182,21 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ])
         .split(f.area());
 
-    // 1. Draw Sleek Header Title Bar (Dual-Tone Powerline wedge)
-    let total_count = app.total_count;
+    // 1. The header with the two pages
+    draw_header(f, app, &theme, chunks[0]);
 
-    let title_spans = vec![
-        Span::styled(
-            " TRAZ ",
-            Style::default()
-                .bg(theme.blue)
-                .fg(theme.bg_dark)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("", Style::default().bg(theme.panel_bg).fg(theme.blue)),
-        Span::styled(
-            "  Timeline Explorer  ",
-            Style::default()
-                .bg(theme.panel_bg)
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("", Style::default().bg(theme.bg_dark).fg(theme.panel_bg)),
-        Span::styled(
-            format!("  {} ", event_count_label(app, total_count)),
-            Style::default().fg(theme.text_muted),
-        ),
-    ];
-    let mut title_spans = title_spans;
-    if let Some(n) = app.arrivals() {
-        title_spans.push(Span::styled(
-            format!(" +{n} new "),
-            Style::default()
-                .fg(theme.green)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    let title_bar =
-        Paragraph::new(Line::from(title_spans)).style(Style::default().bg(theme.bg_dark));
-    f.render_widget(title_bar, chunks[0]);
-
-    // 2. Draw Main workspace area based on mode
+    // 2. The page, and a dialog over it
     let main_area = chunks[1];
-    let mode = app.mode.clone();
-    match &mode {
-        AppMode::List | AppMode::Search => {
-            draw_list_view(f, app, &theme, main_area);
-        }
-        AppMode::Detail(id) => {
-            draw_detail_view(f, app, *id, &theme, main_area);
-        }
-        AppMode::Diff(id) => {
-            draw_diff_view(f, app, *id, &theme, main_area);
-        }
-        AppMode::Confirm(action) => {
-            let prev_mode = app.previous_mode.clone();
-            match prev_mode {
-                Some(AppMode::Detail(id)) => {
-                    draw_detail_view(f, app, id, &theme, main_area);
-                }
-                _ => {
-                    draw_list_view(f, app, &theme, main_area);
-                }
-            }
-            draw_confirm_popup(f, app, action, &theme, main_area);
-        }
-        AppMode::Settings => {
-            let prev_mode = app.previous_mode.clone();
-            match prev_mode {
-                Some(AppMode::Detail(id)) => {
-                    draw_detail_view(f, app, id, &theme, main_area);
-                }
-                _ => {
-                    draw_list_view(f, app, &theme, main_area);
-                }
-            }
-            draw_settings_popup(f, app, &theme, main_area);
-        }
+    match page_below(app) {
+        AppMode::Detail(id) => draw_detail_view(f, app, id, &theme, main_area),
+        AppMode::Diff(id) => draw_diff_view(f, app, id, &theme, main_area),
+        AppMode::Notes => crate::notes_view::draw(f, app, &theme, main_area),
+        _ => crate::timeline::draw_list(f, app, &theme, main_area),
+    }
+    match app.mode.clone() {
+        AppMode::Confirm(action) => draw_confirm_popup(f, app, &action, &theme, main_area),
+        AppMode::Settings => draw_settings_popup(f, app, &theme, main_area),
+        _ => {}
     }
 
     if app.show_help {
@@ -266,8 +208,97 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_status_bar(f, app, &theme, status_area);
 }
 
-fn draw_list_view(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
-    crate::timeline::draw_list(f, app, theme, area);
+/// The page on the screen: the current one, or the one a dialog is over.
+fn page_below(app: &App) -> AppMode {
+    match &app.mode {
+        AppMode::Confirm(_) | AppMode::Settings => {
+            app.previous_mode.clone().unwrap_or(AppMode::List)
+        }
+        mode => mode.clone(),
+    }
+}
+
+/// The header: a tab for each page, what the timeline holds, and the key that
+/// turns to the other page.
+fn draw_header(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
+    let on_notes = page_below(app) == AppMode::Notes;
+    let muted = Style::default().fg(theme.text_muted);
+    let good = Style::default()
+        .fg(theme.green)
+        .add_modifier(Modifier::BOLD);
+    let wedge = |from: Color, to: Color| Span::styled("", Style::default().fg(from).bg(to));
+    let tab = |text: String, active: bool| {
+        let style = if active {
+            Style::default()
+                .bg(theme.sel_bg)
+                .fg(theme.text_main)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            muted.bg(theme.panel_bg)
+        };
+        Span::styled(text, style)
+    };
+    let background = |active: bool| if active { theme.sel_bg } else { theme.panel_bg };
+
+    let mut left = vec![Span::styled(
+        " TRAZ ",
+        Style::default()
+            .bg(theme.blue)
+            .fg(theme.bg_dark)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let mut right = None;
+    if app.notes.single {
+        left.push(wedge(theme.blue, theme.sel_bg));
+        left.push(tab("  Internal note  ".into(), true));
+        left.push(wedge(theme.sel_bg, theme.bg_dark));
+    } else {
+        let mut notes = match app.notes.open_count() {
+            0 => tab("  Notes  ".into(), on_notes),
+            open => tab(format!("  Notes {open}  "), on_notes),
+        };
+        if app.notes.any_fresh() {
+            // An agent wrote one a moment ago.
+            notes.style = notes.style.patch(good);
+        }
+        left.push(wedge(theme.blue, background(!on_notes)));
+        left.push(tab("  Timeline  ".into(), !on_notes));
+        left.push(notes);
+        left.push(wedge(background(on_notes), theme.bg_dark));
+        // Where Tab is a key for something else, it is no hint.
+        let turns = match app.mode {
+            AppMode::List => true,
+            AppMode::Notes => !crate::notes::is_typing(app),
+            _ => false,
+        };
+        right = turns.then_some(if on_notes { "Timeline" } else { "Notes" });
+    }
+    if !on_notes {
+        left.push(Span::styled(
+            format!("  {} ", event_count_label(app, app.total_count)),
+            muted,
+        ));
+        if let Some(n) = app.arrivals() {
+            left.push(Span::styled(format!(" +{n} new "), good));
+        }
+    }
+
+    f.render_widget(
+        Block::default().style(Style::default().bg(theme.bg_dark)),
+        area,
+    );
+    let left = Line::from(left);
+    let used = left.width();
+    f.render_widget(left, area);
+    if let Some(page) = right {
+        let hint = Line::from(vec![
+            Span::styled("Tab ", Style::default().fg(theme.blue).bold()),
+            Span::styled(format!("{page} "), muted),
+        ]);
+        if used + hint.width() + 2 <= usize::from(area.width) {
+            f.render_widget(hint.right_aligned(), area);
+        }
+    }
 }
 
 /// Draw the detailed view representing an interactive Vim buffer panel
@@ -275,7 +306,7 @@ fn draw_detail_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: 
     let bg_block = Block::default().style(Style::default().bg(theme.bg_dark));
     f.render_widget(bg_block, area);
 
-    let event_opt = app.all_events.iter().find(|e| e.id == Some(id));
+    let event_opt = app.event(id);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.pink))
@@ -312,7 +343,7 @@ fn draw_detail_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: 
             format!("  {}  ", event.title),
             Style::default()
                 .bg(theme.sel_bg)
-                .fg(Color::White)
+                .fg(theme.text_main)
                 .add_modifier(Modifier::BOLD),
         ),
     ];
@@ -330,7 +361,7 @@ fn draw_detail_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: 
         ),
         Span::styled(
             format!(" {} ", event.tool),
-            Style::default().bg(theme.sel_bg).fg(Color::White),
+            Style::default().bg(theme.sel_bg).fg(theme.text_main),
         ),
     ];
     let badge_type = vec![
@@ -343,7 +374,7 @@ fn draw_detail_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: 
         ),
         Span::styled(
             format!(" {} ", event.event_type),
-            Style::default().bg(theme.sel_bg).fg(Color::White),
+            Style::default().bg(theme.sel_bg).fg(theme.text_main),
         ),
     ];
     let mut badge_line = vec![Span::raw("  ")];
@@ -369,7 +400,7 @@ fn draw_detail_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: 
         ),
         Span::styled(
             format!(" {} ", formatted_time),
-            Style::default().bg(theme.sel_bg).fg(Color::White),
+            Style::default().bg(theme.sel_bg).fg(theme.text_main),
         ),
     ];
     let tags_str = match &event.tags {
@@ -390,7 +421,7 @@ fn draw_detail_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: 
         ),
         Span::styled(
             format!(" {} ", tags_str),
-            Style::default().bg(theme.sel_bg).fg(Color::White),
+            Style::default().bg(theme.sel_bg).fg(theme.text_main),
         ),
     ];
     let mut badge_line2 = vec![Span::raw("  ")];
@@ -410,7 +441,7 @@ fn draw_detail_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: 
         )
     };
     let value =
-        |text: String| Span::styled(text, Style::default().bg(theme.sel_bg).fg(Color::White));
+        |text: String| Span::styled(text, Style::default().bg(theme.sel_bg).fg(theme.text_main));
     let mut badge_line3 = vec![
         Span::raw("  "),
         label(" BRANCH ", theme.green),
@@ -497,7 +528,7 @@ fn draw_detail_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: 
     lines.push(Line::from(Span::styled(
         "  📝 SUMMARY DESCRIPTION",
         Style::default()
-            .fg(Color::White)
+            .fg(theme.text_main)
             .add_modifier(Modifier::BOLD),
     )));
     if let Some(summary) = &event.summary {
@@ -608,7 +639,7 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: Re
     let bg_block = Block::default().style(Style::default().bg(theme.bg_dark));
     f.render_widget(bg_block, area);
 
-    let event_opt = app.all_events.iter().find(|e| e.id == Some(id));
+    let event_opt = app.event(id);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.yellow))
@@ -732,16 +763,14 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 /// The confirm popup's message: each entry is one paragraph and its style.
 fn confirm_message(app: &App, action: &ConfirmAction, theme: &Theme) -> Vec<(String, Style)> {
     let question = Style::default()
-        .fg(Color::White)
+        .fg(theme.text_main)
         .add_modifier(Modifier::BOLD);
     let warning = Style::default().fg(theme.red);
     let strong_warning = warning.add_modifier(Modifier::BOLD);
     match action {
         ConfirmAction::Undo(id) => {
             let title = app
-                .all_events
-                .iter()
-                .find(|e| e.id == Some(*id))
+                .event(*id)
                 .map(|e| e.title.as_str())
                 .unwrap_or("Unknown event");
             vec![
@@ -788,6 +817,19 @@ fn confirm_message(app: &App, action: &ConfirmAction, theme: &Theme) -> Vec<(Str
             message
         }
         ConfirmAction::Compress(dialog) => compress_message(app, dialog, theme),
+        ConfirmAction::PurgeNote { id, title } => vec![
+            (
+                format!("Delete {} for good?", traz_core::note::note_label(*id)),
+                question,
+            ),
+            (
+                format!("\"{title}\""),
+                Style::default()
+                    .fg(theme.yellow)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+            ("This cannot be undone.".to_string(), warning),
+        ],
     }
 }
 
@@ -798,7 +840,7 @@ fn compress_message(
     theme: &Theme,
 ) -> Vec<(String, Style)> {
     let question = Style::default()
-        .fg(Color::White)
+        .fg(theme.text_main)
         .add_modifier(Modifier::BOLD);
     let muted = Style::default().fg(theme.text_muted);
     let preview = &dialog.preview;
@@ -944,7 +986,7 @@ fn draw_confirm_popup(f: &mut Frame, app: &App, action: &ConfirmAction, theme: &
         .borders(Borders::ALL)
         .padding(ratatui::widgets::Padding::horizontal(1))
         .border_style(Style::default().fg(theme.red).add_modifier(Modifier::BOLD))
-        .style(Style::default().bg(theme.panel_bg));
+        .style(Style::default().bg(theme.panel_bg).fg(theme.text_main));
 
     let p = Paragraph::new(lines).block(popup_block);
     f.render_widget(p, popup_rect);
@@ -959,7 +1001,7 @@ fn draw_settings_popup(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .title(" ⚙️  Traz Preferences ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.pink).add_modifier(Modifier::BOLD))
-        .style(Style::default().bg(theme.panel_bg));
+        .style(Style::default().bg(theme.panel_bg).fg(theme.text_main));
 
     let mut lines = Vec::new();
     lines.push(Line::raw(""));
@@ -1002,7 +1044,7 @@ fn draw_settings_popup(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 
         let label_style = if is_selected {
             Style::default()
-                .fg(Color::White)
+                .fg(theme.text_main)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.text_main)
@@ -1059,8 +1101,61 @@ fn event_count_label(app: &App, total: i64) -> String {
     }
 }
 
-/// Every key, grouped by what it is for.
-const HELP: &[(&str, &[(&str, &str)])] = &[
+/// Keys, grouped by what they are for.
+type Keys = &'static [(&'static str, &'static [(&'static str, &'static str)])];
+
+/// The keys of the notes page.
+const NOTES_HELP: Keys = &[
+    (
+        "The selected note",
+        &[
+            ("Enter", "Read it"),
+            ("e", "Write in it"),
+            ("Space", "Done, or open again"),
+            ("p", "Pin it to the top, or unpin it"),
+            ("d", "Delete it; it is kept for 30 days"),
+            ("u", "Undo the last change"),
+        ],
+    ),
+    NOTES_HELP_ALL,
+    (
+        "While writing",
+        &[
+            ("Esc", "Save and close (it also saves itself)"),
+            ("Ctrl+Z  Y", "Undo and redo"),
+            ("Ctrl+T", "Add or tick a checkbox"),
+            ("Tab", "Indent a list item; Shift+Tab: back"),
+        ],
+    ),
+];
+
+/// The keys on the tab with the deleted notes.
+const DELETED_NOTES_HELP: Keys = &[
+    (
+        "The selected note",
+        &[
+            ("Enter", "Read it"),
+            ("r", "Bring it back"),
+            ("d", "Delete it for good"),
+            ("u", "Undo the last change"),
+        ],
+    ),
+    NOTES_HELP_ALL,
+];
+
+const NOTES_HELP_ALL: (&str, &[(&str, &str)]) = (
+    "All notes",
+    &[
+        ("n", "Write a new one"),
+        ("/", "Search"),
+        ("← →", "Open, done and deleted ones"),
+        ("Tab", "The timeline"),
+        ("s  q", "Settings, quit"),
+    ],
+);
+
+/// The keys of the timeline.
+const HELP: Keys = &[
     (
         "Move around",
         &[
@@ -1084,6 +1179,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Other",
         &[
+            ("n Tab", "Internal notes"),
             ("s ,", "Settings"),
             ("?", "Show or hide this list"),
             ("q", "Quit"),
@@ -1099,8 +1195,14 @@ fn draw_help(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .add_modifier(Modifier::BOLD);
     let text = Style::default().fg(theme.text_main);
 
+    let on_notes = app.mode == AppMode::Notes;
+    let help = match app.notes.view {
+        _ if !on_notes => HELP,
+        NoteState::Deleted => DELETED_NOTES_HELP,
+        NoteState::Open | NoteState::Done => NOTES_HELP,
+    };
     let mut lines = Vec::new();
-    for (n, (section, keys)) in HELP.iter().enumerate() {
+    for (n, (section, keys)) in help.iter().enumerate() {
         if n > 0 {
             lines.push(Line::raw(""));
         }
@@ -1129,8 +1231,14 @@ fn draw_help(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             Style::default().fg(theme.red),
         )
     };
-    lines.push(Line::raw(""));
-    lines.extend(note.map(|l| Line::styled(format!(" {l}"), note_style)));
+    if !on_notes {
+        lines.push(Line::raw(""));
+        lines.extend(note.map(|l| Line::styled(format!(" {l}"), note_style)));
+    }
+    // On a small screen, the keys matter more than the space between them.
+    if lines.len() + 2 > usize::from(area.height) {
+        lines.retain(|line| line.width() > 0);
+    }
 
     let width = area.width.min(54);
     let height = (lines.len() as u16 + 2).min(area.height);
@@ -1196,6 +1304,12 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         AppMode::Diff(_) => ("  DIFF  ", theme.yellow),
         AppMode::Confirm(_) => (" WARNING", theme.red),
         AppMode::Settings => ("SETTINGS", theme.pink),
+        AppMode::Notes => match app.notes.focus {
+            Focus::List => (" NOTES  ", theme.blue),
+            Focus::Search => (" SEARCH ", theme.green),
+            Focus::Read => ("  READ  ", theme.pink),
+            Focus::Write => (" WRITE  ", theme.green),
+        },
     };
 
     left_spans.push(Span::styled(
@@ -1206,27 +1320,37 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             .add_modifier(Modifier::BOLD),
     ));
 
-    // Powerline solid wedge from mode label to panel segment
-    left_spans.push(Span::styled(
-        "",
-        Style::default().bg(theme.panel_bg).fg(mode_color),
-    ));
-
-    // Database segment
-    left_spans.push(Span::styled(
-        " 📁 traz.db ",
-        Style::default()
-            .bg(theme.panel_bg)
-            .fg(Color::White)
-            .add_modifier(Modifier::BOLD),
-    ));
-    left_spans.push(Span::styled(
-        "",
-        Style::default().bg(theme.bg_dark).fg(theme.panel_bg),
-    ));
+    // The database, where there is room for it besides the key hints
+    if area.width >= 100 {
+        left_spans.push(Span::styled(
+            "",
+            Style::default().bg(theme.panel_bg).fg(mode_color),
+        ));
+        left_spans.push(Span::styled(
+            " 📁 traz.db ",
+            Style::default()
+                .bg(theme.panel_bg)
+                .fg(theme.text_main)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left_spans.push(Span::styled(
+            "",
+            Style::default().bg(theme.bg_dark).fg(theme.panel_bg),
+        ));
+    } else {
+        left_spans.push(Span::styled(
+            "",
+            Style::default().bg(theme.bg_dark).fg(mode_color),
+        ));
+    }
 
     // Search query or context message
-    if app.mode == AppMode::Search {
+    let query = match app.mode {
+        AppMode::Search => Some(&app.search_query),
+        AppMode::Notes if app.notes.focus == Focus::Search => Some(&app.notes.query),
+        _ => None,
+    };
+    if let Some(query) = query {
         left_spans.push(Span::styled(
             "  /",
             Style::default()
@@ -1234,9 +1358,9 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
         left_spans.push(Span::styled(
-            &app.search_query,
+            query,
             Style::default()
-                .fg(Color::White)
+                .fg(theme.text_main)
                 .add_modifier(Modifier::BOLD),
         ));
         left_spans.push(Span::styled("█", Style::default().fg(theme.green)));
@@ -1248,10 +1372,19 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
     } else {
-        let selection_lbl = if !app.events.is_empty() {
-            format!("  [{:02}/{:02}]  ", app.selected + 1, app.events.len())
-        } else {
-            "  [00/00]  ".to_string()
+        let selection_lbl = match (page_below(app), &app.notes.draft) {
+            (AppMode::Notes, Some(draft)) => match (draft.is_saved(), &draft.note) {
+                (false, _) => "  not saved yet  ".to_string(),
+                (true, Some(_)) => "  saved  ".to_string(),
+                (true, None) => "  new note  ".to_string(),
+            },
+            (AppMode::Notes, None) => {
+                let count = app.notes.listed(app.notes.view).len();
+                let at = app.notes.position().map_or(0, |i| i + 1);
+                format!("  [{at:02}/{count:02}]  ")
+            }
+            _ if app.events.is_empty() => "  [00/00]  ".to_string(),
+            _ => format!("  [{:02}/{:02}]  ", app.selected + 1, app.events.len()),
         };
         left_spans.push(Span::styled(
             selection_lbl,
@@ -1271,10 +1404,16 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 "y Confirm  •  ←/→ Age  •  e Summary  •  n/Esc Cancel"
             }
             AppMode::Confirm(_) => "y Confirm  •  n/Esc Cancel",
-            AppMode::Search => unreachable!(),
+            AppMode::Search => "",
             AppMode::Settings => "j/k Navigate  •  Space Toggle  •  Esc Save & Close",
+            AppMode::Notes => notes_hints(app),
         };
-        left_spans.push(Span::styled(hints, Style::default().fg(theme.text_muted)));
+        let used: usize = left_spans.iter().map(|s| columns(&s.content)).sum();
+        let room = usize::from(status_layout[0].width).saturating_sub(used);
+        left_spans.push(Span::styled(
+            fit_hints(hints, room),
+            Style::default().fg(theme.text_muted),
+        ));
     }
 
     let left_bar = Paragraph::new(Line::from(left_spans)).style(Style::default().bg(theme.bg_dark));
@@ -1294,7 +1433,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     };
     right_spans.push(Span::styled(
         theme_lbl,
-        Style::default().bg(theme.panel_bg).fg(Color::White),
+        Style::default().bg(theme.panel_bg).fg(theme.text_main),
     ));
 
     right_spans.push(Span::styled(
@@ -1313,6 +1452,41 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .alignment(Alignment::Right)
         .style(Style::default().bg(theme.bg_dark));
     f.render_widget(right_bar, status_layout[1]);
+}
+
+/// The most useful keys of the notes page, for what is on it.
+fn notes_hints(app: &App) -> &'static str {
+    let page = &app.notes;
+    let note = page.note().is_some();
+    match (page.focus, page.view) {
+        (Focus::Search, _) => "",
+        (Focus::Write, _) => "Esc Save & close  •  Ctrl+T Checkbox  •  Ctrl+Z Undo",
+        (Focus::Read, NoteState::Deleted) => {
+            "r Bring back  •  d Delete for good  •  j/k Scroll  •  Esc Back  •  ? All keys"
+        }
+        (Focus::Read, _) => "e Write  •  Space Done  •  j/k Scroll  •  Esc Back  •  ? All keys",
+        (Focus::List, _) if !note => "n New note  •  ? All keys",
+        (Focus::List, NoteState::Open) => {
+            "n New  •  e Write  •  Space Done  •  / Search  •  Enter Read  •  ? All keys"
+        }
+        (Focus::List, NoteState::Done) => {
+            "Space Open again  •  Enter Read  •  ←/→ Tabs  •  / Search  •  ? All keys"
+        }
+        (Focus::List, NoteState::Deleted) => {
+            "r Bring back  •  d Delete for good  •  Enter Read  •  ←/→ Tabs  •  ? All keys"
+        }
+    }
+}
+
+/// As many of the key hints as fit in `width` columns. The last one, which
+/// leads to all the keys, goes last.
+fn fit_hints(hints: &str, width: usize) -> String {
+    const BETWEEN: &str = "  •  ";
+    let mut hints: Vec<&str> = hints.split(BETWEEN).collect();
+    while hints.len() > 1 && columns(&hints.join(BETWEEN)) > width {
+        hints.remove(hints.len() - 2);
+    }
+    hints.join(BETWEEN)
 }
 
 /// Generate a human-friendly relative time string
@@ -1336,6 +1510,115 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use traz_db::{Db, RewindScope};
+
+    #[test]
+    fn hints_that_do_not_fit_are_left_out() {
+        let hints = "n New  •  e Write  •  Space Done  •  ? All keys";
+        assert_eq!(fit_hints(hints, 100), hints);
+        // The last one stays: it leads to all the others.
+        assert_eq!(fit_hints(hints, 30), "n New  •  ? All keys");
+        assert_eq!(fit_hints(hints, 3), "? All keys");
+    }
+
+    #[tokio::test]
+    async fn the_header_has_a_tab_for_each_page() {
+        let header = |app: &mut App| screen(app, 100, 20)[0].trim_end().to_owned();
+        let (_dir, mut app) = app_with(&[("cli", "note", "x", None, 1)]).await;
+        let line = header(&mut app);
+        assert!(line.contains("Timeline") && line.contains("Notes"));
+        assert!(line.ends_with("Tab Notes"), "{line}");
+        let change = traz_db::NoteChange {
+            title: Some("a"),
+            ..Default::default()
+        };
+        app.db.save_note(None, &change, "user").await.unwrap();
+        crate::notes::open(&mut app).await;
+        let line = header(&mut app);
+        assert!(line.contains("Notes 1"), "{line}");
+        assert!(line.ends_with("Tab Timeline"), "{line}");
+        // Where Tab is a key of the editor, it is not offered as a way out.
+        crate::input::handle_input(&mut app, crossterm::event::KeyCode::Char('n').into())
+            .await
+            .unwrap();
+        let line = header(&mut app);
+        assert!(!line.contains("Tab Timeline"), "{line}");
+    }
+
+    /// In the light theme, no page and no dialog has text in white, or in the
+    /// terminal's own colour, which is white in most of them.
+    #[tokio::test]
+    async fn the_light_theme_is_readable_everywhere() {
+        let (_dir, mut app) = app_with(SAMPLE).await;
+        app.theme_option = crate::app::ThemeOption::Light;
+        let id = app.events[0].id.unwrap();
+        let change = traz_db::NoteChange {
+            title: Some("a"),
+            text: Some("- [ ] b"),
+            ..Default::default()
+        };
+        app.db.save_note(None, &change, "codex").await.unwrap();
+        crate::notes::open(&mut app).await;
+        let confirm = AppMode::Confirm;
+        for mode in [
+            AppMode::List,
+            AppMode::Search,
+            AppMode::Detail(id),
+            AppMode::Diff(id),
+            AppMode::Settings,
+            AppMode::Notes,
+            confirm(ConfirmAction::Undo(id)),
+            confirm(compress_dialog(&app, "mine", true).await),
+            confirm(ConfirmAction::PurgeNote {
+                id: 1,
+                title: "a".into(),
+            }),
+        ] {
+            app.previous_mode = Some(AppMode::List);
+            for help in [false, true] {
+                app.mode = mode.clone();
+                app.show_help = help;
+                let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+                terminal.draw(|f| draw(f, &mut app)).unwrap();
+                let buffer = terminal.backend().buffer();
+                for (n, cell) in buffer.content.iter().enumerate() {
+                    let text = !cell.symbol().trim().is_empty();
+                    assert!(
+                        !text || !matches!(cell.fg, Color::White | Color::Reset),
+                        "{:?} in {mode:?}, row {}, column {}",
+                        cell.symbol(),
+                        n / 100,
+                        n % 100,
+                    );
+                }
+            }
+        }
+    }
+
+    /// A search finds events that are too old to be loaded in the list.
+    #[tokio::test]
+    async fn an_old_search_result_can_be_opened() {
+        let mut many: Vec<_> = (0..105)
+            .map(|i| ("cli", "note", "newer", None, i as i64))
+            .collect();
+        many.push(("cli", "decision", "zebra", None, 5000));
+        let (_dir, mut app) = app_with(&many).await;
+        app.db.config.embeddings_enabled = false;
+        app.search_query = "zebra".into();
+        app.filter_events().await;
+        assert_eq!(app.events.len(), 1);
+        let id = app.events[0].id.unwrap();
+        assert!(app.all_events.iter().all(|e| e.id != Some(id)));
+        for mode in [AppMode::Detail(id), AppMode::Diff(id)] {
+            app.mode = mode;
+            let text = screen(&mut app, 100, 20).join("\n");
+            assert!(text.contains("zebra"), "{text}");
+            assert!(!text.contains("Error"), "{text}");
+        }
+        app.previous_mode = Some(AppMode::List);
+        app.mode = AppMode::Confirm(ConfirmAction::Undo(id));
+        let text = screen(&mut app, 100, 20).join("\n");
+        assert!(text.contains("\"zebra\""), "{text}");
+    }
 
     #[test]
     fn wrap_text_breaks_at_words_and_splits_long_words() {

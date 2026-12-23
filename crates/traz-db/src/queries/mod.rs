@@ -1,6 +1,7 @@
 pub mod compress;
 pub(crate) mod dag;
 pub(crate) mod helpers;
+pub mod notes;
 pub mod read;
 pub mod rewind;
 pub mod rollback;

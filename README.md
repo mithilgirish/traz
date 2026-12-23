@@ -161,6 +161,15 @@ Useful for shell aliases or git hooks.
 traz add --tool cursor --event-type bug_fix --title "Fixed auth race condition"
 ```
 
+**Write Internal Notes (from v0.1.2):**
+Rough notes, ideas and to-dos that you and your AI agents can both read and write, kept apart from the timeline. Each has a number, so you can tell an agent "do n3".
+```bash
+traz note try the new parser on a big repo   # write one down
+traz notes                                   # open the notes page
+traz notes done n3                           # mark one as done
+```
+See the [User Guide](./docs/USER_GUIDE.md#internal-notes).
+
 ### Exploration Commands
 
 **View Recent Activity:**
@@ -253,6 +262,7 @@ The TUI provides:
 - Split-pane navigation of historical checkpoints.
 - Interactive filtering by AI tool, event type, or timestamp.
 - Detailed inspection of specific debug logs or diffs associated with an event.
+- Internal notes with a simple editor, on a page of their own (from v0.1.2; press `Tab`, or run `traz notes`).
 
 ## Agent Integration (MCP)
 

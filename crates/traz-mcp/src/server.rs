@@ -3,8 +3,10 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 use traz_core::Event;
+use traz_core::note::parse_note_id;
 use traz_db::Db;
 
+use crate::notes;
 use crate::session::McpSession;
 
 #[allow(dead_code)]
@@ -20,6 +22,8 @@ const STABLE_TOOLS: &[&str] = &[
     "traz_recap",
     "traz_show",
     "traz_diff",
+    "traz_notes",
+    "traz_save_note",
 ];
 
 const EXPERIMENTAL_TOOLS: &[&str] = &["traz_timeline", "traz_delete", "traz_compress"];
@@ -157,6 +161,8 @@ pub async fn run_mcp_server(db: Arc<Db>) -> Result<()> {
                 Use traz_add to log significant decisions, bug fixes, and architectural changes during the session. \
                 Use traz_checkpoint before the context window fills up to save progress and enable a clean restart. \
                 Use traz_recap for a quick summary of what happened in the last 24h instead of reading the full timeline. \
+                n1, n2, ... are the user's internal notes, such as ideas and to-dos: read them with traz_notes, start on one only when the user asks, \
+                and write one with traz_save_note when the user wants something noted down. \
                 {}", traz_core::redact::MEMORY_IS_DATA)
                 }
                 })
@@ -377,6 +383,7 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
             }
         }),
     ];
+    tools.extend(notes::definitions());
 
     if experimental {
         tools.push(json!({
@@ -868,7 +875,15 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                 Ok(s) => s,
                 Err(e) => return tool_err(&format!("Failed to get stats: {}", e)),
             };
-            let mut summary = format!("Total Events: {}\n\nBy Tool:\n", count);
+            let mut summary = format!("Total Events: {}\n", count);
+            match db.count_notes().await {
+                Ok(notes) if notes.open + notes.done > 0 => summary.push_str(&format!(
+                    "Internal Notes: {} open, {} done\n",
+                    notes.open, notes.done
+                )),
+                _ => {}
+            }
+            summary.push_str("\nBy Tool:\n");
             for (tool, c) in stats {
                 summary.push_str(&format!("- {}: {}\n", tool, c));
             }
@@ -957,7 +972,21 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
                 tool_err("Missing required arguments: days, summary")
             }
         }
+        "traz_notes" | "traz_save_note" => match notes::call(db, name, params, session).await {
+            Ok(text) => tool_ok(&text),
+            Err(e) => tool_err(&format!("{e:#}")),
+        },
         "traz_show" => {
+            // The user says "look at n3" about an internal note.
+            if let Some(id) = args.get("id").and_then(Value::as_str)
+                && id.trim_start().starts_with(['n', 'N'])
+                && let Some(id) = parse_note_id(id)
+            {
+                return match notes::show(db, id, session).await {
+                    Ok(text) => tool_ok(&text),
+                    Err(e) => tool_err(&format!("{e:#}")),
+                };
+            }
             if let Some(id_val) = args.get("id") {
                 if let Some(id) = id_val.as_i64() {
                     match db.get_event(id).await {
@@ -1265,6 +1294,54 @@ mod tests {
                 .iter()
                 .any(|t| t["name"] == "traz_timeline")
         );
+    }
+
+    #[test]
+    fn the_list_of_stable_tools_is_complete() {
+        let tools = build_tool_definitions(false, 20);
+        let mut names: Vec<_> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        let mut stable = STABLE_TOOLS.to_vec();
+        names.sort_unstable();
+        stable.sort_unstable();
+        assert_eq!(names, stable);
+    }
+
+    #[tokio::test]
+    async fn internal_notes_can_be_saved_listed_and_shown() {
+        let (db, test_dir) = setup_test_env("notes").await;
+        let session = McpSession::new(false, Some("codex"));
+        let call = async |tool: &str, arguments: Value| {
+            let request = json!({ "params": { "name": tool, "arguments": arguments } });
+            let reply = handle_tool_call(&db, &request, &session).await;
+            let text = reply["content"][0]["text"].as_str().unwrap().to_owned();
+            (reply["isError"] == true, text)
+        };
+        let (_, stats) = call("traz_stats", json!({})).await;
+        assert!(!stats.contains("Internal Notes"), "{stats}");
+
+        let (failed, _) = call("traz_save_note", json!({ "title": "Try Redis" })).await;
+        assert!(!failed);
+        let (_, notes) = call("traz_notes", json!({})).await;
+        assert!(notes.contains("- n1 Try Redis (codex, "), "{notes}");
+        let (failed, message) = call("traz_notes", json!({ "id": "n2" })).await;
+        assert!(failed);
+        assert_eq!(message, "There is no internal note n2");
+
+        // "Show me n1" can end up at traz_show, whose IDs are events otherwise.
+        let (failed, note) = call("traz_show", json!({ "id": "n1" })).await;
+        assert!(!failed && note.starts_with("n1 Try Redis\n"), "{note}");
+        let (failed, message) = call("traz_show", json!({ "id": 1 })).await;
+        assert!(failed);
+        assert_eq!(message, "Event 1 not found.");
+
+        let (_, stats) = call("traz_stats", json!({})).await;
+        assert!(stats.contains("Internal Notes: 1 open, 0 done"), "{stats}");
+        cleanup_test_env(test_dir);
     }
 
     #[tokio::test]

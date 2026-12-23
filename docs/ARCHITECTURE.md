@@ -46,7 +46,7 @@ traz runs entirely on your machine. There is no account or cloud service, and no
 
 **REST API.** `traz serve` listens on `127.0.0.1:4000` for tools that don't speak MCP. It accepts only loopback `Host` and `Origin` headers, and every route except `/health` needs the bearer token from `api-token` next to the database, compared in constant time.
 
-**Terminal UI.** `traz tui` shows the timeline with each event's details and diff.
+**Terminal UI.** `traz tui` shows the timeline with each event's details and diff, and from v0.1.2 the internal notes, with an editor (`traz notes` opens them directly).
 
 ## Storage
 
@@ -55,12 +55,13 @@ The database is `.traz/traz.db` in your project, or a shared one in your system'
 - `events` holds the timeline, including each event's files and diff.
 - `events_fts` is an FTS5 index over titles, summaries, tools, types and files (`porter unicode61` tokenizer), kept in step by triggers.
 - `event_embeddings` holds a 384-dimension vector per event when embeddings are on.
+- `notes` (from v0.1.2) holds the [internal notes](./USER_GUIDE.md#internal-notes): title, text, who wrote each and who changed it last. Notes and events don't refer to each other, so nothing that deletes events touches a note. Each change to a note's text raises its `revision`; a writer that read an older one is refused instead of overwriting the change.
 
 Each event also records its git branch, its parent event, and which tool and subagent wrote it, which is what rollbacks, rollups and rewinds scope by. Opening a v0.1.0 database adds the new columns and index in place.
 
-Anything that deletes events first copies the database to `.traz/backups/` (the newest 5 automatic backups are kept).
+Anything that deletes events first copies the database to `.traz/backups/` (the newest 5 automatic backups are kept). A restore replaces the events and merges the notes: it adds missing ones and keeps the later version of each.
 
-Every event passes through `traz_core::redact` when it is written and when it is read: recognisable secrets are replaced with `[REDACTED]`, diffs of secrets files are dropped, and terminal control characters are removed. Doing it on write covers every source (CLI, MCP, hooks, git capture, REST, import); doing it on read covers events stored before it existed.
+Every event and note passes through `traz_core::redact` when it is written and when it is read: recognisable secrets are replaced with `[REDACTED]`, diffs of secrets files are dropped, and terminal control characters are removed. Doing it on write covers every source (CLI, MCP, hooks, git capture, REST, import); doing it on read covers events stored before it existed.
 
 ## Search
 

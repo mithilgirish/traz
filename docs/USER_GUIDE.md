@@ -145,6 +145,8 @@ traz log "Use Redis for the cache" \
 traz log "Login loop fixed" --type bug_fix --diff   # attaches your uncommitted diff
 ```
 
+For a rough note, an idea or a to-do that isn't part of the project's history, write an [internal note](#internal-notes) instead (from v0.1.2).
+
 `traz add` takes every field (`--tool`, `--event-type`, `--title`, `--summary`, `--files`, `--tags`, `--session`, `--metadata`, `--diff`) for scripts.
 
 `traz capture` records the latest git commit; the git hooks from `traz init` run it for you. `traz capture --range main~30..main` and `--commit <rev>` record commits the hooks did not see.
@@ -182,7 +184,7 @@ $ traz rollback --tool cursor
 
 AI tools connected over MCP can't answer a question, so they have a dry run and a `confirm` argument instead (see [Dry runs and confirmation](MCP_INTEGRATION.md#dry-runs-and-confirmation)).
 
-`traz export > traz.json` writes every event as JSON, and `traz import < traz.json` reads them in again.
+`traz export > traz.json` writes every event as JSON, and `traz import < traz.json` reads them in again. Internal notes are not part of it.
 
 ### Rewinding a branch
 To throw away everything recorded after an event on the branch you are on:
@@ -218,12 +220,15 @@ traz restore auto-20261220T101530123Z-rollback.db   # a name from the list, or a
 
 `traz restore` shows how many events the backup holds and how many it will replace, then asks for confirmation (`--yes` skips the question; without a terminal, `--yes` is required). The current memory is backed up first, so a restore can itself be undone: the command prints the name to restore. The backup you restore from is never removed by that restore, and a restore that fails changes nothing and removes no backup. Old backups are only cleaned up after an operation succeeds. A restore replaces all memory on every branch, and it is safe while other traz processes, such as `traz mcp`, have the database open: they see the restored memory straight away. Backups written by older traz versions can be restored; the columns they lack are left empty. You can also restore another traz database file, but it should not be in use while you do: copy it from a project where no traz process is running. Backing up and restoring hold the database's write lock while they copy, so on a very large database other traz processes may briefly wait or report it busy.
 
+[Internal notes](#internal-notes) are the exception: a restore brings them in, but doesn't replace them. Notes that are missing are added, and where a note's text differs, the version that was changed last stays. No note is deleted. So restoring an old backup never loses a note you wrote since, and undoing a restore leaves the notes as they are.
+
 `traz doctor` shows the backup folder, how many backups there are, and the latest one.
 
 ### Other commands
 
 | Command | What it does |
 |---|---|
+| `traz note`, `traz notes` | From v0.1.2: write, open and change [internal notes](#internal-notes) |
 | `traz status` | Current database and event count |
 | `traz checkpoint` | Mark where you are, so `traz rollback` can return to it |
 | `traz rollback` | Forget one tool's events since its own last checkpoint (see [Rollbacks](./MCP_INTEGRATION.md#rollbacks)) |
@@ -266,6 +271,7 @@ The newest 100 events are loaded first; the header says how many of the total ar
 - **`j` / `Down Arrow`**: Move down the timeline.
 - **`g` / `G`** (or `Home` / `End`): Jump to the newest or the last loaded event.
 - **`PgUp` / `PgDn`**: Move ten events at a time.
+- **`Tab`** (or `n`): From v0.1.2, go to the [internal notes](#internal-notes), and back.
 - **`q` / `Esc`**: Quit the TUI.
 
 ### Actions
@@ -276,6 +282,97 @@ The newest 100 events are loaded first; the header says how many of the total ar
 - **`c`**: Compress old events into one summary event. The dialog says how many events from which dates will be replaced, on every branch. **`←`/`→`** change the age (1, 3, 7, 14, 30, 60, 90, 180 or 365 days; 14 to start) and **`e`** lets you write your own summary (up to 500 characters), which goes above the generated list of the compressed events; without one, the list alone is the summary. While you type, every key is text: press **`Esc`** to finish (Enter and pasted line breaks become spaces, so a pasted "yes" cannot confirm the dialog). Confirming compresses exactly the events the dialog showed. If that changes while it is open, nothing is compressed and the dialog shows the new count to confirm again. A backup is taken first.
 - **`u`**: Delete the selected event, after confirming. A backup is taken first (see [Backups and Restoring](#backups-and-restoring)).
 - **`r`**: Rewind the current git branch to the selected event, after confirming. The dialog names the branch and how many later events it will delete, and confirming deletes exactly those events. If anything on the branch changes while the dialog is open (for example an AI tool records a new event), nothing is deleted and the dialog shows the updated list to confirm again. Other branches are kept. The selected event must be on the current branch, and the rewind is refused if git cannot tell which branch that is. The TUI has no all-branches rewind; use `traz rewind <id> --all-branches`.
+
+---
+
+## Internal notes
+
+From v0.1.2, traz has a place for rough notes: ideas, to-dos, and things you don't want to forget. It works like the notes app on a phone. A note has a title and, if you want, text below it, and you can have as many as you like. You and your AI tools can both read and write them.
+
+Every note has a number: `n1`, `n2`, `n3` and so on. Use it to point to a note. Tell an agent "do n3", or write "see n3" in another note.
+
+Notes are in the same database as the timeline, but they are not part of it. Searching the timeline doesn't find them, and rewinding, rolling back or compressing it never touches them.
+
+### The notes page
+
+`traz notes` opens it. In `traz tui`, press `Tab` (or `n`) to go there, and `Tab` to go back.
+
+```
+ TRAZ   Timeline   Notes 3                                       Tab Timeline
+
+  Open 3   Done 2   Deleted 0      Smaller traz_show
+                                   n5  by claude-code 14:05  •  pinned
+  Pinned
+▍n5  Smaller traz_show    14:05    # Plan
+     Plan           claude-code    - [x] measure the real sizes
+                                   - [ ] show the code of one file at a time
+  Notes
+ n7  Call the bank      20m ago
+                            you
+```
+
+Your notes are on the left, with the time of the last change and who made it. The selected one is on the right.
+
+| Key | What it does |
+|---|---|
+| `n` | Write a new note |
+| `Enter` | Read the selected note |
+| `e` | Write in it |
+| `Space` | Mark it as done, or open it again |
+| `p` | Pin it to the top of the list, or unpin it |
+| `d` | Delete it |
+| `u` | Undo the last of these changes |
+| `/` | Search |
+| `←` `→` | Go to the open, the done or the deleted notes |
+| `r` | On the deleted notes: bring the note back |
+| `?` | Show every key |
+
+### Writing a note
+
+The first line is the title. Everything is saved by itself, and `Esc` saves and closes the note.
+
+- `Enter` in a list starts the next item, and `Tab` and `Shift+Tab` move an item in and out.
+- `Ctrl+T` turns a line into a checkbox, then ticks and unticks it.
+- `Ctrl+Z` and `Ctrl+Y` undo and redo.
+- Notes that an agent or another terminal writes appear on the page while it is open. If somebody changes the text you are writing in, neither text is lost: theirs stays, and yours becomes a new note.
+
+### From the command line
+
+```bash
+traz note call the bank on Monday       # write a note; it needs no quotes
+traz note "Release day" --text "- [ ] update the changelog"
+git diff --stat | traz note             # read a note from a pipe
+traz note                               # write a new one in the editor
+
+traz notes list                         # the open notes (or --done, --deleted, --all)
+traz notes search parser
+traz notes show n3
+traz notes edit n3                      # open it in the editor
+traz notes edit n3 --append "Ask Sam first"
+traz notes done n3 n5                   # mark notes as done; `open` opens them again
+traz notes pin n3                       # keep a note at the top; `unpin` stops that
+traz notes delete n3                    # `restore` brings it back
+```
+
+`list`, `search` and `show` take `--json`, for scripts. `traz show n3` shows a note, too.
+
+### With your AI tools
+
+Tools connected over MCP can use your notes, and are told to do so only when you ask:
+
+- "Note down that the login test is flaky on Windows": the agent writes a note and tells you its number.
+- "What is still open in my notes?": it lists them.
+- "Do n3": it reads the note, does what it says, and marks it as done.
+
+An agent can't delete a note, and can't replace a text that it hasn't read. The notes page shows who wrote what. See [MCP Integration](./MCP_INTEGRATION.md#internal-notes) for the details.
+
+### Good to know
+
+- A title can have 120 characters, and the text 20,000.
+- Secrets are replaced with `[REDACTED]` in notes as well (see [Privacy and security](#privacy-and-security)).
+- A deleted note can be brought back for 30 days. To delete it for good at once, press `d` on it among the deleted notes, or run `traz notes delete n3 --forever`. Backups taken before that still have it.
+- Backups hold the notes, too. See [Backups and restoring](#backups-and-restoring) for what a restore does with them.
+- `traz export`, `traz import` and the REST API are for events only.
 
 ---
 

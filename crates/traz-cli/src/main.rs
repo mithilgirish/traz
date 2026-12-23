@@ -5,10 +5,11 @@ mod confirm;
 mod cuby;
 mod delete_cmd;
 mod display;
+mod note_cmd;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use cli::{Cli, Commands};
+use cli::{Cli, Commands, Shown};
 use confirm::Confirmation;
 use display::{
     print_context, print_empty, print_event_detail, print_events, print_events_json, print_header,
@@ -22,8 +23,22 @@ use traz_db::Db;
 /// Owner recorded for events written by CLI commands that do not take `--tool`.
 const CLI_TOOL: &str = "cli";
 
+/// Stack for the program, in bytes: what Linux and macOS give the main thread.
+/// Windows gives it 1 MB, and in a debug build the definition of the command
+/// line alone takes more than that.
+const STACK_SIZE: usize = 8 * 1024 * 1024;
+
+fn main() -> Result<()> {
+    std::thread::Builder::new()
+        .name("main".to_owned())
+        .stack_size(STACK_SIZE)
+        .spawn(run)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     if cli.print_share_dir {
@@ -602,7 +617,28 @@ async fn run_command(
             .await?;
         }
 
-        Commands::Show { id, json } => match db.get_event(id).await? {
+        Commands::Note {
+            words,
+            text,
+            pin,
+            tool,
+        } => {
+            note_cmd::run_note(&db, &config.db_path, &words, text, pin, &tool).await?;
+        }
+
+        Commands::Notes { command } => {
+            note_cmd::run_notes(&db, &config.db_path, command).await?;
+        }
+
+        Commands::Show {
+            id: Shown::Note(id),
+            json,
+        } => note_cmd::run_show(&db, id, json).await?,
+
+        Commands::Show {
+            id: Shown::Event(id),
+            json,
+        } => match db.get_event(id).await? {
             Some(event) => {
                 if json {
                     let j = serde_json::to_string_pretty(&event).unwrap_or_else(|_| "{}".into());
@@ -739,6 +775,7 @@ async fn run_command(
         // ── Info commands ───────────────────────────────────────────
         Commands::Stats { json } => {
             let count = db.count_events().await?;
+            let notes = db.count_notes().await?;
             let by_tool = db.get_stats().await?;
 
             if json {
@@ -748,6 +785,7 @@ async fn run_command(
                     .collect();
                 let data = serde_json::json!({
                     "total_events": count,
+                    "notes": { "open": notes.open, "done": notes.done },
                     "db_path": config.db_path.display().to_string(),
                     "by_tool": tools,
                     "version": env!("CARGO_PKG_VERSION"),
@@ -758,8 +796,9 @@ async fn run_command(
                 );
             } else {
                 print_header("traz stats");
-                println!("  Total events: {}", count);
-                println!("  Database:     {}", config.db_path.display());
+                println!("  Total events:   {}", count);
+                println!("  Internal notes: {}", note_cmd::describe_counts(notes));
+                println!("  Database:       {}", config.db_path.display());
                 if !by_tool.is_empty() {
                     println!();
                     println!("  Events by tool:");
@@ -778,11 +817,18 @@ async fn run_command(
             print_header("Traz Status");
 
             // 1. DB path
-            println!("  {BOLD}Database:{RESET}     {}", config.db_path.display());
+            println!(
+                "  {BOLD}Database:{RESET}       {}",
+                config.db_path.display()
+            );
 
-            // 2. Total count of events
+            // 2. Total count of events and notes
             let count = db.count_events().await?;
-            println!("  {BOLD}Total events:{RESET} {}", count);
+            println!("  {BOLD}Total events:{RESET}   {}", count);
+            println!(
+                "  {BOLD}Internal notes:{RESET} {}",
+                note_cmd::describe_counts(db.count_notes().await?)
+            );
 
             // 3. Last event details (handling empty DB safely)
             println!();

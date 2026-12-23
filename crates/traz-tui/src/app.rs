@@ -13,6 +13,11 @@ pub enum ConfirmAction {
     /// Compress old events into one epoch event. Confirming compresses
     /// exactly the previewed events, as for a rewind.
     Compress(CompressDialog),
+    /// Delete a note that is already among the deleted ones, for good.
+    PurgeNote {
+        id: i64,
+        title: String,
+    },
 }
 
 /// The compress dialog's state.
@@ -61,6 +66,8 @@ pub enum AppMode {
     Search,
     Confirm(ConfirmAction),
     Settings,
+    /// The notes page. What its keys do is in [`crate::notes::Focus`].
+    Notes,
 }
 
 pub struct App {
@@ -96,10 +103,16 @@ pub struct App {
     pub data_version: Option<i64>,
     /// When the database was last checked for changes.
     pub last_poll: Option<Instant>,
+    /// The characters whose keys are down, on Windows.
+    pub keys_down: Vec<char>,
     /// Events that arrived while traz was open, and when.
     pub fresh: HashMap<i64, Instant>,
     /// How many events arrived in the last refresh, shown briefly.
     pub new_arrivals: Option<(usize, Instant)>,
+    /// The internal notes and their page.
+    pub notes: crate::notes::NotesPage,
+    /// The page traz was started on ([`AppMode::List`] or [`AppMode::Notes`]).
+    pub home: AppMode,
 }
 
 /// How often the list checks the database for changes made elsewhere.
@@ -139,9 +152,28 @@ impl App {
             load_limit: crate::timeline::PAGE_SIZE,
             data_version: None,
             last_poll: None,
+            keys_down: Vec::new(),
             fresh: HashMap::new(),
             new_arrivals: None,
+            notes: Default::default(),
+            home: AppMode::List,
         }
+    }
+
+    /// Leave the timeline or the notes page with Esc: go back to the page traz
+    /// was started on. Returns true on that page itself, to quit.
+    pub fn leave_page(&mut self) -> bool {
+        let quit = self.mode == self.home;
+        self.mode = self.home.clone();
+        quit
+    }
+
+    /// The event with this ID, among those loaded or found by a search.
+    pub fn event(&self, id: i64) -> Option<&Event> {
+        self.all_events
+            .iter()
+            .chain(&self.events)
+            .find(|e| e.id == Some(id))
     }
 
     /// How many events exist beyond those loaded.
@@ -232,6 +264,7 @@ impl App {
         self.data_version = Some(version);
         if changed {
             self.refresh(true).await?;
+            crate::notes::refresh(self).await?;
         }
         Ok(())
     }
