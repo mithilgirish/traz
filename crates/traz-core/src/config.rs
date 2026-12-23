@@ -167,39 +167,34 @@ impl TrazConfig {
         Self::load_or_default(dir.join("traz.db"))
     }
 
-    /// The configuration of the database at `db_path`.
-    pub fn load_or_default(db_path: PathBuf) -> Self {
-        let config_path = db_path
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("config.toml");
+    /// The configuration of the database at `db_path`, with the defaults if its
+    /// file is invalid.
+    fn load_or_default(db_path: PathBuf) -> Self {
+        Self::load(db_path.clone()).unwrap_or_else(|e| {
+            // Falling back silently would also reset every valid setting
+            // (embeddings, port, backups) without a word. Said once: the config
+            // is resolved more than once per command.
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| eprintln!("warning: using the defaults, because {e}"));
+            Self::default_with_paths(db_path.clone()).in_environment(db_path)
+        })
+    }
 
-        let mut config =
-            if config_path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&config_path) {
-                    match toml::from_str::<TrazConfig>(&content) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            // Falling back silently would also reset every valid
-                            // setting (embeddings, port, backups) without a word.
-                            // Said once: the config is resolved more than once
-                            // per command.
-                            static WARNED: std::sync::Once = std::sync::Once::new();
-                            WARNED.call_once(|| eprintln!(
-                            "warning: ignoring {} because it is invalid, using defaults: {}",
-                            config_path.display(),
-                            e.message()
-                        ));
-                            Self::default_with_paths(db_path.clone())
-                        }
-                    }
-                } else {
-                    Self::default_with_paths(db_path.clone())
-                }
-            } else {
-                Self::default_with_paths(db_path.clone())
-            };
+    /// The configuration of the database at `db_path`. An invalid file is an
+    /// error and prints nothing: `traz tui` reads it again while it is open.
+    pub fn load(db_path: PathBuf) -> anyhow::Result<Self> {
+        let path = db_path.with_file_name("config.toml");
+        let config = match std::fs::read_to_string(&path) {
+            Ok(content) => toml::from_str::<Self>(&content)
+                .map_err(|e| anyhow::anyhow!("{} is invalid: {}", path.display(), e.message()))?,
+            Err(_) => Self::default_with_paths(db_path.clone()),
+        };
+        Ok(config.in_environment(db_path))
+    }
 
+    /// Add what is not in the file, or counts more than the file.
+    fn in_environment(self, db_path: PathBuf) -> Self {
+        let mut config = self;
         // Final enforcement of the resolved db_path
         config.db_path = db_path;
 
@@ -405,6 +400,31 @@ mod tests {
         assert_eq!(config.backup_keep, DEFAULT_BACKUP_KEEP);
         assert_eq!(config.confirm_above, DEFAULT_CONFIRM_ABOVE);
 
+        let _ = fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn an_invalid_file_is_an_error_or_gives_the_defaults() {
+        let _environment = environment();
+        let (db_path, test_dir) = get_unique_temp_db_path("invalid");
+        let load = || TrazConfig::load(db_path.clone());
+        assert!(load().unwrap().git_hooks, "without a file");
+
+        let file = test_dir.join("config.toml");
+        fs::write(&file, "git_hooks = false\nbackup_keep = \"many\"\n").unwrap();
+        let error = load().unwrap_err().to_string();
+        assert!(error.contains("config.toml is invalid: "), "{error}");
+        assert!(!error.contains('\n'), "{error}");
+
+        unsafe { env::set_var("TRAZ_PORT", "8889") };
+        let config = TrazConfig::load_or_default(db_path.clone());
+        unsafe { env::remove_var("TRAZ_PORT") };
+        assert_eq!((config.git_hooks, config.api_port), (true, 8889));
+        assert_eq!(config.db_path, db_path);
+        assert!(config.safety_dir.is_some());
+
+        fs::write(&file, "git_hooks = false\n").unwrap();
+        assert!(!load().unwrap().git_hooks);
         let _ = fs::remove_dir_all(test_dir);
     }
 

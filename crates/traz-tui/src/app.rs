@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+pub use traz_core::TuiSetting as Setting;
 use traz_core::{Event, TuiSettings, TuiTheme};
 use traz_db::Db;
 
@@ -53,16 +54,7 @@ impl CompressDialog {
     }
 }
 
-/// A row of the settings window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Setting {
-    Theme,
-    TimelineLine,
-    EventIds,
-    Cuby,
-}
-
-/// The rows, in their order.
+/// The rows of the settings window, in their order.
 pub const SETTINGS: [Setting; 4] = [
     Setting::Theme,
     Setting::TimelineLine,
@@ -103,7 +95,8 @@ pub struct App {
     pub settings: TuiSettings,
     /// The folder where they are saved. Without one they are not.
     pub settings_dir: Option<std::path::PathBuf>,
-    /// Why the last change could not be saved.
+    /// Those that were changed and are not saved yet, and why.
+    pub unsaved: Vec<Setting>,
     pub not_saved: Option<String>,
     pub custom_theme_path: std::path::PathBuf,
     /// The selected row of the settings window, one of [`SETTINGS`].
@@ -157,6 +150,7 @@ impl App {
             branch_probe: traz_integrations::git::branch_for_deletion,
             settings: TuiSettings::default(),
             settings_dir: None,
+            unsaved: Vec::new(),
             not_saved: None,
             custom_theme_path,
             selected_setting: 0,
@@ -208,9 +202,9 @@ impl App {
 
     /// Change the selected setting to its next value, and save it.
     pub fn change_setting(&mut self) {
-        let before = self.settings.clone();
+        let setting = SETTINGS[self.selected_setting];
         let settings = &mut self.settings;
-        let changed = match SETTINGS[self.selected_setting] {
+        let changed = match setting {
             Setting::Theme => {
                 settings.theme = match settings.theme {
                     TuiTheme::Dark => TuiTheme::Light,
@@ -248,11 +242,18 @@ impl App {
                 }
             }
         };
+        // Together with those that could not be saved before.
+        if !self.unsaved.contains(&setting) {
+            self.unsaved.push(setting);
+        }
         let saved = match &self.settings_dir {
-            Some(dir) => self.settings.save(&before, dir),
+            Some(dir) => self.settings.save(&self.unsaved, dir),
             None => Ok(()),
         };
         self.not_saved = saved.err().map(|e| in_one_line(&e));
+        if self.not_saved.is_none() {
+            self.unsaved.clear();
+        }
         self.set_status(&format!("✓ {changed}"));
     }
 

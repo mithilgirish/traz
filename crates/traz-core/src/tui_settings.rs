@@ -33,6 +33,15 @@ impl TuiTheme {
     }
 }
 
+/// One of the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiSetting {
+    Theme,
+    TimelineLine,
+    EventIds,
+    Cuby,
+}
+
 /// The settings, each with its default until it is changed.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -79,23 +88,16 @@ impl TuiSettings {
         }
     }
 
-    /// Save in `dir` what is different from `before`. The rest of the file
-    /// stays as it is: another window of traz may have changed it since.
-    pub fn save(&self, before: &Self, dir: &Path) -> anyhow::Result<()> {
-        let mut changes = Vec::new();
-        if self.theme != before.theme {
-            changes.push(("theme", self.theme.name().into()));
-        }
-        for (name, now, then) in [
-            ("timeline_line", self.timeline_line, before.timeline_line),
-            ("event_ids", self.event_ids, before.event_ids),
-            ("cuby", self.cuby, before.cuby),
-        ] {
-            if now != then {
-                changes.push((name, now.into()));
-            }
-        }
-        change_toml::<Self>(&dir.join(FILE), changes)
+    /// Save the `changed` settings in `dir`. The rest of the file stays as it
+    /// is: another window of traz may have changed it since.
+    pub fn save(&self, changed: &[TuiSetting], dir: &Path) -> anyhow::Result<()> {
+        let changes = changed.iter().map(|setting| match setting {
+            TuiSetting::Theme => ("theme", self.theme.name().into()),
+            TuiSetting::TimelineLine => ("timeline_line", self.timeline_line.into()),
+            TuiSetting::EventIds => ("event_ids", self.event_ids.into()),
+            TuiSetting::Cuby => ("cuby", self.cuby.into()),
+        });
+        change_toml::<Self>(&dir.join(FILE), changes.collect())
     }
 }
 
@@ -122,21 +124,25 @@ mod tests {
         assert!(first.cuby && first.timeline_line && first.event_ids);
 
         for theme in [TuiTheme::Light, TuiTheme::Custom, TuiTheme::Dark] {
-            let before = TuiSettings::load(&dir.0).unwrap();
             let now = TuiSettings {
                 theme,
-                ..before.clone()
+                ..first.clone()
             };
-            now.save(&before, &dir.0).unwrap();
+            now.save(&[TuiSetting::Theme], &dir.0).unwrap();
             assert_eq!(TuiSettings::load(&dir.0).unwrap(), now);
         }
         let other = TuiSettings {
             timeline_line: false,
             event_ids: false,
             cuby: false,
-            ..first.clone()
+            ..first
         };
-        other.save(&first, &dir.0).unwrap();
+        let changed = [
+            TuiSetting::TimelineLine,
+            TuiSetting::EventIds,
+            TuiSetting::Cuby,
+        ];
+        other.save(&changed, &dir.0).unwrap();
         assert_eq!(TuiSettings::load(&dir.0).unwrap(), other);
     }
 
@@ -149,19 +155,19 @@ mod tests {
             theme: TuiTheme::Light,
             ..start.clone()
         };
-        light.save(&start, &dir.0).unwrap();
+        light.save(&[TuiSetting::Theme], &dir.0).unwrap();
         // The other window still has the dark theme.
         let without_cuby = TuiSettings {
             cuby: false,
             ..start.clone()
         };
-        without_cuby.save(&start, &dir.0).unwrap();
+        without_cuby.save(&[TuiSetting::Cuby], &dir.0).unwrap();
         let saved = TuiSettings::load(&dir.0).unwrap();
         assert_eq!((saved.theme, saved.cuby), (TuiTheme::Light, false));
 
         let file = dir.0.join(FILE);
         fs::write(&file, "# mine\ncuby = false # for now\nlater = 1\n").unwrap();
-        start.save(&without_cuby, &dir.0).unwrap();
+        start.save(&[TuiSetting::Cuby], &dir.0).unwrap();
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
             "# mine\ncuby = true # for now\nlater = 1\n"
@@ -178,11 +184,8 @@ mod tests {
             fs::write(&file, wrong).unwrap();
             let error = TuiSettings::load(&dir.0).unwrap_err().to_string();
             assert!(error.contains("tui.toml is invalid"), "{error}");
-            let light = TuiSettings {
-                timeline_line: false,
-                ..start.clone()
-            };
-            let error = light.save(&start, &dir.0).unwrap_err().to_string();
+            let error = start.save(&[TuiSetting::TimelineLine], &dir.0);
+            let error = error.unwrap_err().to_string();
             assert!(error.contains("not changed"), "{error}");
             assert_eq!(fs::read_to_string(&file).unwrap(), wrong);
         }

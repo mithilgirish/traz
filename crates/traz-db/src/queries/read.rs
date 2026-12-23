@@ -108,14 +108,14 @@ impl Db {
         })
     }
 
-    /// The commits that were recorded last, the newest first: the hash of each
-    /// (a short one in events of old versions) and when it was recorded.
-    pub async fn recorded_commits(&self, limit: u32) -> Result<Vec<(String, DateTime<Utc>)>> {
+    /// The hashes of the commits that were recorded last, the newest first.
+    /// Those in events of old versions are short.
+    pub async fn recorded_commits(&self, limit: u32) -> Result<Vec<String>> {
         let mut rows = self
             .conn
             .query(
-                "SELECT hash, created_at FROM (
-                     SELECT id, created_at, CASE WHEN json_valid(metadata) THEN
+                "SELECT hash FROM (
+                     SELECT id, CASE WHEN json_valid(metadata) THEN
                          COALESCE(json_extract(metadata, '$.commit'),
                                   json_extract(metadata, '$.commit_hash')) END AS hash
                      FROM events WHERE type = 'commit')
@@ -126,9 +126,7 @@ impl Db {
             .await?;
         let mut commits = Vec::new();
         while let Some(row) = rows.next().await? {
-            if let Ok(at) = DateTime::parse_from_rfc3339(&row.get::<String>(1)?) {
-                commits.push((row.get(0)?, at.with_timezone(&Utc)));
-            }
+            commits.push(row.get(0)?);
         }
         Ok(commits)
     }

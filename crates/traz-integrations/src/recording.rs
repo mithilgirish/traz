@@ -6,9 +6,10 @@
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::claude_settings::installed_claude_hooks;
-use crate::git::{custom_hooks_path, git_in};
+use crate::git::{custom_hooks_path, git_in, git_runs};
 
 /// What traz does not record any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,24 +26,50 @@ pub enum Stopped {
     ClaudeCode,
 }
 
+/// What the memory says about the commits of a project.
+#[derive(Debug, Clone, Default)]
+pub struct Recorded {
+    /// Their hashes, the newest first (see `Db::recorded_commits`).
+    pub commits: Vec<String>,
+    /// When something was deleted last. An older commit can be missing because
+    /// of that.
+    pub deleted: Option<DateTime<Utc>>,
+}
+
+impl Recorded {
+    /// Whether the commit with this full hash is in the memory.
+    fn has(&self, hash: &str) -> bool {
+        // Old versions stored a short hash.
+        self.commits.iter().any(|known| hash.starts_with(known))
+    }
+}
+
 /// The hook that records commits.
 const HOOK: &str = "post-commit";
 
-/// For so many seconds, a new commit may still be on its way into the memory.
-const ON_ITS_WAY: i64 = 10;
+/// For so long, a new commit may still be on its way into the memory.
+const ON_ITS_WAY: Duration = Duration::from_secs(10);
+
+/// What git writes at each commit.
+const WRITTEN: [&str; 2] = ["COMMIT_EDITMSG", "logs/HEAD"];
+
+/// A hook runs right after its commit. But a commit has the time at which the
+/// editor for its message was opened, so it is up to so many seconds later.
+const RIGHT_AFTER: i64 = 60 * 60;
 
 /// Commits to look for in a repository. More would not say more.
 const SAMPLE: usize = 50;
 
 /// What stopped being recorded in the project that `dir` is in, if anything
-/// did. `recorded` are the commits in the memory, the newest first (see
-/// `Db::recorded_commits`).
+/// did. Without `recorded`, the project does not want its commits recorded.
 ///
 /// It counts only if it was recorded before: hooks that nobody installed are
 /// not missed. This runs git a few times, so not where somebody waits for it.
-pub fn stopped(dir: &Path, recorded: &[(String, DateTime<Utc>)]) -> Option<Stopped> {
+pub fn stopped(dir: &Path, recorded: Option<&Recorded>) -> Option<Stopped> {
     let repository = Repository::of(dir);
-    if let Some(stopped) = repository.as_ref().and_then(|r| r.stopped(recorded)) {
+    if let (Some(repository), Some(recorded)) = (&repository, recorded)
+        && let Some(stopped) = repository.stopped(recorded)
+    {
         return Some(stopped);
     }
     let hooks = installed_claude_hooks(repository.as_ref().map_or(dir, |r| &r.root));
@@ -76,8 +103,10 @@ impl Repository {
         })
     }
 
-    fn stopped(&self, recorded: &[(String, DateTime<Utc>)]) -> Option<Stopped> {
-        let hook = match std::fs::read(self.hooks.join(HOOK)) {
+    fn stopped(&self, recorded: &Recorded) -> Option<Stopped> {
+        let path = self.hooks.join(HOOK);
+        let hook = match std::fs::read(&path) {
+            Ok(_) if !git_runs(&path) => None,
             Ok(hook) => Some(String::from_utf8_lossy(&hook).into_owned()),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             // Who knows what is in it.
@@ -103,10 +132,10 @@ impl Repository {
 
     /// Whether commits of this repository are in the memory. It can hold those
     /// of others, too.
-    fn was_recorded(&self, recorded: &[(String, DateTime<Utc>)]) -> bool {
+    fn was_recorded(&self, recorded: &Recorded) -> bool {
         let mut args = vec!["rev-list", "--no-walk", "--ignore-missing"];
         // An agent can save any text as a hash, also an option for git.
-        let hashes = recorded.iter().map(|(hash, _)| hash.as_str());
+        let hashes = recorded.commits.iter().map(String::as_str);
         let hashes = hashes.filter(|hash| hash.bytes().all(|b| b.is_ascii_hexdigit()));
         args.extend(hashes.take(SAMPLE));
         args.len() > 3
@@ -115,7 +144,16 @@ impl Repository {
 
     /// Whether the last commit that was made here, and not pulled or checked
     /// out, is missing in the memory.
-    fn misses_a_commit(&self, recorded: &[(String, DateTime<Utc>)]) -> bool {
+    fn misses_a_commit(&self, recorded: &Recorded) -> bool {
+        // The time of the commit does not say how long ago that was: see
+        // `RIGHT_AFTER`.
+        let is_new = |file: &&str| {
+            let written = std::fs::metadata(self.git_dir.join(file)).and_then(|f| f.modified());
+            written.is_ok_and(|at| at.elapsed().is_ok_and(|age| age < ON_ITS_WAY))
+        };
+        if WRITTEN.iter().any(is_new) {
+            return false;
+        }
         let args = ["log", "-g", "-n", "100", "--format=%H %ct %gs", "HEAD"];
         let log = git_in(Some(&self.root), &args).unwrap_or_default();
         let made = log.lines().find_map(|line| {
@@ -125,19 +163,23 @@ impl Repository {
             what.starts_with("commit").then_some((hash, time))
         });
         made.is_some_and(|(hash, time)| {
-            Utc::now().timestamp() - time >= ON_ITS_WAY && !is_recorded(hash, recorded)
+            recorded.deleted.is_none_or(|at| at.timestamp() < time) && !recorded.has(hash)
         })
     }
 
-    /// Whether the hook failed after everything that is recorded, so that the
-    /// last commit is missing.
-    fn failed(&self, recorded: &[(String, DateTime<Utc>)]) -> bool {
+    /// Whether the hook failed for the last commit, and it is still missing.
+    /// Nothing empties the log, so an old failure in it was for another one.
+    fn failed(&self, recorded: &Recorded) -> bool {
         let Some(failed) = self.last_failure() else {
             return false;
         };
-        recorded.iter().all(|(_, at)| *at < failed)
-            && git_in(Some(&self.root), &["rev-parse", "HEAD"])
-                .is_ok_and(|head| !is_recorded(head.trim(), recorded))
+        let head = git_in(Some(&self.root), &["log", "-1", "--format=%H %ct"]);
+        let head = head.unwrap_or_default();
+        let Some((hash, time)) = head.trim().split_once(' ') else {
+            return false;
+        };
+        let after = time.parse().map(|time: i64| failed.timestamp() - time);
+        after.is_ok_and(|after| (0..=RIGHT_AFTER).contains(&after)) && !recorded.has(hash)
     }
 
     /// When the hook failed last, by the log that the hooks write.
@@ -156,12 +198,6 @@ impl Repository {
     }
 }
 
-/// Whether the commit with this full hash is among `recorded`.
-fn is_recorded(hash: &str, recorded: &[(String, DateTime<Utc>)]) -> bool {
-    // Old versions stored a short hash.
-    recorded.iter().any(|(known, _)| hash.starts_with(known))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,11 +206,17 @@ mod tests {
     use chrono::TimeDelta;
     use std::fs;
     use std::process::Command;
+    use std::time::SystemTime;
+
+    /// A hook would run the traz of whoever runs the tests, which records in
+    /// their own memory.
+    const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=no-hooks"];
 
     /// Run git as if it was `age` seconds ago.
     fn git_then(dir: &Path, age: i64, args: &[&str]) -> String {
         let time = format!("{} +0000", Utc::now().timestamp() - age);
         let out = Command::new("git")
+            .args(NO_HOOKS)
             .args(args)
             .current_dir(dir)
             .env("GIT_COMMITTER_DATE", &time)
@@ -192,7 +234,19 @@ mod tests {
     /// Make a commit that is `age` seconds old and return its hash.
     fn commit(dir: &Path, age: i64) -> String {
         git_then(dir, age, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        written(dir, age);
         git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// As if git was done with the last commit `age` seconds ago.
+    fn written(dir: &Path, age: i64) {
+        let then = SystemTime::now() - Duration::from_secs(age as u64);
+        for file in WRITTEN {
+            let file = fs::File::options()
+                .append(true)
+                .open(dir.join(".git").join(file));
+            file.unwrap().set_modified(then).unwrap();
+        }
     }
 
     fn repository() -> tempfile::TempDir {
@@ -208,12 +262,28 @@ mod tests {
         let folder = dir.join(folder);
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join(HOOK), text).unwrap();
+        permit(&folder.join(HOOK), 0o755);
     }
 
-    /// As in the memory: the commits with these hashes, recorded an hour ago.
-    fn memory(hashes: &[&str]) -> Vec<(String, DateTime<Utc>)> {
-        let at = Utc::now() - TimeDelta::hours(1);
-        hashes.iter().map(|h| ((*h).to_owned(), at)).collect()
+    /// Who may read, write and run a file, which matters only on Unix.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    fn permit(file: &Path, mode: u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    /// What is missing in the repository at `dir`, if the commits with these
+    /// hashes are in the memory.
+    fn missed(dir: &Path, hashes: &[&str]) -> Option<Stopped> {
+        let commits = hashes.iter().map(|h| (*h).to_owned()).collect();
+        let recorded = Recorded {
+            commits,
+            deleted: None,
+        };
+        stopped(dir, Some(&recorded))
     }
 
     #[test]
@@ -221,31 +291,53 @@ mod tests {
         let dir = repository();
         let dir = dir.path();
         let first = commit(dir, 100);
-        assert_eq!(stopped(dir, &[]), None, "they never were");
+        assert_eq!(missed(dir, &[]), None, "they never were");
         let elsewhere = "0123456789".repeat(4);
         let option = "--output=stolen";
         for unknown in [&[&*elsewhere][..], &[option], &[option, &elsewhere]] {
-            assert_eq!(stopped(dir, &memory(unknown)), None, "{unknown:?}");
+            assert_eq!(missed(dir, unknown), None, "{unknown:?}");
         }
         for known in [&first, &first[..7]] {
-            let memory = memory(&[&elsewhere, option, known]);
-            assert_eq!(stopped(dir, &memory), Some(Stopped::Commits));
+            let hashes = [&elsewhere, option, known];
+            assert_eq!(missed(dir, &hashes), Some(Stopped::Commits));
         }
+        assert_eq!(stopped(dir, None), None, "the project does not want them");
 
         // From anywhere in the project.
         let deep = dir.join("src").join("deep");
         fs::create_dir_all(&deep).unwrap();
-        assert_eq!(stopped(&deep, &memory(&[&first])), Some(Stopped::Commits));
+        assert_eq!(missed(&deep, &[&first]), Some(Stopped::Commits));
         install_hooks(dir, Path::new("/opt/traz")).unwrap();
-        assert_eq!(stopped(&deep, &memory(&[&first])), None);
+        assert_eq!(missed(&deep, &[&first]), None);
 
         // The first version of traz wrote its hook without a marker. Whatever
         // is missing in the memory, it is not for want of a hook.
         write_hook(dir, ".git/hooks", "#!/bin/sh\ntraz capture || true\n");
         commit(dir, 50);
-        assert_eq!(stopped(dir, &memory(&[&first])), None);
+        assert_eq!(missed(dir, &[&first]), None);
         let nowhere = tempfile::tempdir().unwrap();
-        assert_eq!(stopped(nowhere.path(), &memory(&[&first])), None);
+        assert_eq!(missed(nowhere.path(), &[&first]), None);
+    }
+
+    /// On Unix, for example after a copy that lost the permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_git_ignores_is_missing_until_traz_init_runs() {
+        let dir = repository();
+        let dir = dir.path();
+        let first = commit(dir, 100);
+        let install = || install_hooks(dir, Path::new("/opt/traz")).unwrap();
+        let installed = || {
+            let hooks = crate::git::installed_hooks(dir).unwrap();
+            hooks.iter().filter(|(_, on)| *on).count()
+        };
+        install();
+        assert_eq!((missed(dir, &[&first]), installed()), (None, 4));
+        permit(&dir.join(".git/hooks").join(HOOK), 0o644);
+        let expected = Some(Stopped::Commits);
+        assert_eq!((missed(dir, &[&first]), installed()), (expected, 3));
+        install();
+        assert_eq!((missed(dir, &[&first]), installed()), (None, 4));
     }
 
     /// The hook of another program can run traz, and nothing in it says so.
@@ -255,21 +347,45 @@ mod tests {
         let dir = dir.path();
         let first = commit(dir, 300);
         write_hook(dir, ".git/hooks", "#!/bin/sh\nlefthook run post-commit\n");
-        assert_eq!(stopped(dir, &memory(&[&first])), None);
+        assert_eq!(missed(dir, &[&first]), None);
         let second = commit(dir, 200);
-        assert_eq!(stopped(dir, &memory(&[&first])), Some(Stopped::Commits));
-        assert_eq!(stopped(dir, &memory(&[&second, &first])), None);
+        assert_eq!(missed(dir, &[&first]), Some(Stopped::Commits));
+        assert_eq!(missed(dir, &[&second, &first]), None);
 
         // Somebody else's commit, which came with a pull, says nothing.
         let theirs = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "x"];
         let theirs = git_then(dir, 100, &theirs);
         git(dir, &["merge", "-q", "--ff-only", &theirs]);
+        written(dir, 100);
         assert_eq!(git(dir, &["rev-parse", "HEAD"]), theirs);
-        assert_eq!(stopped(dir, &memory(&[&second])), None);
+        assert_eq!(missed(dir, &[&second]), None);
 
-        // The hook of a commit that was made just now may still be running.
-        commit(dir, 0);
-        assert_eq!(stopped(dir, &memory(&[&second])), None);
+        // The hook of a commit that was made just now may still be running,
+        // also if it took a while to write the message.
+        commit(dir, 60);
+        written(dir, 0);
+        assert_eq!(missed(dir, &[&second]), None);
+        written(dir, 20);
+        assert_eq!(missed(dir, &[&second]), Some(Stopped::Commits));
+    }
+
+    /// Say after an undo, a rewind or a compress.
+    #[test]
+    fn a_commit_that_was_deleted_from_the_memory_is_not_missed() {
+        let dir = repository();
+        let dir = dir.path();
+        let first = commit(dir, 300);
+        write_hook(dir, ".git/hooks", "#!/bin/sh\nlefthook run post-commit\n");
+        commit(dir, 200);
+        let deleted = |age| {
+            let recorded = Recorded {
+                commits: vec![first.clone()],
+                deleted: Some(Utc::now() - TimeDelta::seconds(age)),
+            };
+            stopped(dir, Some(&recorded))
+        };
+        assert_eq!(deleted(100), None);
+        assert_eq!(deleted(250), Some(Stopped::Commits), "that was before");
     }
 
     /// For example with husky, which has its hooks in `.husky/_`.
@@ -281,41 +397,47 @@ mod tests {
         install_hooks(dir, Path::new("/opt/traz")).unwrap();
         git(dir, &["config", "core.hooksPath", ".husky/_"]);
         let expected = Some(Stopped::CommitsWithOtherHooks);
-        assert_eq!(stopped(dir, &memory(&[&first])), expected);
+        assert_eq!(missed(dir, &[&first]), expected);
 
         write_hook(dir, ".husky/_", "#!/bin/sh\n. \"$(dirname \"$0\")/h\"\n");
-        assert_eq!(stopped(dir, &memory(&[&first])), None, "it is recorded");
+        assert_eq!(missed(dir, &[&first]), None, "it is recorded");
         commit(dir, 100);
-        assert_eq!(stopped(dir, &memory(&[&first])), expected);
+        assert_eq!(missed(dir, &[&first]), expected);
         write_hook(dir, ".husky/_", "#!/bin/sh\n/opt/traz capture\n");
-        assert_eq!(stopped(dir, &memory(&[&first])), None);
+        assert_eq!(missed(dir, &[&first]), None);
     }
 
     #[test]
     fn a_hook_that_failed_for_the_last_commit_is_reported() {
         let dir = repository();
         let dir = dir.path();
+        let old = commit(dir, 3 * 60 * 60);
         let first = commit(dir, 300);
         let head = commit(dir, 200);
         install_hooks(dir, Path::new("/opt/traz")).unwrap();
-        let log = |minutes: i64, hook: &str| {
-            let time = Local::now() - TimeDelta::minutes(minutes);
+        let log = |age: i64, hook: &str| {
+            let time = Local::now() - TimeDelta::seconds(age);
             let time = time.format("%Y-%m-%d %H:%M:%S");
             let text = format!("{time} {hook}: Error: database is locked\n\nCaused by: é\n");
             fs::write(dir.join(".git/traz-hooks.log"), text).unwrap();
         };
-        log(5, HOOK);
-        // The memory is an hour old.
+        log(190, HOOK);
         let failed = Some(Stopped::LastCommit);
-        assert_eq!(stopped(dir, &memory(&[&first])), failed);
-        assert_eq!(stopped(dir, &[]), failed, "from the first one on");
-        assert_eq!(stopped(dir, &memory(&[&head])), None, "it is there");
-        log(90, HOOK);
-        assert_eq!(stopped(dir, &memory(&[&first])), None, "long ago");
-        log(5, "pre-push");
-        assert_eq!(stopped(dir, &memory(&[&first])), None, "another hook");
+        assert_eq!(missed(dir, &[&first]), failed);
+        assert_eq!(missed(dir, &[]), failed, "from the first one on");
+        assert_eq!(missed(dir, &[&head]), None, "it is there");
+        assert_eq!(stopped(dir, None), None, "the project does not want them");
+        log(190, "pre-push");
+        assert_eq!(missed(dir, &[&first]), None, "another hook");
         fs::write(dir.join(".git/traz-hooks.log"), "é post-commit: x\n").unwrap();
-        assert_eq!(stopped(dir, &memory(&[&first])), None);
+        assert_eq!(missed(dir, &[&first]), None);
+
+        // The memory can be younger than the failure, and than the last commit.
+        log(250, HOOK);
+        assert_eq!(missed(dir, &[]), None, "that was for the one before");
+        log(190, HOOK);
+        git(dir, &["checkout", "-q", "--detach", &old]);
+        assert_eq!(missed(dir, &[]), None, "nor was it for this one");
     }
 
     #[test]
@@ -324,13 +446,14 @@ mod tests {
         // In a repository and without one.
         for dir in [repository, tempfile::tempdir().unwrap()] {
             let dir = dir.path();
-            assert_eq!(stopped(dir, &[]), None);
+            assert_eq!(stopped(dir, None), None);
             install_claude_hooks(dir, Path::new("/opt/traz")).unwrap();
-            assert_eq!(stopped(dir, &[]), None);
+            assert_eq!(stopped(dir, None), None);
             let settings = fs::read_to_string(settings_path(dir)).unwrap();
             let settings = settings.replace("hook claude summarize", "hook claude other");
             fs::write(settings_path(dir), settings).unwrap();
-            assert_eq!(stopped(dir, &[]), Some(Stopped::ClaudeCode));
+            assert_eq!(stopped(dir, None), Some(Stopped::ClaudeCode));
+            assert_eq!(missed(dir, &[]), Some(Stopped::ClaudeCode));
         }
     }
 }

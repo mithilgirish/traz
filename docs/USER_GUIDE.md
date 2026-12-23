@@ -313,7 +313,7 @@ A git hook can disappear without a word, for example when another tool replaces 
 
 | What Cuby says | What happened |
 |---|---|
-| “I can't see your commits. Run traz init” | The git hook that records commits is gone. |
+| “I can't see your commits. Run traz init” | The git hook that records commits is gone, or is not executable (macOS and Linux). |
 | “I can't see your commits. Run traz doctor” | git uses the hooks in another folder (`core.hooksPath`, as husky sets it), and they don't run traz. |
 | “I missed your last commit. Run traz capture” | The hook failed. `.git/traz-hooks.log` says why. |
 | “I can't see everything Claude Code does. Run traz setup claude” | Some of traz's hooks for Claude Code are missing. |

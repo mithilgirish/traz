@@ -9,7 +9,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use traz_core::{Event, TrazConfig};
-use traz_integrations::recording::{Stopped, stopped};
+use traz_db::{BackupKind, Db};
+use traz_integrations::recording::{Recorded, Stopped, stopped};
 use traz_integrations::setup::Tool;
 
 use crate::app::{App, AppMode};
@@ -220,7 +221,8 @@ fn thanks(events: &[&Event]) -> Vec<String> {
             let id = event.id.unwrap_or_default();
             let long = match agent {
                 Some(agent) => format!("{agent} saved #{id}."),
-                None if commits => format!("Your commit is #{id}."),
+                // It can be somebody else's, from a pull.
+                None if commits => format!("The new commit is #{id}."),
                 None => format!("I saved #{id}."),
             };
             return vec![format!("Got it! {long}"), long, format!("#{id} is new.")];
@@ -299,15 +301,26 @@ pub async fn watch(app: &mut App) {
     let Some(dir) = project_dir(app.db.path()) else {
         return;
     };
-    let config = TrazConfig::load_or_default(app.db.path().to_path_buf());
-    let commits = match config.git_hooks {
-        true => app.db.recorded_commits(COMMITS).await,
-        // Then it does not matter that they were recorded before.
-        false => Ok(Vec::new()),
-    };
-    if let Ok(commits) = commits {
-        app.watch.looking = Some(std::thread::spawn(move || stopped(&dir, &commits)));
+    // Without an answer, say because somebody is writing in the settings, what
+    // the last look found stays.
+    if let Ok(recorded) = recorded(&app.db).await {
+        let look = move || stopped(&dir, recorded.as_ref());
+        app.watch.looking = Some(std::thread::spawn(look));
     }
+}
+
+/// What the memory says about the commits, if the project wants them recorded.
+async fn recorded(db: &Db) -> anyhow::Result<Option<Recorded>> {
+    if !TrazConfig::load(db.path().to_path_buf())?.git_hooks {
+        return Ok(None);
+    }
+    // There is a backup from before each deletion.
+    let backups = db.backups()?;
+    let last = backups.iter().find(|b| b.kind == BackupKind::Automatic);
+    Ok(Some(Recorded {
+        commits: db.recorded_commits(COMMITS).await?,
+        deleted: last.map(|backup| backup.created_at),
+    }))
 }
 
 /// The folder to look at: where traz was started, if that is in the project
@@ -324,7 +337,6 @@ fn project_dir(db: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use traz_db::Db;
 
     fn event(id: i64, tool: &str, kind: &str) -> Event {
         let mut event = Event::new(tool.into(), kind.into(), "x".into(), None, None, None);
@@ -357,7 +369,7 @@ mod tests {
             (&[codex][..], "Got it! Codex saved #13."),
             (&[("zed", "note")], "Got it! zed saved #13."),
             (&[("unknown", "note")], "Got it! An agent saved #13."),
-            (&[commit], "Got it! Your commit is #13."),
+            (&[commit], "Got it! The new commit is #13."),
             (&[("git", "pre_push")], "Got it! I saved #13."),
             (&[("cli", "bug_fix")], "Got it! I saved #13."),
             (&[claude, claude], "Got it! Claude Code saved 2 memories."),
@@ -393,6 +405,8 @@ mod tests {
         let git = |args: &[&str]| {
             let mut git = std::process::Command::new("git");
             let identity = ["-c", "user.name=Dev", "-c", "user.email=dev@example.com"];
+            // A hook would run the traz of whoever runs the tests.
+            git.args(["-c", "core.hooksPath=no-hooks"]);
             let out = git.args(identity).args(args).current_dir(dir.path());
             let out = out.output().unwrap();
             assert!(out.status.success(), "{args:?}: {out:?}");
@@ -425,7 +439,7 @@ mod tests {
         assert!(sentence(&app).forms[0].ends_with("Run traz init”"));
 
         // Somebody runs `traz init --no-hooks`, and then `traz init`.
-        let mut config = TrazConfig::load_or_default(app.db.path().to_path_buf());
+        let mut config = TrazConfig::load(app.db.path().to_path_buf()).unwrap();
         config.set_git_hooks(false).unwrap();
         assert_eq!(look(&mut app).await, None);
         config.set_git_hooks(true).unwrap();
@@ -435,12 +449,40 @@ mod tests {
         assert_eq!(look(&mut app).await, None);
         assert_eq!(mood(&app), Mood::Fine);
 
+        // The hook fails for a commit. That does not matter to a project that
+        // does not want the hooks, even if they are there.
+        git(&["-c", sign, "commit", "-q", "--allow-empty", "-m", "y"]);
+        let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let log = format!("{time} post-commit: Error: database is locked\n");
+        std::fs::write(dir.path().join(".git/traz-hooks.log"), log).unwrap();
+        assert_eq!(look(&mut app).await, Some(Stopped::LastCommit));
+        config.set_git_hooks(false).unwrap();
+        assert_eq!(look(&mut app).await, None);
+
         // Without Cuby there is nobody to say it, so nobody looks.
         app.watch.stopped = Some(Stopped::Commits);
         app.settings.cuby = false;
         watch(&mut app).await;
         assert_eq!(app.watch.stopped, None);
         assert!(app.watch.looking.is_none());
+    }
+
+    #[tokio::test]
+    async fn what_was_deleted_last_is_known_from_its_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        let id = db.insert_event(&event(1, "git", "commit")).await.unwrap();
+        db.backup().await.unwrap();
+        let before = recorded(&db).await.unwrap().unwrap();
+        assert_eq!(before.deleted, None, "somebody only made a backup");
+        let start = Utc::now() - TimeDelta::seconds(1);
+        db.delete_event(id).await.unwrap();
+        let after = recorded(&db).await.unwrap().unwrap();
+        assert!(after.deleted.is_some_and(|at| at > start));
+
+        // With a mistake in the settings, there is nothing to go by.
+        std::fs::write(dir.path().join("config.toml"), "git_hooks = maybe").unwrap();
+        assert!(recorded(&db).await.is_err());
     }
 
     #[test]

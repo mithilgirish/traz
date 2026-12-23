@@ -33,6 +33,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 - TUI: what you change in the settings is there the next time, in every project, and the settings window no longer cuts off its text (#81).
+- With git's `log.showSignature` on, what git said about a commit's signature ended up in the title and the file list of its event (#81).
+- macOS and Linux: git ignores a hook that is not executable, but `traz doctor` called it installed and `traz init` did not repair it (#81).
 - `traz cuby dance` cleared the terminal, showed made-up numbers and left a menu that did nothing. Cuby now dances below the command and leaves the rest of the terminal alone (#81).
 - TUI: a search result that was older than the events loaded in the list could not be opened, and `Esc` quit traz instead of clearing a search kept with `Enter` (#76).
 - TUI on Windows: pasted text was read as keys, so a paste into the timeline could run commands such as deleting an event. It now goes only where text is typed, and is ignored elsewhere. Characters typed with AltGr, such as `@` on many keyboards, were ignored in the compress summary (#76).

@@ -112,7 +112,11 @@ async fn load_app_with(db_path: &Path, shared: &Path) -> Result<App> {
     let mut app = App::new(db, events, total_count, theme_file(project, shared));
     match TuiSettings::load(shared) {
         Ok(settings) => app.settings = settings,
-        Err(e) => app.set_status(&format!("✗ {}", app::in_one_line(&e))),
+        Err(e) => {
+            let why = app::in_one_line(&e);
+            app.set_status(&format!("✗ {why}"));
+            app.not_saved = Some(why);
+        }
     }
     app.settings_dir = Some(shared.to_path_buf());
     notes::reload(&mut app).await?;
@@ -246,6 +250,9 @@ mod tests {
         let said = app.status_message.clone().unwrap();
         assert!(said.contains("tui.toml is invalid"), "{said}");
         assert!(!said.contains('\n'), "{said:?}");
+        // The settings window says it as well.
+        let why = app.not_saved.clone().unwrap();
+        assert!(why.contains("the defaults are used"), "{why}");
         press(&mut app, "sj ").await;
         assert!(!app.settings.timeline_line);
         let why = app.not_saved.clone().unwrap();
@@ -254,11 +261,19 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "theme = \"blue\"\n"
         );
-        // With the file repaired, the next change is saved.
+        // With the file repaired, the next change is saved, and with it the one
+        // before. The rest is as somebody wrote it.
+        std::fs::write(&file, "event_ids = false\n").unwrap();
+        press(&mut app, "jj ").await;
+        assert_eq!(app.not_saved, None);
+        let saved = || std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            saved(),
+            "event_ids = false\ntimeline_line = false\ncuby = false\n"
+        );
+        // Once it is saved, another window can change it.
         std::fs::write(&file, "").unwrap();
         press(&mut app, " ").await;
-        assert_eq!(app.not_saved, None);
-        let saved = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(saved, "timeline_line = true\n");
+        assert_eq!(saved(), "cuby = true\n");
     }
 }

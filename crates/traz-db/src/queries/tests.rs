@@ -3346,13 +3346,14 @@ mod timeline_reads {
     async fn recorded_commits_are_listed_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
-        let start = chrono::Utc::now() - chrono::Duration::seconds(5);
-        let event = |kind: &str, meta: Option<serde_json::Value>| {
+        let mut age = 0;
+        let mut event = |kind: &str, meta: Option<serde_json::Value>| {
             let mut event =
                 traz_core::Event::new("git".into(), kind.into(), "c".into(), None, None, None);
             // Pulled commits are recorded in any order: it is the order in
             // which they came that counts, not their age.
-            event.timestamp = start - chrono::Duration::days(30);
+            age += 1;
+            event.timestamp -= chrono::Duration::days(age);
             event.metadata = meta;
             event
         };
@@ -3370,9 +3371,7 @@ mod timeline_reads {
         db.insert_event(&other).await.unwrap();
 
         let commits = db.recorded_commits(10).await.unwrap();
-        let hashes: Vec<_> = commits.iter().map(|(hash, _)| hash.as_str()).collect();
-        assert_eq!(hashes, ["987654full", "def4567", "abc123full"]);
-        assert!(commits.iter().all(|(_, at)| *at > start), "{commits:?}");
+        assert_eq!(commits, ["987654full", "def4567", "abc123full"]);
         assert_eq!(db.recorded_commits(1).await.unwrap(), commits[..1]);
         drop(db);
     }

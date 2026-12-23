@@ -17,6 +17,8 @@ const MAX_EVENT_FILES: usize = 100;
 fn git_command() -> Command {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "core.quotepath=off"]);
+    // Otherwise what git thinks of a signature comes before what was asked for.
+    cmd.args(["-c", "log.showSignature=false"]);
     cmd
 }
 
@@ -732,18 +734,27 @@ fn write_hook(hook_path: &Path, name: &str, block: &str) -> Result<()> {
             hook_path.display()
         ),
     };
-    if content == existing {
-        return Ok(());
+    if content != existing {
+        write_atomic(hook_path, &content)?;
     }
-    write_atomic(hook_path, &content)?;
+    #[cfg(unix)]
+    if !git_runs(hook_path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(hook_path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Whether git runs the hook at `path`. On Unix it ignores one that is not
+/// executable, for example after a copy that lost the permissions.
+pub(crate) fn git_runs(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(hook_path)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(hook_path, perms)?;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
     }
-    Ok(())
+    #[cfg(not(unix))]
+    path.exists()
 }
 
 /// The hooks directory of the repository at `repo_path` (respecting
@@ -807,8 +818,10 @@ pub fn installed_hooks(repo_path: &Path) -> Result<Vec<(&'static str, bool)>> {
     Ok(HOOK_NAMES
         .iter()
         .map(|name| {
-            let text = std::fs::read_to_string(dir.join(name)).unwrap_or_default();
-            (*name, text.contains(&format!("# >>> traz {name} >>>")))
+            let path = dir.join(name);
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let is_there = text.contains(&format!("# >>> traz {name} >>>"));
+            (*name, is_there && git_runs(&path))
         })
         .collect())
 }
@@ -839,6 +852,33 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
+
+    /// With `log.showSignature`, git says first what it thinks of a signature.
+    #[test]
+    fn a_signed_commit_is_recorded_like_any_other() {
+        let dir = repo();
+        commit(&dir.0, "a.txt", "a\n", "add a file");
+        let raw = run_git(&dir.0, &["cat-file", "commit", "HEAD"]);
+        let signature = "gpgsig -----BEGIN SSH SIGNATURE-----\n eA==\n -----END SSH SIGNATURE-----";
+        let (head, message) = raw.split_once("\n\n").unwrap();
+        let signed = format!("{head}\n{signature}\n\n{message}\n");
+        fs::write(dir.0.join("signed"), signed).unwrap();
+        let args = ["hash-object", "-t", "commit", "-w", "signed"];
+        let hash = run_git(&dir.0, &args);
+        run_git(&dir.0, &["config", "log.showSignature", "true"]);
+        let plain = run_git(&dir.0, &["log", "-1", "--format=%H", &hash]);
+        assert_ne!(plain, hash, "git says something about the signature");
+
+        let event = capture_commit_in(Some(&dir.0), &hash).unwrap();
+        assert_eq!(event.title, format!("{} — add a file", &hash[..7]));
+        assert_eq!(event.files, Some(vec!["a.txt".to_string()]));
+        assert!(
+            event
+                .diff
+                .unwrap()
+                .starts_with("diff --git a/a.txt b/a.txt")
+        );
+    }
 
     #[test]
     fn hook_blocks_run_traz_by_path_log_failures_and_never_fail() {
