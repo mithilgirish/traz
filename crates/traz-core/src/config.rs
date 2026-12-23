@@ -187,9 +187,23 @@ impl TrazConfig {
         self.save_prompts == Some(true)
     }
 
-    /// Turn saving prompts on or off in `config.toml`. The rest of the file
-    /// stays as it is, comments included.
+    /// Turn saving prompts on or off in `config.toml`.
     pub fn set_save_prompts(&mut self, on: bool) -> anyhow::Result<()> {
+        self.set("save_prompts", on)?;
+        self.save_prompts = Some(on);
+        Ok(())
+    }
+
+    /// Turn semantic search on or off in `config.toml`.
+    pub fn set_embeddings_enabled(&mut self, on: bool) -> anyhow::Result<()> {
+        self.set("embeddings_enabled", on)?;
+        self.embeddings_enabled = on;
+        Ok(())
+    }
+
+    /// Change one setting in `config.toml`. The rest of the file stays as it is,
+    /// comments included.
+    fn set(&self, name: &str, on: bool) -> anyhow::Result<()> {
         let path = self.data_dir().join("config.toml");
         let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,
@@ -198,13 +212,11 @@ impl TrazConfig {
         };
         let invalid = || format!("{} is invalid, so it was not changed", path.display());
         let mut file: toml_edit::DocumentMut = content.parse().with_context(invalid)?;
-        file["save_prompts"] = toml_edit::value(on);
+        file[name] = toml_edit::value(on);
         let content = file.to_string();
         // traz ignores a file with a wrong value as a whole.
         toml::from_str::<Self>(&content).with_context(invalid)?;
-        self.write(&content)?;
-        self.save_prompts = Some(on);
-        Ok(())
+        self.write(&content)
     }
 
     /// Persist the current configuration to config.toml in the database directory.
@@ -375,6 +387,13 @@ mod tests {
         let content = fs::read_to_string(&file).unwrap();
         assert_eq!(content, format!("{written}save_prompts = true\n"));
         assert_eq!(load().backup_keep, 9);
+
+        // Nor does another setting take the answer back, whatever it knew.
+        let mut before = load();
+        before.save_prompts = None;
+        before.set_embeddings_enabled(true).unwrap();
+        assert!(before.embeddings_enabled && load().embeddings_enabled);
+        assert!(load().saves_prompts() && load().backup_keep == 9);
 
         for invalid in ["backup_keep = \n", "backup_keep = \"nine\"\n"] {
             fs::write(&file, invalid).unwrap();

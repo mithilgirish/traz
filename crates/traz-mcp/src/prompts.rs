@@ -31,13 +31,13 @@ pub(crate) fn definition() -> Value {
 
 /// Run the tool. An error is for the agent to read.
 pub(crate) async fn prompts(db: &Db, args: &Arguments) -> Result<String> {
-    if let Some(id) = args.text("id") {
+    if let Some(id) = args.words("id") {
         let id = parse_prompt_id(id).with_context(|| {
             format!("Argument 'id' must be a prompt's number such as p12, not {id:?}.")
         })?;
         return show(db, id).await;
     }
-    let query = args.text("query").unwrap_or_default().trim();
+    let query = args.words("query").unwrap_or_default().trim();
     let limit = args.number("limit").map_or(LISTED, |limit| limit as usize);
     let mut found = db.prompts(query, limit + 1).await?;
     let more = found.len() > limit;
@@ -160,7 +160,7 @@ mod tests {
             reply: Some("**Fixed.** The clock was read twice.\n\nMore."),
             ..Default::default()
         };
-        db.answer_prompts(&[1], &answer).await.unwrap();
+        db.answer_prompt(1, &answer).await.unwrap();
         let day = chrono::Utc::now().format("%Y-%m-%d");
 
         let list = call(&db, json!({})).await.unwrap();
@@ -182,6 +182,9 @@ mod tests {
         assert!(list.contains("There are more"), "{list}");
         let list = call(&db, json!({ "query": "CLOCK login" })).await.unwrap();
         assert!(list.contains("- p1") && !list.contains("- p2"), "{list}");
+        let every = json!({ "id": "", "query": " ", "limit": 10 });
+        let list = call(&db, every).await.unwrap();
+        assert!(list.contains("- p1") && list.contains("- p3"), "{list}");
         let none = call(&db, json!({ "query": "redis" })).await.unwrap();
         assert_eq!(none, "No saved prompt has all of these words: \"redis\".");
     }
@@ -198,7 +201,7 @@ mod tests {
             files: &files,
             event: Some(&event.uuid),
         };
-        db.answer_prompts(&[2], &answer).await.unwrap();
+        db.answer_prompt(2, &answer).await.unwrap();
         let shown = call(&db, json!({ "id": "P2" })).await.unwrap();
         let (first, rest) = shown.split_once('\n').unwrap();
         assert!(

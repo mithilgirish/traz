@@ -83,8 +83,8 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
     }
     if summary.prompts > 0 {
         print_info(
-            "Saved prompts are not replaced either: those that are missing here are brought in, \
-             also if you deleted them.",
+            "Saved prompts are not replaced either: missing ones are brought in, also if you \
+             deleted them, and so are replies that are missing here.",
         );
     }
     let backups_off = db.config.backup_keep == 0;
@@ -120,21 +120,30 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string())
     ));
-    if outcome.restored_notes > 0 {
-        print_success(&format!(
-            "Brought in {} internal note(s).{}",
+    let brought_in = [
+        (
             outcome.restored_notes,
-            match outcome.renumbered_notes {
-                0 => String::new(),
-                n => format!(" {n} got a new number, because another note has theirs."),
-            }
-        ));
-    }
-    if outcome.restored_prompts > 0 {
-        print_success(&format!(
-            "Brought in {} saved prompt(s).",
-            outcome.restored_prompts
-        ));
+            outcome.renumbered_notes,
+            "internal note",
+            "note",
+        ),
+        (
+            outcome.restored_prompts,
+            outcome.renumbered_prompts,
+            "saved prompt",
+            "prompt",
+        ),
+    ];
+    for (restored, renumbered, name, short) in brought_in {
+        if restored > 0 {
+            print_success(&format!(
+                "Brought in {restored} {name}(s).{}",
+                match renumbered {
+                    0 => String::new(),
+                    n => format!(" {n} got a new number, because another {short} has theirs."),
+                }
+            ));
+        }
     }
     match outcome.safety_backup {
         Some(safety) => {
@@ -142,8 +151,8 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
                 "The memory as it was before is backed up. To undo: traz restore {}",
                 safety.file_name()
             ));
-            if outcome.restored_notes > 0 {
-                print_info("Undoing it leaves the internal notes as they are now.");
+            if outcome.restored_notes + outcome.restored_prompts > 0 {
+                print_info("Undoing it leaves internal notes and saved prompts as they are now.");
             }
         }
         None if outcome.replaced_events == 0 => {}

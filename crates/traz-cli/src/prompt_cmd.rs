@@ -78,7 +78,8 @@ pub fn offer(db: &Db, project: &Path, confirmation: Confirmation<'_>) -> Result<
     println!();
     print_info(
         "traz can also save every prompt you give Claude Code here, with the start of the reply. \
-         They stay on this computer, apart from the timeline. Secrets that traz recognises are \
+         They stay on this computer, apart from the timeline. AI tools that are connected to traz \
+         can read them, and are told to do so only when you ask. Secrets that traz recognises are \
          hidden.",
     );
     turn(db, ask("  Save your prompts?"))
@@ -103,25 +104,34 @@ async fn delete(db: &Db, ids: Option<Vec<i64>>, confirmation: Confirmation<'_>) 
         ids.dedup();
         ids
     });
-    let count = match &ids {
+    let prompts = match &ids {
         Some(ids) => {
             let mut prompts = Vec::new();
             for id in ids {
                 prompts.push(known(db, *id).await?);
             }
-            if matches!(confirmation, Confirmation::Ask(_)) {
-                print_info("These prompts will be deleted for good:");
-                for prompt in &prompts {
-                    println!("    {} {}", prompt.label(), shorten(&prompt.title(), 100));
-                }
-            }
-            ids.len() as u64
+            prompts
         }
-        None => db.count_prompts().await?,
+        None => db.prompts("", usize::MAX).await?,
     };
-    if count == 0 {
+    if prompts.is_empty() {
         print_empty("No prompts are saved.");
         return Ok(false);
+    }
+    let count = prompts.len();
+    let events = events_of(&prompts);
+    if matches!(confirmation, Confirmation::Ask(_)) {
+        if ids.is_some() {
+            print_info("These prompts will be deleted for good:");
+            for prompt in &prompts {
+                println!("    {} {}", prompt.label(), shorten(&prompt.title(), 100));
+            }
+        }
+        if let Some(events) = &events {
+            print_info(&format!(
+                "What came of them stays in the timeline, and can hold their text, too: {events}."
+            ));
+        }
     }
     let which = match ids {
         Some(_) => format!("{count} prompt(s)"),
@@ -141,10 +151,33 @@ async fn delete(db: &Db, ids: Option<Vec<i64>>, confirmation: Confirmation<'_>) 
     }
     let deleted = db.delete_prompts(ids.as_deref()).await?;
     print_success(&format!("Deleted {deleted} prompt(s)."));
+    if let Some(events) = events {
+        print_info(&format!(
+            "The timeline can still hold their text, in {events}. `traz delete <id>` deletes an \
+             event."
+        ));
+    }
     print_info(
         "Backups and safety copies from before can still hold them, until newer ones replace those.",
     );
     Ok(true)
+}
+
+/// The events that came of `prompts`, by their numbers. They have the prompt as
+/// their title, so deleting it does not remove its text.
+fn events_of(prompts: &[Prompt]) -> Option<String> {
+    const NAMED: usize = 20;
+    let mut ids: Vec<i64> = prompts.iter().flat_map(|p| p.events.clone()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let named: Vec<_> = ids.iter().take(NAMED).map(i64::to_string).collect();
+    let named = named.join(", ");
+    match ids.len() {
+        0 => None,
+        1 => Some(format!("event {named}")),
+        n if n <= NAMED => Some(format!("events {named}")),
+        n => Some(format!("events {named} and {} more", n - NAMED)),
+    }
 }
 
 /// The prompt `id`, or an error that says there is none.
@@ -412,7 +445,7 @@ mod tests {
             files: &files,
             event: Some(&event.uuid),
         };
-        db.answer_prompts(&[2], &answer).await.unwrap();
+        db.answer_prompt(2, &answer).await.unwrap();
         // Tests have no terminal, so there are no colours.
         let prompt = known(&db, 2).await.unwrap();
         assert_eq!(
@@ -443,6 +476,16 @@ mod tests {
         );
         let first = known(&db, 1).await.unwrap();
         assert_eq!(entry(&first, 2), ["p1  first  [just now · main]"]);
+
+        // Deleting it leaves the event, and that has the prompt as its title.
+        assert_eq!(events_of(std::slice::from_ref(&first)), None);
+        let mut both = [prompt.clone(), first];
+        assert_eq!(events_of(&both).as_deref(), Some("event 1"));
+        both[1].events = vec![1, 7];
+        assert_eq!(events_of(&both).as_deref(), Some("events 1, 7"));
+        both[1].events = (1..=23).collect();
+        let events = events_of(&both).unwrap();
+        assert!(events.ends_with("19, 20 and 3 more"), "{events}");
         for command in [
             &["list", "-n", "1"][..],
             &["search", "clock"],

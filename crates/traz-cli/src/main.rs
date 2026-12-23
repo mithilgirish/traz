@@ -162,10 +162,8 @@ async fn run_command(
                         let _ = spinner_handle.join();
                         println!();
 
-                        let mut new_config = config.clone();
-                        new_config.embeddings_enabled = true;
-                        if let Err(e) = new_config.save() {
-                            eprintln!("Error saving configuration: {}", e);
+                        if let Err(e) = config.clone().set_embeddings_enabled(true) {
+                            eprintln!("Error saving configuration: {e:#}");
                             std::process::exit(1);
                         }
 
@@ -182,9 +180,7 @@ async fn run_command(
                         let _ = spinner_handle.join();
                         println!();
 
-                        let mut new_config = config.clone();
-                        new_config.embeddings_enabled = false;
-                        let _ = new_config.save();
+                        let _ = config.clone().set_embeddings_enabled(false);
 
                         eprintln!("Error initializing embedding model: {}", e);
                         std::process::exit(1);
@@ -1187,6 +1183,15 @@ async fn run_command(
     Ok(())
 }
 
+/// Run a command that was typed in interactive mode.
+async fn run_typed(command: Commands) -> Result<()> {
+    // Read anew each time: `prompts on` changes the settings, and so can another
+    // traz meanwhile.
+    let config = TrazConfig::resolve();
+    let db = Arc::new(Db::open(&config.db_path).await?);
+    run_command(command, &config, db, true).await
+}
+
 async fn run_interactive() -> Result<()> {
     let config = TrazConfig::resolve();
     let db = Arc::new(Db::open(&config.db_path).await?);
@@ -1217,33 +1222,23 @@ async fn run_interactive() -> Result<()> {
                 let tool: String = Input::with_theme(&ColorfulTheme::default())
                     .with_prompt("Which tool? (claude, codex, cursor, agy, opencode)")
                     .interact_text()?;
-                run_command(
-                    Commands::Setup {
-                        tool: tool.to_lowercase(),
-                    },
-                    &config,
-                    db.clone(),
-                    true,
-                )
+                run_typed(Commands::Setup {
+                    tool: tool.to_lowercase(),
+                })
                 .await?;
             }
             1 => {
                 let message: String = Input::with_theme(&ColorfulTheme::default())
                     .with_prompt("What are you working on right now?")
                     .interact_text()?;
-                run_command(
-                    Commands::Log {
-                        message,
-                        summary: None,
-                        files: None,
-                        event_type: "decision".to_string(),
-                        tool: "cli".to_string(),
-                        diff: false,
-                    },
-                    &config,
-                    db.clone(),
-                    true,
-                )
+                run_typed(Commands::Log {
+                    message,
+                    summary: None,
+                    files: None,
+                    event_type: "decision".to_string(),
+                    tool: "cli".to_string(),
+                    diff: false,
+                })
                 .await?;
             }
             3 => {
@@ -1334,7 +1329,7 @@ async fn run_interactive() -> Result<()> {
                             );
                         }
                         _ => {
-                            if let Err(e) = run_command(cmd, &config, db.clone(), true).await {
+                            if let Err(e) = run_typed(cmd).await {
                                 eprintln!("  \x1b[31m✗\x1b[0m Error: {}", e);
                             }
                         }

@@ -34,6 +34,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - TUI on Windows: pasted text was read as keys, so a paste into the timeline could run commands such as deleting an event. It now goes only where text is typed, and is ignored elsewhere. Characters typed with AltGr, such as `@` on many keyboards, were ignored in the compress summary (#76).
 - TUI: event details, settings and dialogs had white text in the light theme, too pale to read (#76).
 - Claude Code: what it sends by itself in the middle of a turn, such as the notice that a background task has ended, made traz forget the prompt, so the event was called "Claude Code edited 6 file(s)". The report of a subagent was taken for a prompt. Both also got related history added to them, as if they were questions (#80).
+- `traz init --with-embeddings` rewrote all of `config.toml`, which removed the comments. It now changes only its own setting (#80).
 - File names with letters outside of ASCII, such as `café.txt`, were recorded as `"caf\303\251.txt"`, and a new file with such a name was missing from the diff of a Claude Code turn (#78).
 - Patches are recorded in the same format whatever git's `diff.external`, `diff.noprefix` and `diff.mnemonicPrefix` settings are. With `diff.external`, some events had the output of that program instead of a patch (#78).
 - `max_tokens` (`--budget` on the CLI) now counts the whole list of events, including the notice that some were left out. The notice says how many, and `toon` output, which used to drop events silently, has it too (#12).

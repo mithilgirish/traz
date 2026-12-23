@@ -19,6 +19,9 @@ pub const MAX_REPLY: usize = 600;
 /// The end of a reply that was cut.
 const CUT: &str = " …";
 
+/// What stands between the two replies that a prompt can have.
+const LATER: &str = "\n\n[later]\n";
+
 /// A prompt, and what came of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prompt {
@@ -36,14 +39,16 @@ pub struct Prompt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     pub text: String,
-    /// The start of the agent's last message. `None` while the agent works, and
-    /// for good if it was interrupted or another prompt came before the end.
+    /// The start of the agent's last message, or of two (see [`with_reply`]).
+    /// `None` while the agent works, and for good if it was interrupted or
+    /// another prompt came before the end.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
     /// The files that the agent edited, and the events that hold the changes.
     pub files: Vec<String>,
     pub events: Vec<i64>,
     pub asked_at: DateTime<Utc>,
+    /// When the reply or anything else that came of it was last added.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered_at: Option<DateTime<Utc>>,
 }
@@ -59,10 +64,11 @@ impl Prompt {
         first_words(&self.text)
     }
 
-    /// The same for the reply, which is usually Markdown.
+    /// The same for the latest reply, which is usually Markdown.
     pub fn reply_title(&self) -> Option<String> {
         let reply = self.reply.as_deref()?;
-        Some(first_words(&reply.replace("**", "")))
+        let latest = reply.split_once(LATER).map_or(reply, |(_, latest)| latest);
+        Some(first_words(&latest.replace("**", "")))
     }
 
     /// Where the prompt was given, such as `main at 3f9a2c1`.
@@ -148,17 +154,27 @@ pub fn short_reply(message: &str) -> String {
     format!("{}{CUT}", start[..cut.unwrap_or(end)].trim_end())
 }
 
-/// Whether the short reply `new` should take the place of the earlier `old`.
+/// What to keep of the replies to a prompt that had `old` and now gets the
+/// short reply `new`.
 ///
-/// An agent often stops twice: with "I'll wait for the tests", and with a report
-/// when a background task has ended. The report counts, whichever came first. Of
-/// two reports, the later one does.
-pub fn says_more(new: &str, old: &str) -> bool {
+/// An agent often stops more than once for a prompt: with a report while the
+/// tests still run, with "I'll wait", with the outcome when a background task
+/// has ended. So the latest reply is kept, and of those before it the one that
+/// says most.
+pub fn with_reply(old: Option<&str>, new: &str) -> String {
     let size = |reply: &str| match reply.ends_with(CUT) {
         true => usize::MAX,
         false => reply.chars().count(),
     };
-    size(new) >= size(old)
+    let before = old.map(|old| match old.split_once(LATER) {
+        Some((first, latest)) if size(latest) > size(first) => latest,
+        Some((first, _)) => first,
+        None => old,
+    });
+    match before {
+        Some(before) if before != new => format!("{before}{LATER}{new}"),
+        _ => new.to_owned(),
+    }
 }
 
 /// `line` without its `<…>` markup.
@@ -297,14 +313,36 @@ mod tests {
     }
 
     #[test]
-    fn a_report_wins_over_a_word_in_between() {
-        let waiting = "I'll check the results when the tests finish.";
-        let report = short_reply(&"All tests pass, and here is why. ".repeat(40));
-        let later = short_reply(&"The pull request is merged now. ".repeat(40));
-        assert!(says_more(&report, waiting));
-        assert!(!says_more(waiting, &report));
-        assert!(says_more(&later, &report) && says_more(&report, &later));
-        assert!(says_more("Done.", "Wait.") && !says_more("Ok.", "Wait."));
+    fn the_latest_reply_and_the_one_that_says_most_are_kept() {
+        let report = short_reply(&"The clock is read once now, and here is why. ".repeat(40));
+        let waiting = "The tests run in the background, and I'll check the results at the end.";
+        let outcome = "All 214 tests pass.";
+        let kept = |replies: &[&str]| {
+            let mut prompt = prompt("x");
+            prompt.reply = None;
+            for reply in replies {
+                prompt.reply = Some(with_reply(prompt.reply.as_deref(), reply));
+            }
+            (prompt.reply.clone().unwrap(), prompt.reply_title().unwrap())
+        };
+        let both = |first: &str, latest: &str| format!("{first}\n\n[later]\n{latest}");
+        for (replies, stored) in [
+            (&[outcome][..], outcome.to_owned()),
+            // A short outcome does not lose against a long word before it.
+            (&[waiting, outcome], both(waiting, outcome)),
+            (&[&report, outcome], both(&report, outcome)),
+            // Nor does a report get lost between two others.
+            (&[waiting, &report, outcome], both(&report, outcome)),
+            (&[&report, waiting, outcome], both(&report, outcome)),
+            (&[&report, waiting, waiting], both(&report, waiting)),
+            // The same words are kept once.
+            (&[waiting, waiting], waiting.to_owned()),
+            (&[waiting, outcome, waiting], waiting.to_owned()),
+        ] {
+            let (reply, title) = kept(replies);
+            assert_eq!(reply, stored, "{replies:?}");
+            assert_eq!(title, *replies.last().unwrap(), "a list shows the latest");
+        }
     }
 
     #[test]

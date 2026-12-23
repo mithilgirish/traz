@@ -225,7 +225,7 @@ traz restore auto-20261220T101530123Z-rollback.db   # a name from the list, or a
 
 `traz restore` shows how many events the backup holds and how many it will replace, then asks for confirmation (`--yes` skips the question; without a terminal, `--yes` is required). The current memory is backed up first, so a restore can itself be undone: the command prints the name to restore. The backup you restore from is never removed by that restore, and a restore that fails changes nothing and removes no backup. Old backups are only cleaned up after an operation succeeds. A restore replaces all memory on every branch, and it is safe while other traz processes, such as `traz mcp`, have the database open: they see the restored memory straight away. Backups written by older traz versions can be restored; the columns they lack are left empty. You can also restore another traz database file, but it should not be in use while you do: copy it from a project where no traz process is running. Backing up and restoring hold the database's write lock while they copy, so on a very large database other traz processes may briefly wait or report it busy.
 
-[Internal notes](#internal-notes) are the exception: a restore brings them in, but doesn't replace them. Notes that are missing are added, and where a note's text differs, the version that was changed last stays. No note is deleted. So restoring an old backup never loses a note you wrote since, and undoing a restore leaves the notes as they are. [Saved prompts](#saved-prompts) are not replaced either: the ones that are missing are added.
+[Internal notes](#internal-notes) are the exception: a restore brings them in, but doesn't replace them. Notes that are missing are added, and where a note's text differs, the version that was changed last stays. No note is deleted. So restoring an old backup never loses a note you wrote since, and undoing a restore leaves the notes as they are. [Saved prompts](#saved-prompts) are not replaced either: missing ones are added, and one that has no reply yet gets the reply from the backup.
 
 `traz doctor` shows the backup folder, how many backups there are, and the latest one.
 
@@ -410,7 +410,7 @@ traz prompts off                    # stops saving; the saved ones stay
 Every prompt has a number, such as `p12`, and comes with:
 
 - **What you wrote**, up to about 2,000 characters, and the start of each text you pasted.
-- **The start of the reply**, up to 600 characters. When Claude stops to wait for something and reports later, the report is kept.
+- **The start of the reply**, up to 600 characters. When Claude goes on by itself after that, for example because a background task has ended, its latest reply is added below `[later]`. Of the replies before that one, the longest is kept.
 - **Where you were:** the git branch and commit, and the chat.
 - **What changed:** the files that Claude edited, and the event that holds the change.
 
@@ -427,9 +427,10 @@ traz prompts delete p12 p13         # for good, after asking; --all deletes all 
 
 - Saved prompts are in the same database as the timeline, but they are not part of it. Searching the timeline doesn't find them, Claude doesn't get them as context, and rewinding, rolling back or compressing never touches them.
 - While they are saved, AI tools connected over MCP can read them, and are told to do so only when you ask: "What did I ask about Redis last week?" Restart an AI tool that is open after you turn this on or off.
-- A prompt is saved when you send it. If you stop Claude in the middle, the prompt stays, without a reply. If you write again while Claude is still working, the reply goes to the last prompt.
+- A prompt is saved when you send it. If you stop Claude in the middle, the prompt stays, without a reply. If you write again while Claude is still working, the reply goes to the last prompt, and each prompt gets the files that Claude edited after it.
 - What Claude Code sends by itself, for example when a background task has ended, is not saved as a prompt.
 - Secrets are replaced with `[REDACTED]` in prompts and replies as well (see [Privacy and security](#privacy-and-security)).
+- Deleting a prompt doesn't delete the event that came of it, and the event of a turn that edited files has your prompt as its title. `traz prompts delete` names these events, and `traz delete <id>` deletes one.
 - Backups and safety copies hold the prompts, too. Deleting a prompt doesn't remove it from copies taken before, and restoring one of those brings it back.
 - Only Claude Code tells traz about prompts so far.
 

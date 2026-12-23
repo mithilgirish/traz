@@ -20,6 +20,15 @@ pub(crate) fn validate_field(name: &str, value: &str, max_len: usize) -> Result<
     Ok(())
 }
 
+/// What a restore did with a table whose rows it does not replace as a whole.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Merged {
+    /// Rows added, or replaced with a later version.
+    pub restored: u64,
+    /// Those that needed a new number, because another row has theirs.
+    pub renumbered: u64,
+}
+
 /// Copy the rows of `table` that are missing here from the attached database
 /// `source`, if `condition` holds for them (`s` is the row). `columns` are the
 /// (quoted) columns that both have. Returns how many kept their number, and how

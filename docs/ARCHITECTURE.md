@@ -40,7 +40,7 @@ traz runs entirely on your machine. There is no account or cloud service, and no
 
 **Git hooks.** `traz init` installs `post-commit`, `post-merge`, `post-checkout` and `pre-push`. They call traz by its full path: `traz capture` after a commit, `traz capture --range ORIG_HEAD..HEAD` in the background after a merge or merging pull, and `traz add` for branch switches and pushes. Each block sits between `# >>> traz` markers, keeps the hook's own exit status and other content, and logs failures to `.git/traz-hooks.log` instead of stopping git.
 
-**Claude Code hooks.** `traz init` adds hooks to `.claude/settings.local.json` that run `traz hook claude …`. At the start of a session they give Claude recent context; at the end of a turn that edited files they record one `task` event with the prompt, the reply, the files and their diff. From v0.1.2, if the user turned on `save_prompts`, they also save each prompt when it is given and add the start of the reply when Claude stops.
+**Claude Code hooks.** `traz init` adds hooks to `.claude/settings.local.json` that run `traz hook claude …`. At the start of a session they give Claude recent context; at the end of a turn that edited files they record one `task` event with the prompt, the reply, the files and their diff. From v0.1.2, if the user turned on `save_prompts`, they also save each prompt when it is given and add what came of it when Claude stops: the start of the reply, the files edited since, and the event.
 
 **MCP.** Each AI tool starts its own `traz mcp` process and talks to it over stdin and stdout. The tool calls `traz_recent` to catch up and `traz_add` to record work.
 
@@ -60,7 +60,7 @@ The database is `.traz/traz.db` in your project, or a shared one in your system'
 
 Each event also records its git branch, its parent event, and which tool and subagent wrote it, which is what rollbacks, rollups and rewinds scope by. Opening a v0.1.0 database adds the new columns and index in place.
 
-Anything that deletes events first copies the database to `.traz/backups/` (the newest 5 automatic backups are kept). A restore replaces the events and merges the notes: it adds missing ones and keeps the later version of each. Missing prompts are added, too. From v0.1.2, a [safety copy](./USER_GUIDE.md#safety-copies) of each project's memory also goes to the user data folder every day, written with the same `VACUUM INTO` as the backups.
+Anything that deletes events first copies the database to `.traz/backups/` (the newest 5 automatic backups are kept). A restore replaces the events and merges the notes and the saved prompts: it adds missing ones and keeps the later version of each. From v0.1.2, a [safety copy](./USER_GUIDE.md#safety-copies) of each project's memory also goes to the user data folder every day, written with the same `VACUUM INTO` as the backups.
 
 Every event, note and prompt passes through `traz_core::redact` when it is written and when it is read: recognisable secrets are replaced with `[REDACTED]`, diffs of secrets files are dropped, and terminal control characters are removed. Doing it on write covers every source (CLI, MCP, hooks, git capture, REST, import); doing it on read covers events stored before it existed.
 
