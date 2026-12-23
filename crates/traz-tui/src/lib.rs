@@ -9,12 +9,15 @@ use traz_db::SavedNote;
 
 pub mod app;
 pub mod cuby;
-pub mod cuby_tui;
 pub mod diff;
 pub mod editor;
+pub mod facts;
 pub mod input;
 pub mod notes;
 mod notes_view;
+pub mod pixels;
+pub mod room;
+mod room_view;
 pub mod timeline;
 pub mod ui;
 
@@ -86,6 +89,14 @@ pub async fn run_notes(db_path: PathBuf) -> Result<()> {
     run_app(&mut app).await
 }
 
+/// Run the TUI on the page with Cuby's room.
+pub async fn run_cuby(db_path: PathBuf) -> Result<()> {
+    let mut app = load_app(&db_path).await?;
+    app.home = AppMode::Cuby;
+    app.mode = AppMode::Cuby;
+    run_app(&mut app).await
+}
+
 /// Open the note editor for `note`, or for a new one. Returns the note as it
 /// was saved, or `None` if nothing was.
 pub async fn edit_note(db_path: PathBuf, note: Option<Note>) -> Result<Option<SavedNote>> {
@@ -119,6 +130,7 @@ async fn load_app_with(db_path: &Path, shared: &Path) -> Result<App> {
         }
     }
     app.settings_dir = Some(shared.to_path_buf());
+    room::meet(&mut app);
     notes::reload(&mut app).await?;
     Ok(app)
 }
@@ -143,6 +155,7 @@ async fn run_app(app: &mut App) -> Result<()> {
     let result = event_loop(app, &mut terminal).await;
     // Only an error leaves a note open: keep what was written.
     notes::keep_draft(app).await;
+    room::leave(app);
     result
 }
 
@@ -159,22 +172,24 @@ async fn event_loop(
         let _ = app.poll_for_changes().await;
         notes::autosave(app).await;
         cuby::watch(app).await;
+        room::live(app).await;
 
         terminal.draw(|f| draw(f, app))?;
 
-        if input::handle_events(app, read_events()?, cfg!(windows)).await? {
+        let events = read_events(room::patience(app))?;
+        if input::handle_events(app, events, cfg!(windows)).await? {
             return Ok(());
         }
     }
 }
 
 /// Everything that arrives until there is a pause: usually one key, but where
-/// pasted text comes as single keys, all of it.
-fn read_events() -> Result<Vec<Event>> {
+/// pasted text comes as single keys, all of it. Without any, come back after
+/// `wait`.
+fn read_events(mut wait: Duration) -> Result<Vec<Event>> {
     /// More than a whole note, so that a paste is one step.
     const MOST: usize = 100_000;
     let mut events = Vec::new();
-    let mut wait = Duration::from_millis(50);
     while events.len() < MOST && crossterm::event::poll(wait)? {
         events.push(crossterm::event::read()?);
         // A long paste arrives in pieces, with short gaps between them.

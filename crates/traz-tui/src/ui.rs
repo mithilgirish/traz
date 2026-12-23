@@ -183,7 +183,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ])
         .split(f.area());
 
-    // 1. The header with the two pages
+    // 1. The header with the pages
     draw_header(f, app, &theme, chunks[0]);
 
     // 2. The page, and a dialog over it
@@ -192,6 +192,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         AppMode::Detail(id) => draw_detail_view(f, app, id, &theme, main_area),
         AppMode::Diff(id) => draw_diff_view(f, app, id, &theme, main_area),
         AppMode::Notes => crate::notes_view::draw(f, app, &theme, main_area),
+        AppMode::Cuby => crate::room_view::draw(f, app, &theme, main_area),
         _ => crate::timeline::draw_list(f, app, &theme, main_area),
     }
     match app.mode.clone() {
@@ -219,79 +220,129 @@ pub(crate) fn page_below(app: &App) -> AppMode {
     }
 }
 
+/// What a page is called.
+fn page_name(page: &AppMode) -> &'static str {
+    match page {
+        AppMode::Notes => "Notes",
+        AppMode::Cuby => "Cuby",
+        _ => "Timeline",
+    }
+}
+
 /// The header: a tab for each page, what the timeline holds, what Cuby says,
-/// and the key that turns to the other page.
+/// and the page that Tab turns to. Cuby's page has the name of the project.
 fn draw_header(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
-    let on_notes = page_below(app) == AppMode::Notes;
     let muted = Style::default().fg(theme.text_muted);
     let good = Style::default()
         .fg(theme.green)
         .add_modifier(Modifier::BOLD);
     let bad = good.fg(theme.red);
-    let wedge = |from: Color, to: Color| Span::styled("", Style::default().fg(from).bg(to));
-    let tab = |text: String, active: bool| {
-        let style = if active {
-            Style::default()
+    let open = match page_below(app) {
+        AppMode::Detail(_) | AppMode::Diff(_) => app.opened_from.clone(),
+        AppMode::Search => AppMode::List,
+        page => page,
+    };
+    let pages = match app.notes.single {
+        true => vec![AppMode::Notes],
+        false => app.pages(),
+    };
+    let tab = |page: &AppMode, space: &str| {
+        let count = app.notes.open_count();
+        let name = match page {
+            _ if app.notes.single => "Internal note".into(),
+            AppMode::Notes if count > 0 => format!("Notes {count}"),
+            page => page_name(page).into(),
+        };
+        let mut style = match *page == open {
+            true => Style::default()
                 .bg(theme.sel_bg)
                 .fg(theme.text_main)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            muted.bg(theme.panel_bg)
+                .add_modifier(Modifier::BOLD),
+            false => muted.bg(theme.panel_bg),
         };
-        Span::styled(text, style)
-    };
-    let background = |active: bool| if active { theme.sel_bg } else { theme.panel_bg };
-
-    let (mut left, logo) = crate::cuby::logo(app, theme);
-    let mut right = None;
-    if app.notes.single {
-        left.push(wedge(logo, theme.sel_bg));
-        left.push(tab("  Internal note  ".into(), true));
-        left.push(wedge(theme.sel_bg, theme.bg_dark));
-    } else {
-        let mut notes = match app.notes.open_count() {
-            0 => tab("  Notes  ".into(), on_notes),
-            open => tab(format!("  Notes {open}  "), on_notes),
-        };
-        if app.notes.any_fresh() {
+        if *page == AppMode::Notes && app.notes.any_fresh() {
             // An agent wrote one a moment ago.
-            notes.style = notes.style.patch(good);
+            style = style.patch(good);
         }
-        left.push(wedge(logo, background(!on_notes)));
-        left.push(tab("  Timeline  ".into(), !on_notes));
-        left.push(notes);
-        left.push(wedge(background(on_notes), theme.bg_dark));
-        // Where Tab is a key for something else, it is no hint.
-        let turns = match app.mode {
-            AppMode::List => true,
-            AppMode::Notes => !crate::notes::is_typing(app),
-            _ => false,
-        };
-        right = turns.then_some(if on_notes { "Timeline" } else { "Notes" });
-    }
-    let count = (!on_notes).then(|| format!("  {}", event_count_label(app, app.total_count)));
-    let hint = right.map(|page| {
-        Line::from(vec![
-            Span::styled("  Tab ", Style::default().fg(theme.blue).bold()),
-            Span::styled(format!("{page} "), muted),
-        ])
-    });
+        Span::styled(format!("{space}{name}{space}"), style)
+    };
+    let left = |pages: &[AppMode], space: &str| {
+        let wedge = |from, to| Span::styled("", Style::default().fg(from).bg(to));
+        let (mut left, mut color) = crate::cuby::logo(app, theme);
+        for (n, page) in pages.iter().enumerate() {
+            let tab = tab(page, space);
+            let background = tab.style.bg.unwrap_or(theme.bg_dark);
+            if n == 0 {
+                left.push(wedge(color, background));
+            }
+            left.push(tab);
+            color = background;
+        }
+        left.push(wedge(color, theme.bg_dark));
+        left
+    };
+    let size = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
+    let width = usize::from(area.width);
     let sentence = crate::cuby::sentence(app);
-    let forms = sentence.forms.iter().map(|form| 2 + columns(form));
+    let forms: Vec<_> = sentence
+        .forms
+        .iter()
+        .map(|form| 2 + columns(form))
+        .collect();
+    // What is wrong matters more than the other pages.
+    let least = match (sentence.is_good, forms.last()) {
+        (false, Some(shortest)) => *shortest,
+        _ => 0,
+    };
+    let mut left = match width {
+        90.. => left(&pages, "  "),
+        _ if size(&left(&pages, " ")) + least <= width => left(&pages, " "),
+        _ => left(std::slice::from_ref(&open), " "),
+    };
 
-    let tabs: usize = left.iter().map(Span::width).sum();
+    let is_room = open == AppMode::Cuby;
+    let facts = match open {
+        AppMode::Notes => String::new(),
+        AppMode::Cuby => crate::room::project_and_day(app),
+        _ => event_count_label(app, app.total_count),
+    };
+    let facts = Some(format!("  {facts}")).filter(|facts| facts.len() > 2);
+    // Where Tab is a key for something else, it is no hint.
+    let turns = match app.mode {
+        AppMode::List => true,
+        AppMode::Notes => !app.notes.single && !crate::notes::is_typing(app),
+        AppMode::Cuby => !crate::room::is_typing(app),
+        _ => false,
+    };
+    let hint = [
+        Span::styled("  Tab ", Style::default().fg(theme.blue).bold()),
+        Span::styled(format!("{} ", page_name(&app.next_page(1))), muted),
+    ];
+
     let fits = Fits::new(
-        usize::from(area.width).saturating_sub(tabs),
-        count.as_deref().map_or(0, columns),
-        &forms.collect::<Vec<_>>(),
-        hint.as_ref().map_or(0, Line::width),
+        width.saturating_sub(size(&left)),
+        facts.as_deref().map_or(0, columns),
+        &forms,
+        if turns { size(&hint) } else { 0 },
         sentence.is_good,
     );
-    left.extend(count.filter(|_| fits.count).map(|c| Span::styled(c, muted)));
+    let mut right = Vec::new();
+    if let Some(facts) = facts.filter(|_| fits.count) {
+        let facts = Span::styled(facts, muted);
+        if is_room {
+            right.extend([facts, Span::raw(" ")]);
+        } else {
+            left.push(facts);
+        }
+    }
     if let Some(form) = fits.form {
         let style = if sentence.is_good { good } else { bad };
         left.push(Span::raw("  "));
         left.push(Span::styled(&sentence.forms[form], style));
+    }
+    if turns && fits.hint {
+        right.truncate(1);
+        right.extend(hint);
     }
 
     f.render_widget(
@@ -299,19 +350,17 @@ fn draw_header(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         area,
     );
     f.render_widget(Line::from(left), area);
-    if let Some(hint) = hint.filter(|_| fits.hint) {
-        f.render_widget(hint.right_aligned(), area);
-    }
+    f.render_widget(Line::from(right).right_aligned(), area);
 }
 
 /// What of the header fits beside the tabs.
 #[derive(Debug, PartialEq, Eq)]
 struct Fits {
-    /// The number of events.
+    /// The number of events, or the project.
     count: bool,
     /// Which form of the sentence.
     form: Option<usize>,
-    /// The key for the other page.
+    /// The key for the next page.
     hint: bool,
 }
 
@@ -1016,7 +1065,7 @@ fn draw_confirm_popup(f: &mut Frame, app: &App, action: &ConfirmAction, theme: &
     f.render_widget(Clear, popup_rect);
 
     let popup_block = Block::default()
-        .title(" ⚠️  Confirm Action ")
+        .title(" ⚠ Confirm Action ")
         .borders(Borders::ALL)
         .padding(ratatui::widgets::Padding::horizontal(1))
         .border_style(Style::default().fg(theme.red).add_modifier(Modifier::BOLD))
@@ -1030,7 +1079,7 @@ fn draw_confirm_popup(f: &mut Frame, app: &App, action: &ConfirmAction, theme: &
 fn draw_settings_popup(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     const WIDTH: u16 = 56;
     let popup_block = Block::default()
-        .title(" ⚙️  Traz Preferences ")
+        .title(" ⚙ Traz Preferences ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.pink).add_modifier(Modifier::BOLD))
         .style(Style::default().bg(theme.panel_bg).fg(theme.text_main));
@@ -1043,7 +1092,7 @@ fn draw_settings_popup(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         let (label, val) = match setting {
             Setting::Theme => match settings.theme {
                 TuiTheme::Dark => ("Theme Palette", "🌙 Catppuccin Dark"),
-                TuiTheme::Light => ("Theme Palette", "☀️ Catppuccin Light"),
+                TuiTheme::Light => ("Theme Palette", "☀ Catppuccin Light"),
                 TuiTheme::Custom => ("Theme Palette", "🎨 Custom (theme.json)"),
             },
             Setting::TimelineLine => match settings.timeline_line {
@@ -1132,6 +1181,9 @@ fn event_count_label(app: &App, total: i64) -> String {
         let n = app.events.len() as i64;
         return format!("{n} match{} of {total}", if n == 1 { "" } else { "es" });
     }
+    if let Some(thing) = app.only {
+        return thing.label(app.events.len());
+    }
     let loaded = app.all_events.len() as i64;
     if loaded < total {
         format!("{loaded} of {total} events loaded")
@@ -1188,10 +1240,44 @@ const NOTES_HELP_ALL: (&str, &[(&str, &str)]) = (
         ("n", "Write a new one"),
         ("/", "Search"),
         ("← →", "Open, done and deleted ones"),
-        ("Tab", "The timeline"),
+        ("Tab", "The next page"),
         ("s  q", "Settings, quit"),
     ],
 );
+
+/// The keys of Cuby's room.
+const ROOM_HELP: Keys = &[
+    (
+        "The room",
+        &[
+            ("← →", "Walk to the next thing"),
+            ("Enter", "Show what it stands for"),
+            ("↑ ↓", "Select one of the memories below"),
+            ("Esc", "Go back"),
+        ],
+    ),
+    (
+        "Cuby",
+        &[
+            ("a /", "Ask: find something in the memory"),
+            ("f", "Feed: save something to remember"),
+            ("b", "Back up the memory"),
+            ("p", "Pet; Cuby tells you something"),
+            ("r", "Give it another name"),
+            ("c", "Give it another colour"),
+        ],
+    ),
+    (
+        "Other",
+        &[
+            ("n", "Internal notes"),
+            ("Tab", "The next page"),
+            ("s ,", "Settings"),
+            ("?", "Show or hide this list"),
+            ("q", "Quit"),
+        ],
+    ),
+];
 
 /// The keys of the timeline.
 const HELP: Keys = &[
@@ -1218,7 +1304,8 @@ const HELP: Keys = &[
     (
         "Other",
         &[
-            ("n Tab", "Internal notes"),
+            ("n", "Internal notes"),
+            ("Tab", "The next page"),
             ("s ,", "Settings"),
             ("?", "Show or hide this list"),
             ("q", "Quit"),
@@ -1234,11 +1321,11 @@ fn draw_help(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .add_modifier(Modifier::BOLD);
     let text = Style::default().fg(theme.text_main);
 
-    let on_notes = app.mode == AppMode::Notes;
-    let help = match app.notes.view {
-        _ if !on_notes => HELP,
-        NoteState::Deleted => DELETED_NOTES_HELP,
-        NoteState::Open | NoteState::Done => NOTES_HELP,
+    let help = match (&app.mode, app.notes.view) {
+        (AppMode::Cuby, _) => ROOM_HELP,
+        (AppMode::Notes, NoteState::Deleted) => DELETED_NOTES_HELP,
+        (AppMode::Notes, NoteState::Open | NoteState::Done) => NOTES_HELP,
+        _ => HELP,
     };
     let mut lines = Vec::new();
     for (n, (section, keys)) in help.iter().enumerate() {
@@ -1270,14 +1357,14 @@ fn draw_help(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             Style::default().fg(theme.red),
         )
     };
-    if app.settings.cuby {
+    if app.settings.cuby && app.mode != AppMode::Cuby {
         let mood = crate::cuby::mood(app);
         lines.push(Line::from(vec![
             Span::styled(format!("  {:<11}", mood.eyes()), key_style),
             Span::styled(format!("Cuby: {}", mood.meaning()), text),
         ]));
     }
-    if !on_notes {
+    if !matches!(app.mode, AppMode::Notes | AppMode::Cuby) {
         lines.push(Line::raw(""));
         lines.extend(note.map(|l| Line::styled(format!(" {l}"), note_style)));
     }
@@ -1328,6 +1415,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     // Left status panel (Workspace context, modes, messages)
     let mut left_spans = Vec::new();
 
+    let cuby = format!("  {}  ", app.room.pet.name.to_uppercase());
     let (mode_lbl, mode_color) = match app.mode {
         AppMode::List => (" NORMAL ", theme.blue),
         AppMode::Search => (" SEARCH ", theme.green),
@@ -1341,6 +1429,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             Focus::Read => ("  READ  ", theme.pink),
             Focus::Write => (" WRITE  ", theme.green),
         },
+        AppMode::Cuby => (cuby.as_str(), app.room.pet.color_on(theme.bg_dark)),
     };
 
     left_spans.push(Span::styled(
@@ -1352,7 +1441,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     ));
 
     // The database, where there is room for it besides the key hints
-    if area.width >= 100 {
+    if area.width >= 100 && page_below(app) != AppMode::Cuby {
         left_spans.push(Span::styled(
             "",
             Style::default().bg(theme.panel_bg).fg(mode_color),
@@ -1414,6 +1503,11 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 let at = app.notes.position().map_or(0, |i| i + 1);
                 format!("  [{at:02}/{count:02}]  ")
             }
+            (AppMode::Cuby, _) => "  ".to_string(),
+            // Where it is in the timeline says nothing there.
+            (AppMode::Detail(_) | AppMode::Diff(_), _) if app.opened_from == AppMode::Cuby => {
+                "  ".to_string()
+            }
             _ if app.events.is_empty() => "  [00/00]  ".to_string(),
             _ => format!("  [{:02}/{:02}]  ", app.selected + 1, app.events.len()),
         };
@@ -1422,9 +1516,12 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             Style::default().fg(theme.text_muted),
         ));
 
-        // Mode hints on the left in small text
+        // The keys that are most useful here
         let hints = match app.mode {
             _ if app.show_help => "Esc Close",
+            AppMode::List if app.only.is_some() => {
+                "j/k Move  •  Enter Open  •  Esc Back  •  ? All keys"
+            }
             AppMode::List => "j/k Move  •  Enter Open  •  / Search  •  ? All keys",
             AppMode::Detail(_) => "j/k Scroll  •  Esc Back  •  d Diff  •  ? All keys",
             AppMode::Diff(_) => "j/k Scroll  •  Esc Back  •  ? All keys",
@@ -1438,13 +1535,24 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             AppMode::Search => "",
             AppMode::Settings => "j/k Navigate  •  Space Toggle  •  Esc Close",
             AppMode::Notes => notes_hints(app),
+            AppMode::Cuby => crate::room::hints(app),
         };
         let used: usize = left_spans.iter().map(|s| columns(&s.content)).sum();
         let room = usize::from(status_layout[0].width).saturating_sub(used);
-        left_spans.push(Span::styled(
-            fit_hints(hints, room),
-            Style::default().fg(theme.text_muted),
-        ));
+        for (n, hint) in fit_hints(hints, room).into_iter().enumerate() {
+            let muted = Style::default().fg(theme.text_muted);
+            if n > 0 {
+                left_spans.push(Span::styled(BETWEEN_HINTS, muted));
+            }
+            let (key, what) = hint.split_once(' ').unwrap_or(("", hint));
+            if key != "Type" {
+                let key_style = Style::default().fg(theme.blue).bold();
+                left_spans.push(Span::styled(key, key_style));
+                left_spans.push(Span::styled(format!(" {what}"), muted));
+            } else {
+                left_spans.push(Span::styled(hint, muted));
+            }
+        }
     }
 
     let left_bar = Paragraph::new(Line::from(left_spans)).style(Style::default().bg(theme.bg_dark));
@@ -1459,7 +1567,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 
     let theme_lbl = match app.settings.theme {
         TuiTheme::Dark => " 🌙 Dark ",
-        TuiTheme::Light => " ☀️ Light ",
+        TuiTheme::Light => " ☀ Light ",
         TuiTheme::Custom => " 🎨 Custom ",
     };
     right_spans.push(Span::styled(
@@ -1509,15 +1617,16 @@ fn notes_hints(app: &App) -> &'static str {
     }
 }
 
+const BETWEEN_HINTS: &str = "  •  ";
+
 /// As many of the key hints as fit in `width` columns. The last one, which
 /// leads to all the keys, goes last.
-fn fit_hints(hints: &str, width: usize) -> String {
-    const BETWEEN: &str = "  •  ";
-    let mut hints: Vec<&str> = hints.split(BETWEEN).collect();
-    while hints.len() > 1 && columns(&hints.join(BETWEEN)) > width {
+fn fit_hints(hints: &str, width: usize) -> Vec<&str> {
+    let mut hints: Vec<&str> = hints.split(BETWEEN_HINTS).collect();
+    while hints.len() > 1 && columns(&hints.join(BETWEEN_HINTS)) > width {
         hints.remove(hints.len() - 2);
     }
-    hints.join(BETWEEN)
+    hints
 }
 
 /// Generate a human-friendly relative time string
@@ -1545,34 +1654,87 @@ mod tests {
     #[test]
     fn hints_that_do_not_fit_are_left_out() {
         let hints = "n New  •  e Write  •  Space Done  •  ? All keys";
-        assert_eq!(fit_hints(hints, 100), hints);
+        let all = ["n New", "e Write", "Space Done", "? All keys"];
+        assert_eq!(fit_hints(hints, 100), all);
         // The last one stays: it leads to all the others.
-        assert_eq!(fit_hints(hints, 30), "n New  •  ? All keys");
-        assert_eq!(fit_hints(hints, 3), "? All keys");
+        assert_eq!(fit_hints(hints, 30), ["n New", "? All keys"]);
+        assert_eq!(fit_hints(hints, 3), ["? All keys"]);
     }
 
     #[tokio::test]
     async fn the_header_has_a_tab_for_each_page() {
-        let header = |app: &mut App| screen(app, 100, 20)[0].trim_end().to_owned();
-        let (_dir, mut app) = app_with(&[("cli", "note", "x", None, 1)]).await;
-        let line = header(&mut app);
-        assert!(line.contains("Timeline") && line.contains("Notes"));
-        assert!(line.ends_with("Tab Notes"), "{line}");
+        use crossterm::event::KeyCode;
+
+        /// The text of the header, and that of the open tab.
+        fn header(app: &mut App, width: u16) -> (String, String) {
+            let theme = Theme::dark();
+            let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            terminal.draw(|f| draw(f, app)).unwrap();
+            let cells = &terminal.backend().buffer().content[..usize::from(width)];
+            let text = |is_open: bool| {
+                let cells = cells.iter().filter(|c| !is_open || c.bg == theme.sel_bg);
+                cells.map(|c| c.symbol()).collect::<String>()
+            };
+            // The tab ends with the wedge before the next one.
+            let tab = text(true);
+            let tab = tab.trim_matches(|c: char| !c.is_ascii_graphic());
+            (text(false).trim_end().to_owned(), tab.to_owned())
+        }
+        async fn press(app: &mut App, key: KeyCode) {
+            let quits = crate::input::handle_input(app, key.into()).await.unwrap();
+            assert!(!quits);
+        }
+
+        let (_dir, mut app) = app_with(&[("cli", "note", "x", None, 0)]).await;
+        let (line, tab) = header(&mut app, 100);
+        assert!(line.contains("  Timeline    Notes    Cuby  "), "{line}");
+        assert!(
+            line.contains("1 event") && line.ends_with("Tab Notes"),
+            "{line}"
+        );
+        assert_eq!(tab, "Timeline");
         let change = traz_db::NoteChange {
             title: Some("a"),
             ..Default::default()
         };
         app.db.save_note(None, &change, "user").await.unwrap();
-        crate::notes::open(&mut app).await;
-        let line = header(&mut app);
-        assert!(line.contains("Notes 1"), "{line}");
-        assert!(line.ends_with("Tab Timeline"), "{line}");
+        press(&mut app, KeyCode::Tab).await;
+        let (line, tab) = header(&mut app, 100);
+        assert_eq!(tab, "Notes 1");
+        assert!(line.ends_with("Tab Cuby"), "{line}");
         // Where Tab is a key of the editor, it is not offered as a way out.
-        crate::input::handle_input(&mut app, crossterm::event::KeyCode::Char('n').into())
-            .await
-            .unwrap();
-        let line = header(&mut app);
-        assert!(!line.contains("Tab Timeline"), "{line}");
+        press(&mut app, KeyCode::Char('n')).await;
+        assert!(!header(&mut app, 100).0.contains("Tab Cuby"));
+        press(&mut app, KeyCode::Esc).await;
+
+        // Cuby's page has the project and its day on the right.
+        press(&mut app, KeyCode::Tab).await;
+        crate::room::live(&mut app).await;
+        app.room.pet.project = Some("shop".into());
+        let (line, tab) = header(&mut app, 100);
+        assert_eq!(tab, "Cuby");
+        assert!(line.ends_with("  shop  day 1  Tab Timeline"), "{line}");
+        assert!(!line.contains("event"), "{line}");
+        press(&mut app, KeyCode::Char('f')).await;
+        assert!(header(&mut app, 100).0.ends_with("  shop  day 1"));
+        press(&mut app, KeyCode::Esc).await;
+
+        // In a small window the space goes first, and then the other pages.
+        let (line, _) = header(&mut app, 60);
+        assert!(line.contains(" Timeline  Notes 1  Cuby "), "{line}");
+        let (line, tab) = header(&mut app, 36);
+        assert_eq!(tab, "Cuby");
+        assert!(!line.contains("Notes"), "{line}");
+        assert!(line.ends_with("shop  day 1"), "{line}");
+        press(&mut app, KeyCode::Tab).await;
+        assert_eq!(header(&mut app, 36).1, "Timeline");
+
+        // Without Cuby there are two.
+        app.settings.cuby = false;
+        press(&mut app, KeyCode::Tab).await;
+        let (line, tab) = header(&mut app, 100);
+        assert!(!line.contains("Cuby") && line.ends_with("Tab Timeline"));
+        assert_eq!(tab, "Notes 1");
     }
 
     /// Cuby's eyes and the colour of the logo.
@@ -1670,6 +1832,8 @@ mod tests {
         ];
         for stopped in complaints.into_iter().map(Some).chain([None]) {
             app.watch.stopped = stopped;
+            // What is wrong takes the place of the other tabs.
+            let least = if stopped.is_some() { 50 } else { 60 };
             for width in 30..130 {
                 let header = header(&mut app, width);
                 assert_eq!(
@@ -1677,9 +1841,15 @@ mod tests {
                     header.contains('”'),
                     "cut off at {width}: {header}"
                 );
-                assert!(header.contains('“') || width < 60, "{width}: {header}");
+                assert!(header.contains('“') || width < least, "{width}: {header}");
             }
         }
+        // In its room, Cuby says it there.
+        app.watch.stopped = Some(Stopped::Commits);
+        app.mode = AppMode::Cuby;
+        let rows = screen(&mut app, 100, 24);
+        assert!(!rows[0].contains('“'), "{}", rows[0]);
+        assert!(has(&rows[1..], "“I can't see your commits. Run traz init”"));
     }
 
     #[tokio::test]
@@ -1732,11 +1902,94 @@ mod tests {
             for height in [24, 40] {
                 let text = screen(&mut app, 80, height).join("\n");
                 assert!(text.contains("■ ■        Cuby: all good"), "{text}");
+                assert!(text.contains("Tab        The next page"), "{text}");
                 assert!(text.contains("Quit") || text.contains("quit"), "{text}");
             }
         }
         app.settings.cuby = false;
         assert!(!screen(&mut app, 80, 40).join("\n").contains("Cuby"));
+    }
+
+    /// Each key of Cuby's room is in the list, and the most useful ones are
+    /// below the room.
+    #[tokio::test]
+    async fn the_keys_of_cubys_room_are_explained() {
+        let (_dir, mut app) = app_with(SAMPLE).await;
+        app.mode = AppMode::Cuby;
+        (app.room.pet.name, app.room.pet.color) = ("Nimbus".into(), 3);
+        let last = |app: &mut App, width| screen(app, width, 24).pop().unwrap();
+        let all =
+            "NIMBUS  \u{e0b0}  ←/→ Walk  •  a Ask  •  f Feed  •  b Backup  •  p Pet  •  ? All keys";
+        assert_eq!(last(&mut app, 104).trim(), all);
+        // Those that do not fit are left out, but not how to see all of them.
+        let narrow = last(&mut app, 43);
+        assert!(narrow.contains("←/→ Walk") && narrow.contains("? All keys"));
+        assert!(!narrow.contains("Pet"), "{narrow}");
+        let theme = Theme::dark();
+        let mut terminal = Terminal::new(TestBackend::new(104, 24)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let name = &terminal.backend().buffer()[(3, 23)];
+        assert_eq!(name.bg, app.room.pet.color_on(theme.bg_dark));
+
+        app.show_help = true;
+        for height in [24, 40] {
+            let text = screen(&mut app, 80, height).join("\n");
+            for key in [
+                "← →        Walk to the next thing",
+                "Enter      Show what it stands for",
+                "a /        Ask",
+                "f          Feed",
+                "b          Back up",
+                "p          Pet",
+                "r          Give it another name",
+                "c          Give it another colour",
+                "n          Internal notes",
+                "q          Quit",
+            ] {
+                assert!(text.contains(key), "{key}:\n{text}");
+            }
+        }
+    }
+
+    /// An event that was opened in Cuby's room has no place in the timeline.
+    #[tokio::test]
+    async fn only_the_timeline_says_which_event_it_is() {
+        let (_dir, mut app) = app_with(SAMPLE).await;
+        let id = app.events[0].id.unwrap();
+        app.mode = AppMode::Detail(id);
+        let last = |app: &mut App| screen(app, 104, 24).pop().unwrap();
+        assert!(last(&mut app).contains("[01/05]"));
+        app.opened_from = AppMode::Cuby;
+        assert!(!last(&mut app).contains('['), "{}", last(&mut app));
+        // The tab is that of the page it was opened from.
+        let rows = screen(&mut app, 104, 24);
+        assert!(!rows[0].contains("5 events"), "{}", rows[0]);
+    }
+
+    /// The timeline with only what a thing in Cuby's room stands for.
+    #[tokio::test]
+    async fn the_timeline_says_that_it_shows_only_some() {
+        use crate::facts::Thing;
+
+        let (_dir, mut app) = app_with(SAMPLE).await;
+        app.show_only(Thing::Fireflies).await;
+        let rows = screen(&mut app, 104, 24);
+        assert!(rows[0].contains("  1 bug fixed  "), "{}", rows[0]);
+        assert!(has(&rows, "Fix token refresh race") && !has(&rows, "SSO"));
+        assert!(rows[23].contains("Esc Back"), "{}", rows[23]);
+        app.db
+            .delete_event(app.events[0].id.unwrap())
+            .await
+            .unwrap();
+        app.reload_events().await.unwrap();
+        let rows = screen(&mut app, 104, 24);
+        assert!(has(&rows, "Nothing is left here"), "{}", rows.join("\n"));
+        assert!(has(&rows, "Esc goes back to Cuby."));
+        // A search is about everything again.
+        crate::input::handle_input(&mut app, crossterm::event::KeyCode::Char('/').into())
+            .await
+            .unwrap();
+        assert_eq!((app.only, app.events.len()), (None, 4));
     }
 
     /// In the light theme, no page and no dialog has text in white, or in the
@@ -1761,6 +2014,7 @@ mod tests {
             AppMode::Diff(id),
             AppMode::Settings,
             AppMode::Notes,
+            AppMode::Cuby,
             confirm(ConfirmAction::Undo(id)),
             confirm(compress_dialog(&app, "mine", true).await),
             confirm(ConfirmAction::PurgeNote {
@@ -1776,7 +2030,8 @@ mod tests {
                 terminal.draw(|f| draw(f, &mut app)).unwrap();
                 let buffer = terminal.backend().buffer();
                 for (n, cell) in buffer.content.iter().enumerate() {
-                    let text = !cell.symbol().trim().is_empty();
+                    // In a picture, it is a pixel.
+                    let text = !matches!(cell.symbol().trim(), "" | "▀");
                     assert!(
                         !text || !matches!(cell.fg, Color::White | Color::Reset),
                         "{:?} in {mode:?}, row {}, column {}",
@@ -1784,6 +2039,9 @@ mod tests {
                         n / 100,
                         n % 100,
                     );
+                    // Windows draws the emoji form of a sign over two columns,
+                    // which moves the rest of its row.
+                    assert!(!cell.symbol().contains('\u{fe0f}'), "{mode:?}");
                 }
             }
         }

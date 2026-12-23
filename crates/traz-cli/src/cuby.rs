@@ -148,6 +148,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
                 format!("{}Database:    {} {}", DIM, RESET, db.path().display()),
                 "".to_string(),
                 format!("{}{}{}", BOLD, message, RESET),
+                format!("Come and see my room: {CYAN}traz cuby play{RESET}"),
             ];
 
             print_cuby_side_by_side(mood, &lines);
@@ -165,8 +166,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
             }
 
             let query = args.join(" ");
-            let filters = traz_db::SearchFilters::default();
-            let results = db.search_events(&query, &filters, 5).await?;
+            let results = db.ask(&query, 5).await?;
 
             if results.is_empty() {
                 let lines = vec![
@@ -226,7 +226,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
                 id: None,
                 uuid: uuid::Uuid::new_v4().to_string(),
                 tool: "cuby".to_string(),
-                event_type: "decision".to_string(),
+                event_type: "note".to_string(),
                 title: title.clone(),
                 summary: Some("Developer fed this memory directly to Cuby".to_string()),
                 files: None,
@@ -435,7 +435,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
                     CYAN, RESET
                 ),
                 format!(
-                    "  {}cuby play{}         - Open the interactive Tamagotchi pet game!",
+                    "  {}cuby play{}         - Come to my room and see what this project did",
                     CYAN, RESET
                 ),
                 format!(
@@ -551,8 +551,7 @@ fn dance_step(step: usize, end: &str) -> String {
 }
 
 pub async fn play_game(db: Arc<Db>) -> Result<()> {
-    traz_tui::cuby_tui::run_cuby_game(db.path().to_path_buf()).await?;
-    Ok(())
+    traz_tui::run_cuby(db.path().to_path_buf()).await
 }
 
 #[cfg(test)]
@@ -573,5 +572,20 @@ mod tests {
         let steps = DANCE.windows(2);
         let widest = steps.map(|two| two[0].0.abs_diff(two[1].0)).max();
         assert_eq!(widest, Some(1), "Cuby does not jump");
+    }
+
+    /// In Cuby's room, a decision is a book. This is none.
+    #[tokio::test]
+    async fn what_cuby_is_fed_is_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        let db = Arc::new(db);
+        let words = ["Fixed", "the login"].map(String::from);
+        handle_cuby_command("feed", &words, db.clone())
+            .await
+            .unwrap();
+        let event = db.get_latest_events(1).await.unwrap().remove(0);
+        assert_eq!(event.title, "Fixed the login");
+        assert_eq!((&*event.tool, &*event.event_type), ("cuby", "note"));
     }
 }

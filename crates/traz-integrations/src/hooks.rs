@@ -1,11 +1,11 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use traz_core::Event;
 use traz_core::diff::CUT;
 use traz_core::prompt::strip_tags;
@@ -447,6 +447,9 @@ fn is_claude(platform: &str) -> bool {
     matches!(platform, "claude" | "claude-code")
 }
 
+/// How the names of the files with a [`ClaudeTurn`] start.
+const TURN: &str = "claude_turn_";
+
 /// What Claude Code did in the current turn, kept between its hook calls.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ClaudeTurn {
@@ -460,6 +463,9 @@ struct ClaudeTurn {
     files: Vec<String>,
     /// The repository root, for the diff.
     root: Option<String>,
+    /// The file in which Claude Code keeps the chat.
+    #[serde(default)]
+    transcript: Option<String>,
     /// The prompts to add the next reply, files and event to, the latest last.
     #[serde(default)]
     saved: Vec<SavedPrompt>,
@@ -691,11 +697,14 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
     let sessions = data_dir.join("sessions");
     let _ = fs::create_dir_all(&sessions);
     let key = session_key_for_branch(input.session_id.as_deref().unwrap_or("default"));
-    let state_path = sessions.join(format!("claude_turn_{key}.json"));
+    let state_path = sessions.join(format!("{TURN}{key}.json"));
     let mut turn: ClaudeTurn = fs::read_to_string(&state_path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
+    if input.transcript_path.is_some() {
+        turn.transcript = input.transcript_path.clone();
+    }
     let cwd = input
         .cwd
         .as_deref()
@@ -733,7 +742,11 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
             // have added this one while Claude works on them. If they stopped
             // Claude instead, nothing more comes of those.
             if turn.saved.iter().any(|p| p.uuid.is_some() && !p.ended)
-                && let Some(stopped_at) = input.transcript_path.as_deref().and_then(last_stopped)
+                // A long chat has hundreds of megabytes, and what counts is near the end.
+                && let Some(stopped_at) = input
+                    .transcript_path
+                    .as_deref()
+                    .and_then(|chat| last_stopped(chat, 4 * 1024 * 1024))
             {
                 for earlier in &mut turn.saved {
                     earlier.ended |= earlier.asked_at < stopped_at;
@@ -810,14 +823,80 @@ fn keep_turn(state_path: &Path, turn: &ClaudeTurn) -> Result<()> {
     crate::git::write_atomic(state_path, &serde_json::to_string(turn)?)
 }
 
-/// When the user last stopped Claude in the middle of its work. No hook runs then,
-/// but Claude Code writes it into the transcript of the chat.
-fn last_stopped(transcript: &str) -> Option<DateTime<Utc>> {
+/// A turn of Claude Code that has not ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTurn {
+    /// The chat it is in.
+    pub chat: String,
+    /// What Claude was asked, as the title of the event will be.
+    pub title: Option<String>,
+    /// The files it edited so far, the latest last.
+    pub files: Vec<String>,
+    /// Whether it still goes on. Not if the user stopped Claude, or if Claude has
+    /// been quiet for so long that its window was probably closed.
+    pub is_working: bool,
+}
+
+/// The turns of Claude Code that have not ended in the project with its memory
+/// in `data_dir`, the one that something happened in last first.
+pub fn open_turns(data_dir: &Path) -> Vec<OpenTurn> {
+    const QUIET: Duration = Duration::from_secs(10 * 60);
+    /// The hook of an edit can still run when the user stops Claude.
+    const HOOK: TimeDelta = TimeDelta::seconds(5);
+    let Ok(entries) = fs::read_dir(data_dir.join("sessions")) else {
+        return Vec::new();
+    };
+    let changed = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut turns = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(chat) = name
+            .strip_prefix(TURN)
+            .and_then(|n| n.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        let text = fs::read_to_string(entry.path()).unwrap_or_default();
+        let Ok(turn) = serde_json::from_str::<ClaudeTurn>(&text) else {
+            continue;
+        };
+        if turn.prompts.is_empty() && turn.files.is_empty() {
+            continue;
+        }
+        let transcript = turn.transcript.as_deref();
+        // Claude Code writes everything that it does into the chat.
+        let written = changed(&entry.path());
+        let active = written.max(transcript.map(Path::new).and_then(changed));
+        let is_quiet = active.is_none_or(|at| at.elapsed().is_ok_and(|age| age > QUIET));
+        let asked_at = turn.saved.last().map(|prompt| prompt.asked_at);
+        // Nothing comes after that, so it is at the very end. But an agent in the
+        // background can go on, and wake Claude up without a prompt.
+        let was_stopped = || {
+            let stopped_at = transcript.and_then(|chat| last_stopped(chat, 256 * 1024));
+            stopped_at.is_some_and(|at| {
+                let edited_at = written.map(DateTime::<Utc>::from);
+                asked_at < Some(at) && edited_at < Some(at + HOOK)
+            })
+        };
+        let turn = OpenTurn {
+            chat: chat.to_owned(),
+            title: turn.title.map(|title| sanitize_text(&title).into_owned()),
+            files: turn.files,
+            is_working: !is_quiet && !was_stopped(),
+        };
+        turns.push((active, turn));
+    }
+    turns.sort_by_key(|(active, _)| std::cmp::Reverse(*active));
+    turns.into_iter().map(|(_, turn)| turn).collect()
+}
+
+/// When the user last stopped Claude in the middle of its work, if that is in the
+/// last `tail` bytes of the chat. No hook runs then, but Claude Code writes it
+/// into the transcript.
+fn last_stopped(transcript: &str, tail: u64) -> Option<DateTime<Utc>> {
     const NOTE: &str = "[Request interrupted by user";
-    // A long chat has hundreds of megabytes, and what counts is near the end.
-    const TAIL: u64 = 4 * 1024 * 1024;
     let mut file = fs::File::open(transcript).ok()?;
-    let start = file.metadata().ok()?.len().saturating_sub(TAIL);
+    let start = file.metadata().ok()?.len().saturating_sub(tail);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut tail = Vec::new();
     file.read_to_end(&mut tail).ok()?;
@@ -936,12 +1015,7 @@ fn remove_stale_turns(sessions: &Path) {
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > WEEK);
-        if stale
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("claude_turn_")
-        {
+        if stale && entry.file_name().to_string_lossy().starts_with(TURN) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -1676,6 +1750,97 @@ mod tests {
         ] {
             assert_eq!(came_of(&db, id).await, expected, "p{id}");
         }
+    }
+
+    /// Wait until a file that changes now gets a later time than all before. On
+    /// Windows, that clock has steps of 16 ms.
+    async fn later() {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    /// The file with the turn in the chat of these tests.
+    fn open_turn(db: &Db) -> PathBuf {
+        let sessions = fs::read_dir(db.path().with_file_name("sessions")).unwrap();
+        let mut files = sessions.flatten().map(|file| file.path());
+        let is_turn = |file: &PathBuf| file.to_string_lossy().contains(TURN);
+        files.find(is_turn).unwrap()
+    }
+
+    fn set_time(file: &Path, at: SystemTime) {
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(at).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_open_turn_shows_what_claude_is_doing() {
+        let (mut db, dir) = saving_db().await;
+        let turns = || open_turns(dir.path());
+        let only = || {
+            let mut turns = turns();
+            assert_eq!(turns.len(), 1, "{turns:?}");
+            turns.remove(0)
+        };
+        assert_eq!(turns(), []);
+        // Whether prompts are saved makes no difference.
+        for saves in [true, false] {
+            db.config.save_prompts = Some(saves);
+            write_transcript(&db, "user", "Fix the login");
+            ask(&db, "Fix the login").await;
+            let turn = only();
+            assert_eq!(turn.title.as_deref(), Some("Fix the login"));
+            assert!(turn.is_working && turn.files.is_empty());
+            edit(&db, "/repo/login.rs").await;
+            edit(&db, "/repo/session.rs").await;
+            edit(&db, "/repo/login.rs").await;
+            assert_eq!(only().files, ["/repo/login.rs", "/repo/session.rs"]);
+
+            write_transcript(&db, "user", "[Request interrupted by user]");
+            assert!(!only().is_working, "the user stopped it");
+            later().await;
+            edit(&db, "/repo/login.rs").await;
+            assert!(!only().is_working, "that hook was still running");
+            set_time(&open_turn(&db), SystemTime::now() + Duration::from_secs(6));
+            assert!(only().is_working, "an agent in the background goes on");
+            ask(&db, "And the logout").await;
+            assert!(only().is_working, "that was before this prompt");
+
+            stop(&db, "Both work now.").await;
+            assert_eq!(turns(), []);
+        }
+
+        // An agent in the background goes on after the end of the turn…
+        edit(&db, "/repo/logout.rs").await;
+        let turn = only();
+        assert_eq!((turn.title, turn.is_working), (None, true));
+        // …and work in another chat is a turn of its own, here the latest.
+        later().await;
+        let other = serde_json::json!({ "prompt": "Is Redis up?" });
+        handle_hook(&db, "claude", "session-init", &claude("t", other))
+            .await
+            .unwrap();
+        let turns = turns();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].title.as_deref(), Some("Is Redis up?"));
+        assert_ne!(turns[0].chat, turns[1].chat);
+    }
+
+    #[tokio::test]
+    async fn claude_does_not_work_on_when_nothing_is_heard_from_it() {
+        let (db, dir) = saving_db().await;
+        write_transcript(&db, "user", "Fix the login");
+        ask(&db, "Fix the login").await;
+        let is_working = || open_turns(dir.path())[0].is_working;
+        let age = |file: &Path, minutes: u64| {
+            set_time(file, SystemTime::now() - Duration::from_secs(minutes * 60));
+        };
+        // It thinks, or runs something, without an edit.
+        age(&open_turn(&db), 30);
+        assert!(is_working());
+        age(&transcript(&db), 9);
+        assert!(is_working());
+        // Its window was closed.
+        age(&transcript(&db), 11);
+        assert!(!is_working());
     }
 
     #[tokio::test]

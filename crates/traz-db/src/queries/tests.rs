@@ -25,6 +25,8 @@ mod tests {
                 safety_copies: 0,
                 save_prompts: None,
                 git_hooks: true,
+                cuby_name: None,
+                cuby_color: None,
                 safety_dir: None,
             },
             write_lock: tokio::sync::Mutex::new(()),
@@ -165,6 +167,42 @@ mod tests {
             .unwrap();
         assert_eq!(results2.len(), 1);
         assert_eq!(results2[0].title, "Auth issue");
+    }
+
+    #[tokio::test]
+    async fn what_has_no_letter_or_number_is_no_word_to_search_for() {
+        let db = test_db().await;
+        for title in ["Login bug: the cookie stays", "Dark mode"] {
+            let event = Event::new("cli".into(), "note".into(), title.into(), None, None, None);
+            db.insert_event(&event).await.unwrap();
+        }
+        let filters = crate::queries::read::SearchFilters::default();
+        let search = async |query: &str| -> Vec<String> {
+            let found = db.search_events(query, &filters, 10).await.unwrap();
+            found.into_iter().map(|event| event.title).collect()
+        };
+        for query in [
+            "login - bug",
+            "login / bug",
+            "- login -- bug .",
+            "login_ bug",
+        ] {
+            assert_eq!(
+                search(query).await,
+                ["Login bug: the cookie stays"],
+                "{query}"
+            );
+        }
+        assert!(search("login - mode").await.is_empty());
+        // Without a word everything is listed, whatever else is typed.
+        for query in ["", " ", "!!!", "-", "--", "_ /"] {
+            assert_eq!(search(query).await.len(), 2, "{query:?}");
+        }
+        for question in ["-", "why - / ?"] {
+            assert!(db.ask(question, 8).await.unwrap().is_empty(), "{question}");
+        }
+        let found = db.ask("Why the login - and the cookie?", 8).await.unwrap();
+        assert_eq!(found[0].title, "Login bug: the cookie stays");
     }
 
     #[tokio::test]
@@ -3268,6 +3306,98 @@ mod timeline_reads {
         assert!(db.delete_event(5).await.unwrap());
         let (events, _) = db.newest_of(&ids, 2).await.unwrap();
         assert_eq!(titles(events), ["event 4"]);
+    }
+
+    #[tokio::test]
+    async fn a_question_finds_what_it_is_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        for title in [
+            "Keep sessions in Redis",
+            "Logout clears the cookie",
+            "Add a dark mode",
+        ] {
+            let event = Event::new("cli".into(), "note".into(), title.into(), None, None, None);
+            db.insert_event(&event).await.unwrap();
+        }
+        let ask = async |question: &str| -> Vec<String> {
+            let events = db.ask(question, 8).await.unwrap();
+            events.into_iter().map(|e| e.title).collect()
+        };
+        for (question, title) in [
+            ("redis", "Keep sessions in Redis"),
+            (
+                "Why did we keep the sessions in Redis?",
+                "Keep sessions in Redis",
+            ),
+            // Nothing has all of these words.
+            ("where is the cookie banner", "Logout clears the cookie"),
+            ("DARK MODE?!", "Add a dark mode"),
+        ] {
+            assert_eq!(ask(question).await, [title], "{question}");
+        }
+        for nothing in ["", "???", "postgres", "what is it about?", "\" * -"] {
+            assert!(ask(nothing).await.is_empty(), "{nothing}");
+        }
+        db.insert_event(&Event::new(
+            "cli".into(),
+            "note".into(),
+            "The cookie of the shop".into(),
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(ask("cookie").await.len(), 2);
+        // That something is "of" something says nothing.
+        assert!(ask("what is the price of postgres").await.is_empty());
+        assert_eq!(db.ask("cookie", 1).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn headlines_hold_what_it_takes_to_count_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
+        assert_eq!(db.headlines().await.unwrap(), []);
+        assert!(db.events_with(&[1]).await.unwrap().is_empty());
+        let now = chrono::Utc::now();
+        // Written in another order than they happened.
+        for (kind, title, hours) in [
+            ("feature", "b", 2),
+            ("commit", "c", 1),
+            ("decision", "a", 3),
+        ] {
+            let at = Some(now - chrono::Duration::hours(hours));
+            let event = Event::new("git".into(), kind.into(), title.into(), None, None, at);
+            db.insert_event(&event).await.unwrap();
+        }
+        let headlines = db.headlines().await.unwrap();
+        let short: Vec<_> = headlines
+            .iter()
+            .map(|h| {
+                (
+                    h.id,
+                    h.tool.as_str(),
+                    h.event_type.as_str(),
+                    h.title.as_str(),
+                )
+            })
+            .collect();
+        let expected = [
+            (3, "git", "decision", "a"),
+            (1, "git", "feature", "b"),
+            (2, "git", "commit", "c"),
+        ];
+        assert_eq!(short, expected);
+        let hours = headlines.iter().map(|h| (now - h.timestamp).num_hours());
+        assert_eq!(hours.collect::<Vec<_>>(), [3, 2, 1]);
+
+        // The whole events behind some of them, the newest first.
+        let events = db.events_with(&[3, 2, 99]).await.unwrap();
+        let titles: Vec<_> = events.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["c", "a"]);
+        assert!(db.events_with(&[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]

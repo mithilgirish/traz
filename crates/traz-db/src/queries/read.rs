@@ -1,5 +1,5 @@
 use crate::database::Db;
-use crate::queries::helpers::{MAX_RESULTS, collect_events, row_to_event};
+use crate::queries::helpers::{MAX_RESULTS, collect_events, read_time, row_to_event};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use traz_core::Event;
@@ -13,6 +13,18 @@ pub struct SearchFilters<'a> {
     pub tag: Option<&'a str>,
     pub since: Option<DateTime<Utc>>,
     pub branch_names: Option<Vec<&'a str>>,
+}
+
+/// What it takes to count an event, which is much less than the whole of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Headline {
+    pub id: i64,
+    pub tool: String,
+    pub event_type: String,
+    /// As it was stored. To show it, read the event, which hides what older
+    /// versions did not.
+    pub title: String,
+    pub timestamp: DateTime<Utc>,
 }
 
 /// Minimum cosine similarity required for a semantic match to be included in
@@ -53,6 +65,34 @@ impl Db {
             [first, .., last] => Some(format!("… and {} more (#{first} to #{last})", others.len())),
         };
         Ok((events, more))
+    }
+
+    /// The events with these IDs, newest first.
+    pub async fn events_with(&self, ids: &[i64]) -> Result<Vec<Event>> {
+        let stmt = self.conn.prepare(
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+             FROM events WHERE id IN (SELECT value FROM json_each(?1))
+             ORDER BY timestamp DESC, id DESC",
+        ).await?;
+        let rows = stmt.query([serde_json::to_string(ids)?]).await?;
+        collect_events(rows).await
+    }
+
+    /// Every event as a [`Headline`], oldest first.
+    pub async fn headlines(&self) -> Result<Vec<Headline>> {
+        let sql = "SELECT id, tool, type, title, timestamp FROM events ORDER BY timestamp, id";
+        let mut rows = self.conn.query(sql, ()).await?;
+        let mut headlines = Vec::new();
+        while let Some(row) = rows.next().await? {
+            headlines.push(Headline {
+                id: row.get(0)?,
+                tool: row.get(1)?,
+                event_type: row.get(2)?,
+                title: row.get(3)?,
+                timestamp: read_time(&row.get::<String>(4)?),
+            });
+        }
+        Ok(headlines)
     }
 
     /// Return the `limit` most recent events, newest first.
@@ -669,7 +709,44 @@ impl Db {
         all_results.truncate(limit as usize);
         Ok(all_results)
     }
+
+    /// The best matches for a question in a person's words, the best first. If
+    /// nothing has all of them, the small words do not count, and if that is not
+    /// enough, one of the others will do.
+    pub async fn ask(&self, question: &str, limit: u32) -> Result<Vec<Event>> {
+        let words = question.split(|c: char| !(c.is_alphanumeric() || "_-./\\".contains(c)));
+        let mut words: Vec<&str> = words
+            .map(|word| word.trim_matches('.'))
+            .filter(|word| !word.is_empty())
+            .filter(|word| !SMALL_WORDS.contains(&&*word.to_lowercase()))
+            .collect();
+        let mut queries = vec![question.to_owned(), words.join(" ")];
+        words.sort_by_key(|word| std::cmp::Reverse(word.chars().count()));
+        queries.extend(words.into_iter().take(5).map(str::to_owned));
+        for query in queries {
+            // Without a word it would find everything.
+            if sanitize_fts5_query(&query).is_empty() {
+                continue;
+            }
+            let found = self
+                .hybrid_search(&query, &SearchFilters::default(), limit)
+                .await?;
+            if !found.is_empty() {
+                return Ok(found.into_iter().map(|(event, _)| event).collect());
+            }
+        }
+        Ok(Vec::new())
+    }
 }
+
+/// Words of a question that say nothing about what is looked for.
+const SMALL_WORDS: &[&str] = &[
+    "a", "about", "again", "all", "an", "and", "any", "are", "as", "at", "be", "been", "but", "by",
+    "can", "could", "did", "do", "does", "for", "from", "had", "has", "have", "how", "i", "in",
+    "is", "it", "its", "me", "my", "not", "of", "on", "or", "our", "should", "so", "that", "the",
+    "then", "there", "these", "they", "this", "those", "to", "us", "was", "we", "were", "what",
+    "when", "where", "which", "who", "why", "will", "with", "would", "you", "your",
+];
 
 fn sanitize_fts5_query(query: &str) -> String {
     let mut fts_query = String::new();
@@ -686,7 +763,9 @@ fn sanitize_fts5_query(query: &str) -> String {
                     || *c == '.'
             })
             .collect();
-        if !cleaned.is_empty() {
+        // Only letters and numbers are in the index. A dash between two words is
+        // a word that nothing has.
+        if cleaned.chars().any(char::is_alphanumeric) {
             if !fts_query.is_empty() {
                 fts_query.push_str(" AND ");
             }

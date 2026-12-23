@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use traz_db::RewindScope;
 
 use crate::app::{App, AppMode, CompressDialog, ConfirmAction, MAX_COMPRESS_NOTE, SETTINGS};
-use crate::notes;
+use crate::{notes, room};
 
 /// The character that `key` types, if it types one. With Ctrl or Alt a key is
 /// a shortcut, but with both it is text: that is how Windows reports AltGr,
@@ -279,6 +279,7 @@ pub async fn handle_paste(app: &mut App, text: &str) {
             app.filter_events().await;
         }
         AppMode::Notes => notes::paste(app, text),
+        AppMode::Cuby => room::paste(app, text),
         _ => app.set_status(PASTE_IGNORED),
     }
 }
@@ -416,6 +417,12 @@ async fn move_down(app: &mut App, by: usize) -> anyhow::Result<()> {
 
 /// Process terminal keyboard input. Returns `Ok(true)` if the application should exit.
 pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> {
+    let with_ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && typed_char(&key).is_none();
+    if with_ctrl && key.code == KeyCode::Char('c') {
+        // It ends every program. But in a note, somebody wants to copy something.
+        let is_writing = app.mode == AppMode::Notes && app.notes.focus == notes::Focus::Write;
+        return Ok(!is_writing);
+    }
     // The key list covers the screen: keys close it and do nothing else.
     if app.show_help {
         if matches!(
@@ -430,6 +437,7 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
         && match app.mode {
             AppMode::List | AppMode::Detail(_) | AppMode::Diff(_) => true,
             AppMode::Notes => !notes::is_typing(app),
+            AppMode::Cuby => !room::is_typing(app),
             _ => false,
         }
     {
@@ -445,7 +453,9 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
                 app.filter_events().await;
             }
             KeyCode::Esc => return Ok(app.leave_page()),
-            KeyCode::Char('n') | KeyCode::Tab | KeyCode::BackTab => notes::open(app).await,
+            KeyCode::Char('n') => notes::open(app).await,
+            KeyCode::Tab => app.turn_page(1).await,
+            KeyCode::BackTab => app.turn_page(-1).await,
             KeyCode::Up | KeyCode::Char('k') => {
                 app.selected = app.selected.saturating_sub(1);
             }
@@ -461,6 +471,7 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
                     && let Some(id) = app.events[app.selected].id
                 {
                     app.scroll_offset = 0;
+                    app.opened_from = AppMode::List;
                     app.mode = AppMode::Detail(id);
                 }
             }
@@ -469,6 +480,7 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
                     && let Some(id) = app.events[app.selected].id
                 {
                     app.scroll_offset = 0;
+                    app.opened_from = AppMode::List;
                     app.mode = AppMode::Diff(id);
                 }
             }
@@ -498,6 +510,7 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
             }
             KeyCode::Char('/') => {
                 app.mode = AppMode::Search;
+                app.show_all();
                 app.search_query.clear();
                 app.filter_events().await;
             }
@@ -513,7 +526,7 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
                     app.scroll_offset = 0;
-                    app.mode = AppMode::List;
+                    app.mode = app.opened_from.clone();
                 }
                 KeyCode::Char('d') => {
                     app.scroll_offset = 0;
@@ -618,7 +631,10 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
                     ConfirmAction::Compress(_) => {}
                 }
                 app.reload_events().await?;
-                app.mode = AppMode::List;
+                app.mode = match app.previous_mode {
+                    Some(AppMode::Detail(_)) => app.opened_from.clone(),
+                    _ => AppMode::List,
+                };
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 // Return to the previous mode
@@ -629,6 +645,10 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
         AppMode::Settings => match key.code {
             KeyCode::Esc | KeyCode::Char('s') | KeyCode::Char('q') => {
                 app.mode = app.previous_mode.clone().unwrap_or(AppMode::List);
+                if !app.pages().contains(&app.mode) {
+                    // Cuby was switched off in its own room.
+                    app.mode = app.home.clone();
+                }
             }
             KeyCode::Up | KeyCode::Char('k') => {
                 app.selected_setting = app.selected_setting.saturating_sub(1);
@@ -640,6 +660,7 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
             _ => {}
         },
         AppMode::Notes => return notes::handle_key(app, key).await,
+        AppMode::Cuby => return room::handle_key(app, key).await,
     }
 
     Ok(false)
@@ -1372,6 +1393,37 @@ mod tests {
         handle_input(&mut app, ctrl_y).await.unwrap();
         type_text(&mut app, "ok").await;
         assert_eq!(compress_state(&app).note, "ok");
+    }
+
+    #[tokio::test]
+    async fn control_c_quits_but_not_while_writing_a_note() {
+        let (_dir, mut app) = app_with_old_events(1).await;
+        let id = app.events[0].id.unwrap();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        for page in [
+            AppMode::List,
+            AppMode::Detail(id),
+            AppMode::Diff(id),
+            AppMode::Search,
+            AppMode::Settings,
+            AppMode::Confirm(ConfirmAction::Undo(id)),
+            AppMode::Notes,
+        ] {
+            app.mode = page.clone();
+            assert!(handle_input(&mut app, ctrl_c).await.unwrap(), "{page:?}");
+        }
+        app.show_help = true;
+        assert!(handle_input(&mut app, ctrl_c).await.unwrap());
+        app.show_help = false;
+
+        handle_input(&mut app, press(KeyCode::Char('n')))
+            .await
+            .unwrap();
+        type_text(&mut app, "an idea").await;
+        assert!(!handle_input(&mut app, ctrl_c).await.unwrap());
+        assert_eq!(app.notes.focus, notes::Focus::Write);
+        let draft = app.notes.draft.as_ref().unwrap();
+        assert_eq!(draft.editor.title(), "an idea");
     }
 
     #[tokio::test]

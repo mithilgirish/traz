@@ -16,7 +16,7 @@ pub use queries::notes::{
     NOTE_TRASH_DAYS, NoteChange, NoteCounts, NoteError, SavedNote, note_time_left,
 };
 pub use queries::prompts::{NewPrompt, PromptAnswer};
-pub use queries::read::SearchFilters;
+pub use queries::read::{Headline, SearchFilters};
 pub use queries::rewind::{
     RewindError, RewindOutcome, RewindPreview, RewindScope, describe_branch,
 };

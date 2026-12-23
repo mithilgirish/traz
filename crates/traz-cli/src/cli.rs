@@ -549,7 +549,7 @@ pub enum Commands {
 
     /// Interact with Cuby, the context pet
     Cuby {
-        /// Subcommand for Cuby: status, ask, feed, talk, mood, pet, sing, dance, play
+        /// Subcommand for Cuby: play (opens its room), status, ask, feed, talk, mood, pet, sing, dance
         #[arg(default_value = "status")]
         subcommand: String,
 

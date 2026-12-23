@@ -7,6 +7,16 @@ use traz_core::Event;
 impl Db {
     /// Insert an event and return its auto-generated ID.
     pub async fn insert_event(&self, event: &Event) -> Result<i64> {
+        let (id, warning) = self.insert_event_quietly(event).await?;
+        if let Some(warning) = warning {
+            eprintln!("Warning: {warning}");
+        }
+        Ok(id)
+    }
+
+    /// The same for a program that has the whole screen, such as `traz tui`:
+    /// what would be a warning on stderr comes back beside the ID.
+    pub async fn insert_event_quietly(&self, event: &Event) -> Result<(i64, Option<String>)> {
         // Secrets and terminal control characters are never stored, from
         // any source (CLI, MCP, hooks, REST, import).
         let mut clean = event.clone();
@@ -51,6 +61,7 @@ impl Db {
             .transpose()?;
         let tags_json = event.tags.as_ref().map(serde_json::to_string).transpose()?;
 
+        let mut warning = None;
         let embedding_bytes = if self.config.embeddings_enabled {
             let text = format!(
                 "{} {}",
@@ -66,16 +77,12 @@ impl Db {
                     Some(bytes)
                 }
                 Err(e) => {
-                    if !traz_embeddings::is_embedding_model_downloaded() {
-                        eprintln!(
-                            "Warning: Embedding model is not downloaded. Run `traz init --with-embeddings` to generate semantic vectors."
-                        );
-                    } else {
-                        eprintln!(
-                            "Warning: Failed to generate event embedding: {}. Run `traz init --with-embeddings` to re-download if corrupted.",
-                            e
-                        );
-                    }
+                    warning = Some(match traz_embeddings::is_embedding_model_downloaded() {
+                        false => "Embedding model is not downloaded. Run `traz init --with-embeddings` to generate semantic vectors.".to_owned(),
+                        true => format!(
+                            "Failed to generate event embedding: {e}. Run `traz init --with-embeddings` to re-download if corrupted."
+                        ),
+                    });
                     None
                 }
             }
@@ -168,11 +175,11 @@ impl Db {
                 )
                 .await
             {
-                eprintln!("Warning: Failed to insert event embedding: {}", e);
+                warning = Some(format!("Failed to insert event embedding: {e}"));
             }
         }
 
-        Ok(event_id)
+        Ok((event_id, warning))
     }
 
     /// Delete an event by its ID. Returns true if the event existed.

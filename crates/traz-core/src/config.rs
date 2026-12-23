@@ -39,6 +39,12 @@ pub struct TrazConfig {
     /// no, and then nothing reports them as missing.
     #[serde(default = "default_git_hooks")]
     pub git_hooks: bool,
+    /// The name of this project's Cuby, if somebody gave it one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuby_name: Option<String>,
+    /// The name of its colour, if somebody chose one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuby_color: Option<String>,
     /// Where the safety copies of all projects go: `$TRAZ_SAFETY_DIR`, if that
     /// is a full path, or a folder in the user's data folder. Not in
     /// `config.toml`, because that file gets lost together with the memory.
@@ -233,6 +239,8 @@ impl TrazConfig {
             safety_copies: DEFAULT_SAFETY_COPIES,
             save_prompts: None,
             git_hooks: true,
+            cuby_name: None,
+            cuby_color: None,
             safety_dir: None,
         }
     }
@@ -265,9 +273,23 @@ impl TrazConfig {
         Ok(())
     }
 
+    /// Give this project's Cuby a name, in `config.toml`.
+    pub fn set_cuby_name(&mut self, name: &str) -> anyhow::Result<()> {
+        self.set("cuby_name", name)?;
+        self.cuby_name = Some(name.to_owned());
+        Ok(())
+    }
+
+    /// Give it another colour, in `config.toml`.
+    pub fn set_cuby_color(&mut self, color: &str) -> anyhow::Result<()> {
+        self.set("cuby_color", color)?;
+        self.cuby_color = Some(color.to_owned());
+        Ok(())
+    }
+
     /// Change one setting in `config.toml`.
-    fn set(&self, name: &str, on: bool) -> anyhow::Result<()> {
-        change_toml::<Self>(&self.file(), vec![(name, on.into())])
+    fn set(&self, name: &str, value: impl Into<toml_edit::Value>) -> anyhow::Result<()> {
+        change_toml::<Self>(&self.file(), vec![(name, value.into())])
     }
 
     /// Persist the current configuration to config.toml in the database directory.
@@ -338,6 +360,25 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "git_hooks = false\n");
         load().set_git_hooks(true).unwrap();
         assert!(load().git_hooks);
+        let _ = fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn a_project_remembers_the_name_and_the_colour_of_its_cuby() {
+        let _environment = environment();
+        let (db_path, test_dir) = get_unique_temp_db_path("cuby_name");
+        let load = || TrazConfig::load_or_default(db_path.clone());
+        let mut config = load();
+        assert_eq!(
+            (config.cuby_name.clone(), config.cuby_color.clone()),
+            (None, None)
+        );
+        config.set_cuby_name("Señor \"Bit\"").unwrap();
+        config.set_cuby_color("peach").unwrap();
+        for config in [config, load()] {
+            assert_eq!(config.cuby_name.as_deref(), Some("Señor \"Bit\""));
+            assert_eq!(config.cuby_color.as_deref(), Some("peach"));
+        }
         let _ = fs::remove_dir_all(test_dir);
     }
 
