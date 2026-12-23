@@ -5,6 +5,8 @@ use traz_core::{Event, TuiSettings, TuiTheme};
 use traz_db::Db;
 
 use crate::cuby::{News, Watch};
+use crate::facts::Thing;
+use crate::room::Room;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfirmAction {
@@ -72,6 +74,8 @@ pub enum AppMode {
     Settings,
     /// The notes page. What its keys do is in [`crate::notes::Focus`].
     Notes,
+    /// Cuby's room.
+    Cuby,
 }
 
 pub struct App {
@@ -120,8 +124,16 @@ pub struct App {
     pub watch: Watch,
     /// The internal notes and their page.
     pub notes: crate::notes::NotesPage,
-    /// The page traz was started on ([`AppMode::List`] or [`AppMode::Notes`]).
+    /// The page traz was started on, one of [`App::pages`].
     pub home: AppMode,
+    /// Cuby's room.
+    pub room: Room,
+    /// The timeline lists only what this thing in the room stands for.
+    pub only: Option<Thing>,
+    /// The page that this one was opened from, if it was not with its tab.
+    pub back: Option<AppMode>,
+    /// The page that the open event was opened from.
+    pub opened_from: AppMode,
 }
 
 /// How often the list checks the database for changes made elsewhere.
@@ -164,15 +176,76 @@ impl App {
             watch: Watch::default(),
             notes: Default::default(),
             home: AppMode::List,
+            room: Room::default(),
+            only: None,
+            back: None,
+            opened_from: AppMode::List,
         }
     }
 
-    /// Leave the timeline or the notes page with Esc: go back to the page traz
-    /// was started on. Returns true on that page itself, to quit.
+    /// The pages in the order of their tabs. Without Cuby there is no room,
+    /// unless traz was started there.
+    pub fn pages(&self) -> Vec<AppMode> {
+        let mut pages = vec![AppMode::List, AppMode::Notes];
+        if self.settings.cuby || self.home == AppMode::Cuby {
+            pages.push(AppMode::Cuby);
+        }
+        pages
+    }
+
+    /// The page so many tabs further to the right, or to the left.
+    pub fn next_page(&self, by: isize) -> AppMode {
+        let mut pages = self.pages();
+        let now = pages.iter().position(|page| *page == self.mode);
+        let next = now.unwrap_or(0) as isize + by;
+        pages.swap_remove(next.rem_euclid(pages.len() as isize) as usize)
+    }
+
+    /// Turn to the tab on the right (1) or on the left (-1).
+    pub async fn turn_page(&mut self, by: isize) {
+        let page = self.next_page(by);
+        self.back = None;
+        self.show_all();
+        match page {
+            AppMode::Notes => crate::notes::open(self).await,
+            page => self.mode = page,
+        }
+    }
+
+    /// Leave a page with Esc: go back to the one that it was opened from, or to
+    /// the one traz was started on. Returns true on that one itself, to quit.
     pub fn leave_page(&mut self) -> bool {
-        let quit = self.mode == self.home;
-        self.mode = self.home.clone();
+        let pages = self.pages();
+        let back = self.back.take().filter(|page| pages.contains(page));
+        let page = back.unwrap_or_else(|| self.home.clone());
+        let quit = self.mode == page;
+        self.show_all();
+        self.mode = page;
         quit
+    }
+
+    /// List only what a thing in Cuby's room stands for. Esc goes back there.
+    pub async fn show_only(&mut self, thing: Thing) {
+        match crate::room::events_of(&self.db, thing).await {
+            Ok(events) => {
+                self.search_query.clear();
+                self.search_scores.clear();
+                self.events = events;
+                self.selected = 0;
+                self.only = Some(thing);
+                self.back = Some(AppMode::Cuby);
+                self.mode = AppMode::List;
+            }
+            Err(e) => self.set_status(&format!("✗ {}", in_one_line(&e))),
+        }
+    }
+
+    /// List every event again.
+    pub fn show_all(&mut self) {
+        if self.only.take().is_some() {
+            self.events = self.all_events.clone();
+            self.selected = 0;
+        }
     }
 
     /// The event with this ID, among those loaded or found by a search.
@@ -180,12 +253,16 @@ impl App {
         self.all_events
             .iter()
             .chain(&self.events)
+            .chain(crate::room::listed(self))
             .find(|e| e.id == Some(id))
     }
 
-    /// How many events exist beyond those loaded.
+    /// How many events exist beyond those loaded, if all of them are listed.
     pub fn remaining(&self) -> i64 {
-        (self.total_count - self.all_events.len() as i64).max(0)
+        match self.only {
+            Some(_) => 0,
+            None => (self.total_count - self.all_events.len() as i64).max(0),
+        }
     }
 
     /// Whether event `id` arrived recently enough to be highlighted.
@@ -298,7 +375,10 @@ impl App {
 
         self.all_events = events;
         if self.search_query.is_empty() {
-            self.events = self.all_events.clone();
+            self.events = match self.only {
+                Some(thing) => crate::room::events_of(&self.db, thing).await?,
+                None => self.all_events.clone(),
+            };
             self.search_scores.clear();
             if let Some(i) =
                 selected_id.and_then(|id| self.events.iter().position(|e| e.id == Some(id)))
@@ -327,6 +407,7 @@ impl App {
         if changed {
             self.refresh(true).await?;
             crate::notes::refresh(self).await?;
+            crate::room::refresh(self).await?;
             if self.watch.stopped.is_some() {
                 // It may be recording again.
                 self.watch.hurry();
@@ -494,6 +575,46 @@ mod tests {
         // Now it should be cleared
         assert!(app.status_message.is_none());
         assert!(app.status_message_time.is_none());
+
+        // Close the database first: Windows cannot delete an open file.
+        drop(app);
+        let _ = fs::remove_dir_all(test_dir);
+    }
+
+    #[tokio::test]
+    async fn the_pages_are_in_the_order_of_their_tabs() {
+        let (db, test_dir) = setup_test_db("pages").await;
+        let mut app = App::new(db, vec![], 0, test_dir.join("theme.json"));
+        let order = [AppMode::List, AppMode::Notes, AppMode::Cuby, AppMode::List];
+        for two in order.windows(2) {
+            app.mode = two[0].clone();
+            assert_eq!(app.next_page(1), two[1]);
+            app.turn_page(1).await;
+            assert_eq!(app.mode, two[1]);
+            assert_eq!(app.next_page(-1), two[0]);
+        }
+        app.turn_page(-1).await;
+        assert_eq!(app.mode, AppMode::Cuby);
+
+        // Esc leads to the page that this one was opened from, once.
+        app.mode = AppMode::Notes;
+        app.back = Some(AppMode::Cuby);
+        assert!(!app.leave_page());
+        assert_eq!((&app.mode, &app.back), (&AppMode::Cuby, &None));
+        assert!(!app.leave_page());
+        assert_eq!(app.mode, AppMode::List);
+        assert!(app.leave_page(), "there is no page before the first one");
+        // But not to one that is not there any more, nor after another tab.
+        app.mode = AppMode::Notes;
+        app.back = Some(AppMode::Cuby);
+        app.settings.cuby = false;
+        assert!(!app.leave_page());
+        assert_eq!(app.mode, AppMode::List);
+        app.settings.cuby = true;
+        app.back = Some(AppMode::Cuby);
+        app.turn_page(1).await;
+        assert!(!app.leave_page());
+        assert_eq!(app.mode, AppMode::List);
 
         // Close the database first: Windows cannot delete an open file.
         drop(app);

@@ -46,6 +46,17 @@ pub fn clip(text: &str, max: usize) -> String {
     out
 }
 
+/// As much of the end of `text` as fits into `max` columns.
+pub fn end_of(text: &str, max: usize) -> &str {
+    let mut used = 0;
+    let end = text.grapheme_indices(true).rev().take_while(|(_, g)| {
+        used += columns(g);
+        used <= max
+    });
+    let start = end.last().map_or(text.len(), |(start, _)| start);
+    &text[start..]
+}
+
 /// The start of a list item: "- ", "* ", "+ ", "3. " or "3) ", with an optional
 /// checkbox "[ ] " or "[x] ".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -984,6 +995,9 @@ mod tests {
         assert_eq!(clip("日本語です", 5), "日本…");
         assert_eq!(clip("日本", 4), "日本");
         assert_eq!(clip("abc", 0), "");
+        assert_eq!(end_of("日本語です", 5), "です");
+        assert_eq!(end_of("日本", 4), "日本");
+        assert_eq!(end_of("abc", 0), "");
     }
 
     #[test]

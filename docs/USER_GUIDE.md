@@ -74,6 +74,8 @@ safety_copies = 3             # from v0.1.2: days of safety copies to keep outsi
 confirm_above = 20            # from v0.1.2: AI tools must confirm deleting more events than this
 save_prompts = false          # from v0.1.2: true saves the prompts you give Claude Code
 git_hooks = true              # from v0.1.2: false (after traz init --no-hooks) if you don't want them, so that nothing says they are missing
+cuby_name = "Cosmo"           # from v0.1.2: the name of this project's Cuby, if you gave it one
+cuby_color = "blue"           # from v0.1.2: its colour: blue, peach, green, mauve, pink or teal
 ```
 
 From v0.1.2 every setting is optional, and those you leave out keep their defaults. v0.1.1 ignores the file unless it sets both `db_path` (the database file) and `api_port`.
@@ -84,7 +86,7 @@ What you change in the settings window of `traz tui` (press `s`) counts for all 
 theme = "dark"                # or "light", or "custom" for the colours in theme.json
 timeline_line = true          # the line that connects the events of a day
 event_ids = true              # the number in front of each event
-cuby = true                   # Cuby in the header
+cuby = true                   # Cuby in the header, and its room
 ```
 
 `theme.json` is in the same folder, and traz writes one to start from when you choose the custom theme. A project can have its own in `.traz/theme.json`.
@@ -271,6 +273,7 @@ The shared memory for work outside of projects has no safety copies, and neither
 | `traz mcp` | The MCP server your AI tools start |
 | `traz serve` | A local REST API on port 4000, with a token (see [The REST API](#the-rest-api)) |
 | `traz tui` | The terminal UI |
+| `traz cuby play` | From v0.1.2: opens [Cuby's room](#cubys-room), which shows what your project did |
 
 ---
 
@@ -318,7 +321,7 @@ A git hook can disappear without a word, for example when another tool replaces 
 | “I missed your last commit. Run traz capture” | The hook failed. `.git/traz-hooks.log` says why. |
 | “I can't see everything Claude Code does. Run traz setup claude” | Some of traz's hooks for Claude Code are missing. |
 
-Cuby only misses what was recorded before. If you don't want the git hooks any more, run `traz init --no-hooks`. To have the header without Cuby, press `s` and turn Cuby off: new events are then noted as "+2 new", and nothing turns red.
+Cuby only misses what was recorded before. If you don't want the git hooks any more, run `traz init --no-hooks`. To have the header without Cuby, press `s` and turn Cuby off: new events are then noted as "+2 new", nothing turns red, and Cuby's room is gone, too.
 
 ### Navigation
 - **`?`**: Show every key. Press `?` or `Esc` to close it.
@@ -326,8 +329,8 @@ Cuby only misses what was recorded before. If you don't want the git hooks any m
 - **`j` / `Down Arrow`**: Move down the timeline.
 - **`g` / `G`** (or `Home` / `End`): Jump to the newest or the last loaded event.
 - **`PgUp` / `PgDn`**: Move ten events at a time.
-- **`Tab`** (or `n`): From v0.1.2, go to the [internal notes](#internal-notes), and back.
-- **`q` / `Esc`**: Quit the TUI.
+- **`Tab`** (`Shift+Tab` goes back): From v0.1.2, turn to the next page: the timeline, the [internal notes](#internal-notes) and [Cuby's room](#cubys-room). `n` goes to the notes.
+- **`q` / `Esc`**: Quit the TUI. From v0.1.2, `Ctrl+C` does, too.
 
 ### Actions
 - **`Enter`**: Open the Detail View to see the full reasoning, summary, and affected files for an event.
@@ -350,10 +353,10 @@ Notes are in the same database as the timeline, but they are not part of it. Sea
 
 ### The notes page
 
-`traz notes` opens it. In `traz tui`, press `Tab` (or `n`) to go there, and `Tab` to go back.
+`traz notes` opens it. In `traz tui`, press `n` (or `Tab`) to go there, and `Esc` to go back.
 
 ```
- TRAZ   Timeline   Notes 3                                       Tab Timeline
+ TRAZ   Timeline   Notes 3   Cuby                                    Tab Cuby
 
   Open 3   Done 2   Deleted 0      Smaller traz_show
                                    n5  by claude-code 14:05  •  pinned
@@ -473,12 +476,46 @@ traz prompts delete p12 p13         # for good, after asking; --all deletes all 
 
 ## Cuby
 
-traz comes with Cuby, a small terminal pet that reacts to your timeline. From v0.1.2 it also lives [in the header](#cuby-in-the-header) of `traz tui`.
+traz comes with Cuby, a small terminal pet that reacts to your timeline. From v0.1.2 it also lives [in the header](#cuby-in-the-header) of `traz tui`, and in a room of its own.
+
+### Cuby's room
+
+From v0.1.2, `traz cuby play` opens it, and in `traz tui` it is the third page (`Tab`). It shows what your project did:
+
+| In the room | What it stands for |
+|---|---|
+| A book on the shelf | A decision |
+| A firefly in the jar | A bug that was fixed |
+| The plant | It grows with the features |
+| The board | Your open [notes](#internal-notes) |
+| The laptop | It is on while Claude Code works |
+
+Walk with `←` and `→`, and press `Enter` to see what a thing stands for, for example every bug that was fixed. A new project starts with an empty room and a small Cuby.
+
+**It is live.** While Claude Code works, Cuby types along and says which files it has edited so far. When something is saved, by any tool, it flies to its place. And when you come back, Cuby says what happened: “While you were away, Cursor fixed 2 bugs.” The room also fits in a small window beside your AI tool; you then see the part of it around Cuby.
+
+| Key | What it does |
+|---|---|
+| `←` `→` | Walk to the next thing |
+| `Enter` | Show what it stands for |
+| `a` | Ask Cuby: find something in the timeline |
+| `f` | Feed Cuby: save a note to the timeline |
+| `b` | Save a [backup](#backups-and-restoring) |
+| `p` | Pet Cuby, which then tells you something about the project |
+| `r` `c` | Give it another name, or another colour |
+| `↑` `↓` | Select one of the memories below the room; `Enter` opens it |
+| `?` | Show every key |
+
+Every number is counted from your timeline, and Cuby needs no care. What counts is the type of an event: `decision`, `bug_fix` or `feature`. A commit counts by its message: `fix: …` and `Fixed …` are a bug, `feat: …` is a feature. If a tool saved the same kind of work within three hours of the commit, the two count once.
+
+Each project has its own Cuby, with a name and a colour that you can change. To know what is new since your last visit, traz keeps the time of it in `cuby.json` next to the database. Like everything else, it stays on your computer. If you don't want the room, press `s` and turn Cuby off.
+
+### On the command line
 
 ```bash
 traz cuby status                       # Cuby's mood and memory
 traz cuby ask "memory leak"            # Cuby searches the timeline for you
 traz cuby feed "Fixed login bug"       # records a note, and Cuby is happy about it
 traz cuby talk                         # a line from Cuby
-traz cuby pet | sing | dance | play    # just for fun
+traz cuby pet | sing | dance           # just for fun
 ```

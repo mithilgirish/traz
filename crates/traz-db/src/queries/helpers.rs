@@ -77,6 +77,13 @@ pub(crate) fn row_to_event(row: &libsql::Row) -> Result<Event> {
     Ok(event)
 }
 
+/// When an event happened. Text that is no time counts as now.
+pub(crate) fn read_time(text: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|_| chrono::Utc::now())
+}
+
 fn raw_row_to_event(row: &libsql::Row) -> Result<Event> {
     let id: Option<i64> = row.get(0)?;
     let uuid: String = row.get::<Option<String>>(1)?.unwrap_or_default();
@@ -112,10 +119,7 @@ fn raw_row_to_event(row: &libsql::Row) -> Result<Event> {
 
     let agent_id: Option<String> = row.get(14)?;
 
-    let timestamp_str: String = row.get(15)?;
-    let timestamp = chrono::DateTime::parse_from_rfc3339(&timestamp_str)
-        .map(|dt| dt.with_timezone(&chrono::Utc))
-        .unwrap_or_else(|_| chrono::Utc::now());
+    let timestamp = read_time(&row.get::<String>(15)?);
 
     let created_at_str: Option<String> = row.get(16)?;
     let created_at = created_at_str.and_then(|s| {

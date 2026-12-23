@@ -395,7 +395,8 @@ async fn list_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         KeyCode::Char('q') => return Ok(true),
         KeyCode::Esc if !page.query.is_empty() => page.search(String::clear),
         KeyCode::Esc => return Ok(app.leave_page()),
-        KeyCode::Tab | KeyCode::BackTab => app.mode = AppMode::List,
+        KeyCode::Tab => app.turn_page(1).await,
+        KeyCode::BackTab => app.turn_page(-1).await,
         KeyCode::Up | KeyCode::Char('k') => page.select(at.saturating_sub(1)),
         KeyCode::Down | KeyCode::Char('j') => page.select(at + 1),
         KeyCode::PageUp => page.select(at.saturating_sub(LIST_PAGE)),
@@ -440,7 +441,8 @@ async fn read_key(app: &mut App, key: KeyEvent) -> Result<bool> {
             page.focus = Focus::List;
             page.scroll = 0;
         }
-        KeyCode::Tab | KeyCode::BackTab => app.mode = AppMode::List,
+        KeyCode::Tab => app.turn_page(1).await,
+        KeyCode::BackTab => app.turn_page(-1).await,
         KeyCode::Up | KeyCode::Char('k') => page.scroll = page.scroll.saturating_sub(1),
         KeyCode::Down | KeyCode::Char('j') => page.scroll = page.scroll.saturating_add(1),
         KeyCode::PageUp => page.scroll = page.scroll.saturating_sub(screen),
@@ -1067,7 +1069,7 @@ pub(crate) mod tests {
         page.type_keys("\u{1b}").await;
         assert_eq!(page.notes.focus, Focus::List);
         // Started on the notes page, Esc in the timeline goes back to it.
-        page.press(KeyCode::Tab).await;
+        page.press(KeyCode::BackTab).await;
         assert_eq!(page.mode, AppMode::List);
         page.type_keys("\u{1b}").await;
         assert_eq!(page.mode, AppMode::Notes);

@@ -274,6 +274,7 @@ The TUI provides:
 - Interactive filtering by AI tool, event type, or timestamp.
 - Detailed inspection of specific debug logs or diffs associated with an event.
 - Internal notes with a simple editor, on a page of their own (from v0.1.2; press `Tab`, or run `traz notes`).
+- Cuby's room, which shows what your project did: a book for every decision, a firefly for every fixed bug, and Cuby typing along while Claude Code works (from v0.1.2; press `Tab` twice, or run `traz cuby play`).
 
 ## Agent Integration (MCP)
 

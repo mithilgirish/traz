@@ -15,6 +15,7 @@ use traz_db::{NOTE_TRASH_DAYS, note_time_left};
 use crate::app::App;
 use crate::editor::{Editor, Row, clip, columns, list_item, wrap};
 use crate::notes::{Focus, NotesPage, VIEWS, who};
+use crate::pixels::{CUBY, Eyes, Picture, Pose, cuby};
 use crate::timeline::agent_color;
 use crate::ui::Theme;
 
@@ -36,7 +37,7 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
     let page = &app.notes;
     let on_sheet = matches!(page.focus, Focus::Read | Focus::Write);
     if page.all.is_empty() && !on_sheet {
-        draw_welcome(f, theme, area);
+        draw_welcome(f, app, theme, area);
     } else if page.single || (on_sheet && area.width < SPLIT_WIDTH) {
         draw_sheet(f, app, theme, area);
     } else if area.width < SPLIT_WIDTH {
@@ -366,7 +367,7 @@ fn nothing_listed<'a>(page: &NotesPage, theme: &Theme) -> Vec<Line<'a>> {
 }
 
 /// Before the first note: what notes are for, and how to write one.
-fn draw_welcome(f: &mut Frame, theme: &Theme, area: Rect) {
+fn draw_welcome(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let heading = Style::default()
         .fg(theme.text_main)
         .add_modifier(Modifier::BOLD);
@@ -392,9 +393,12 @@ fn draw_welcome(f: &mut Frame, theme: &Theme, area: Rect) {
         way("traz note \"an idea\"", "write one from the command line"),
         way("\"save this as a note\"", "say this to your AI agent"),
     ];
-    let cuby = crate::cuby_tui::cuby_art("happy", theme);
-    if usize::from(area.height) >= lines.len() + cuby.len() + 2 {
-        lines.splice(0..0, cuby.into_iter().chain([Line::raw("")]));
+    let (columns, rows) = (CUBY.0 as u16, CUBY.1 as u16 / 2);
+    let fits = area.height >= lines.len() as u16 + rows + 3;
+    let shows_cuby = app.settings.cuby && fits;
+    if shows_cuby {
+        let place = vec![Line::raw(""); usize::from(rows) + 1];
+        lines.splice(0..0, place);
     }
 
     let width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
@@ -411,6 +415,17 @@ fn draw_welcome(f: &mut Frame, theme: &Theme, area: Rect) {
     ])
     .areas(middle);
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), block);
+    if shows_cuby {
+        let mut picture = Picture::new(CUBY.0, CUBY.1, theme.bg_dark);
+        let pose = Pose {
+            eyes: Eyes::Happy,
+            ..Pose::default()
+        };
+        let color = app.room.pet.color_on(theme.bg_dark);
+        cuby(&mut picture, 0, 0, color, pose);
+        let place = Rect::new(block.x, block.y, columns.min(block.width), rows);
+        picture.draw(f.buffer_mut(), place, 0, 0);
+    }
 }
 
 // ── The sheet ───────────────────────────────────────────────────────
@@ -775,7 +790,12 @@ mod tests {
             let welcome = text(&mut page, width, height);
             assert!(welcome.contains("n "), "{welcome}");
             assert!(welcome.contains("traz note"), "{welcome}");
+            assert!(welcome.contains('▀'), "Cuby is there:\n{welcome}");
         }
+        // Not without room for all of it, and not if it is off.
+        assert!(!text(&mut page, 80, 16).contains('▀'));
+        page.settings.cuby = false;
+        assert!(!text(&mut page, 120, 30).contains('▀'));
         let mut page = Page::with(&["a"]).await;
         page.type_keys("/xyz").await;
         assert!(text(&mut page, 120, 30).contains("xyz"));

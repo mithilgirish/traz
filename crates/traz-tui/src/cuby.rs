@@ -75,6 +75,10 @@ pub fn mood(app: &App) -> Mood {
             let notes = &app.notes;
             notes.draft.is_none() && !notes.query.is_empty() && notes.listed(notes.view).is_empty()
         }
+        AppMode::Cuby => {
+            let answer = app.room.answer.as_ref();
+            answer.is_some_and(|answer| answer.events.is_empty())
+        }
         _ => !app.search_query.is_empty() && app.events.is_empty(),
     };
     if app.watch.stopped.is_some() {
@@ -85,16 +89,21 @@ pub fn mood(app: &App) -> Mood {
         Mood::Dizzy
     } else if app.news().is_some() || app.notes.any_fresh() {
         Mood::Happy
-    } else if last_saved(app).is_some_and(|at| Utc::now() - at > TIRED_AFTER) {
+    } else if is_tired(app) {
         Mood::Asleep
     } else {
         Mood::Fine
     }
 }
 
+/// Whether nothing was saved for a while.
+pub fn is_tired(app: &App) -> bool {
+    last_saved(app).is_some_and(|at| Utc::now() - at > TIRED_AFTER)
+}
+
 /// When the last event was saved, or happened: an event that is written later
 /// than it happened is new, too.
-fn last_saved(app: &App) -> Option<DateTime<Utc>> {
+pub fn last_saved(app: &App) -> Option<DateTime<Utc>> {
     let times = |e: &Event| e.created_at.map_or(e.timestamp, |at| at.max(e.timestamp));
     app.all_events.iter().map(times).max()
 }
@@ -115,13 +124,18 @@ pub fn logo(app: &App, theme: &Theme) -> (Vec<Span<'static>>, Color) {
     }
     let mood = mood(app);
     let color = mood.color(theme);
+    let eyes = match page_below(app) {
+        // The one in the room and this one are the same.
+        AppMode::Cuby => crate::room::eyes(app).text(),
+        _ => mood.eyes(),
+    };
     let face = Style::default()
         .bg(theme.bg_dark)
         .fg(theme.text_main)
         .add_modifier(Modifier::BOLD);
     let logo = vec![
         Span::styled(" ", Style::default().bg(color)),
-        Span::styled(format!(" {} ", mood.eyes()), face),
+        Span::styled(format!(" {eyes} "), face),
         name(color),
     ];
     (logo, color)
@@ -135,10 +149,13 @@ pub struct Sentence {
     pub is_good: bool,
 }
 
-/// What Cuby has to say. Without Cuby, new events are only counted.
+/// What Cuby has to say in the header. Without Cuby, new events are only
+/// counted.
 pub fn sentence(app: &App) -> Sentence {
     let news = app.news();
     let forms = match (app.watch.stopped, news) {
+        // It says everything there.
+        _ if page_below(app) == AppMode::Cuby => Vec::new(),
         _ if !app.settings.cuby => {
             let count = news.map(|news| format!("+{} new", news.count));
             return Sentence {
@@ -156,7 +173,8 @@ pub fn sentence(app: &App) -> Sentence {
     }
 }
 
-fn complaint(stopped: Stopped) -> Vec<String> {
+/// What is wrong, in a few lengths, and the command that helps.
+pub fn complaint(stopped: Stopped) -> Vec<String> {
     let (long, short, command) = match stopped {
         Stopped::Commits => (
             "I can't see your commits.",
@@ -175,7 +193,7 @@ fn complaint(stopped: Stopped) -> Vec<String> {
         ),
         Stopped::ClaudeCode => (
             "I can't see everything Claude Code does.",
-            "I can't see it all.",
+            "I miss things.",
             "traz setup claude",
         ),
     };
@@ -190,7 +208,7 @@ fn complaint(stopped: Stopped) -> Vec<String> {
 pub struct News {
     pub count: usize,
     /// The sentence about them, in a few lengths.
-    says: Vec<String>,
+    pub says: Vec<String>,
     since: Instant,
 }
 
@@ -285,7 +303,7 @@ impl Watch {
 /// See whether traz still records. git takes a moment, so it runs apart from
 /// the screen and the keys, and does not hold up quitting.
 pub async fn watch(app: &mut App) {
-    if !app.settings.cuby || app.notes.single {
+    if !app.pages().contains(&AppMode::Cuby) || app.notes.single {
         app.watch.stopped = None;
         return;
     }
@@ -465,6 +483,14 @@ mod tests {
         watch(&mut app).await;
         assert_eq!(app.watch.stopped, None);
         assert!(app.watch.looking.is_none());
+        // Unless somebody asked for its room.
+        app.home = AppMode::Cuby;
+        git_hooks_are_gone(dir.path());
+        assert_eq!(look(&mut app).await, Some(Stopped::Commits));
+    }
+
+    fn git_hooks_are_gone(project: &Path) {
+        std::fs::remove_file(project.join(".git/hooks/post-commit")).unwrap();
     }
 
     #[tokio::test]

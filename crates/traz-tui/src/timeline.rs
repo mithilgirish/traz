@@ -450,6 +450,16 @@ fn draw_empty(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 Span::styled(" clears the search.", muted),
             ]),
         ]
+    } else if app.only.is_some() {
+        // The last one was deleted.
+        vec![
+            Line::styled("Nothing is left here", heading),
+            Line::raw(""),
+            Line::from(vec![
+                Span::styled("Esc", key),
+                Span::styled(" goes back to Cuby.", muted),
+            ]),
+        ]
     } else {
         let command = |cmd: &'static str, what: &'static str| {
             Line::from(vec![
