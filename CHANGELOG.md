@@ -16,10 +16,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **Safety copies**: every day, a copy of each project's memory goes to your user data folder, because `git clean -xdf` or deleting the folder removes `.traz/` together with its backups. If a project's memory is missing, traz says so, and `traz init` offers to bring it back. `traz backup --list`, `traz restore` and `traz doctor` include the copies. `safety_copies` in `config.toml` sets how many days to keep (default 3, `0` turns them off), and `TRAZ_SAFETY_DIR` where they go (#77).
 - MCP: `traz_rollback`, `traz_rollup` and `traz_compress` accept `dry_run: true`, which lists the events they would delete and deletes nothing. Deleting more than 20 events needs `confirm: true`; without it the call is refused and says what it would delete. `confirm_above` in `config.toml` changes the limit (#38).
 - MCP: `traz_search` accepts `limit`, `format` (`markdown`, `dense` or `toon`) and `max_tokens` (#12).
+- `traz_diff` over MCP and `traz diff <id> <file>` return the change of one file or folder. `traz_diff` also accepts `max_tokens` (#78).
 - `traz context`, `traz recent --dense`, the REST `/context` route and the MCP tools `traz_recent`, `traz_context` and `traz_recap` (`dense` or `toon`) show each event's ID, which `traz show` and `traz_show` take (#12).
 
 ### Changed
 - MCP: `traz_search` returns the 10 best matches in about 2,000 tokens at most, with long summaries shortened. It used to return up to 100 with their whole summaries, which could fill an agent's context. Pass `limit` and `max_tokens` for more, or an event's ID to `traz_show` for all of it (#12).
+- MCP: `traz_show` leaves out a code change of more than 1,000 tokens and shows how many lines changed in each file instead. `traz_diff` returns 8,000 tokens at most and names the files that it left out. A large commit used to return everything, up to 53,000 tokens in traz's own history (#78).
+- `traz show` prints the changed lines of each file (#78).
 - `traz delete`, `undo`, `rewind`, `rollback`, `rollup` and `compress` list the events they will delete and ask first. `--yes` skips the question. **Scripts, and AI agents that run these commands, must now pass `--yes`**: without a terminal and without `--yes`, nothing is deleted and the command fails (#38).
 - `traz_compress` and `traz_delete` refuse arguments they do not know, as `traz_rollback` and `traz_rollup` already did, so a misspelled `dryRun` cannot delete anything (#38).
 
@@ -27,6 +30,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - TUI: a search result that was older than the events loaded in the list could not be opened, and `Esc` quit traz instead of clearing a search kept with `Enter` (#76).
 - TUI on Windows: pasted text was read as keys, so a paste into the timeline could run commands such as deleting an event. It now goes only where text is typed, and is ignored elsewhere. Characters typed with AltGr, such as `@` on many keyboards, were ignored in the compress summary (#76).
 - TUI: event details, settings and dialogs had white text in the light theme, too pale to read (#76).
+- File names with letters outside of ASCII, such as `café.txt`, were recorded as `"caf\303\251.txt"`, and a new file with such a name was missing from the diff of a Claude Code turn (#78).
+- Patches are recorded in the same format whatever git's `diff.external`, `diff.noprefix` and `diff.mnemonicPrefix` settings are. With `diff.external`, some events had the output of that program instead of a patch (#78).
 - `max_tokens` (`--budget` on the CLI) now counts the whole list of events, including the notice that some were left out. The notice says how many, and `toon` output, which used to drop events silently, has it too (#12).
 - A line break in a stored title, summary, file name or tag could make one event look like several in markdown and `dense` output, and `dense` output swapped the tool and the event type when the budget was small (#12).
 - A `config.toml` that sets only some settings was ignored: it needed `db_path` and `api_port`. Settings left out now keep their defaults (#38).

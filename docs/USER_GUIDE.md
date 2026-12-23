@@ -112,6 +112,7 @@ traz recap                  # the last 24 hours
 traz recap --hours 72
 traz show 42                # everything about event 42
 traz diff 42                # the patch recorded with event 42
+traz diff 42 auth.rs        # from v0.1.2: only one file or folder of it
 traz stats                  # event counts by tool
 ```
 

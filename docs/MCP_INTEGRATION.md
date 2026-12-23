@@ -20,8 +20,8 @@ When a tool connects, traz sends it short instructions: read the latest events a
 | `traz_recap` | What happened in the last N hours |
 | `traz_context` | A summary of recent work, or only what relates to a `query` |
 | `traz_search` | Events matching words, and by meaning when embeddings are on |
-| `traz_show` | Everything about one event |
-| `traz_diff` | The patch recorded with one event |
+| `traz_show` | Everything about one event, except a long patch |
+| `traz_diff` | The patch recorded with one event, or its part for one file |
 | `traz_stats` | Event counts by tool |
 | `traz_add` | Record a fix, decision or refactor |
 | `traz_checkpoint` | Save where a session got to, so a new chat can pick it up |
@@ -40,6 +40,12 @@ From v0.1.2, `traz_search` takes `limit`, `format` and `max_tokens` too. Without
 
 ```json
 { "name": "traz_search", "arguments": { "query": "token refresh", "limit": 5, "format": "dense", "max_tokens": 500 } }
+```
+
+From v0.1.2, `traz_show` and `traz_diff` keep a large commit from filling the agent's context. `traz_show` returns the event with the changed lines of each file (`src/auth.rs +12 -3`), and includes the code change only if it has 1,000 tokens or fewer. `traz_diff` returns the change in 8,000 tokens at most, or in `max_tokens`: as many files as fit, then the names and sizes of the others. Of a commit with more than 200 KB of changes only the start is recorded, and `traz_show` says so. `file` asks for one of the files, or for a folder. The end of a path is enough:
+
+```json
+{ "name": "traz_diff", "arguments": { "id": 142, "file": "auth.rs" } }
 ```
 
 Token counts are estimates (3.5 bytes per token), so treat a budget as approximate.

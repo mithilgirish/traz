@@ -36,7 +36,7 @@ Use this to figure out which tool applies to the moment you're in:
 | About to do something risky or hard to reverse | `traz_checkpoint` |
 | Just finished meaningful work | `traz_add` |
 | Found a relevant past event and need full detail | `traz_show` |
-| Need to see the actual code change behind a past event | `traz_diff` |
+| Need to see the actual code change behind a past event | `traz_diff`, with `file` if you know which one |
 | User points to an internal note ("look at n3") or asks what is noted | `traz_notes` |
 | User asks you to note something down or to change a note, or you finished what a note asks | `traz_save_note` |
 | Memory layer behaving oddly, or want a sanity check | `traz_stats` |
@@ -55,8 +55,8 @@ All tools except `traz_add`, `traz_checkpoint` and `traz_save_note` are read-onl
 | `traz_context` | Synthesized high-level summary of architecture and key decisions. | Before touching core logic or unfamiliar areas. |
 | `traz_checkpoint` | Marks a stable restore point/checkpoint. Requires `summary` summarizing current achievements and next steps so you can restart chat cleanly. | Before a major refactor or risky operation. |
 | `traz_add` | Records a new event. You MUST call this after completing significant work. Requires `tool` (your AI tool name), `type` (event category), and `title` (short description). Optionally accepts `summary`, `files` (array), and `diff`. | After completing significant work. |
-| `traz_show` | Full detail of a single event by ID. | After locating an event via `traz_search` or `traz_recent`. |
-| `traz_diff` | Git diff associated with a past event. | Reviewing how a past bug was actually fixed in code. |
+| `traz_show` | Full detail of a single event by ID, and how many lines changed in each file. A long code change is left out. | After locating an event via `traz_search` or `traz_recent`. |
+| `traz_diff` | The code change of a past event. `file` returns only one file or folder. A change over `max_tokens` (default 8000) is shortened, and the answer names the files left out. | Reviewing how a past bug was actually fixed in code. |
 | `traz_stats` | Database statistics: event count, date range, type breakdown. | Diagnosing the health of the memory layer. |
 | `traz_notes` | Lists the user's internal notes, one line each, or shows a whole note by its `id`, such as `n3`. `query` and `state` (`open`, `done`, `all`) narrow the list. | When the user points to a note or asks about their notes. |
 | `traz_save_note` | Writes an internal note (`title`, `text`, `pinned`), or changes the one with this `id`: `append` adds to its text, `text` replaces it, `done` ticks it off. | Only when the user asks for it, or to tick off a note you did for the user. |

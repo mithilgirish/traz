@@ -1,4 +1,5 @@
 pub mod config;
+pub mod diff;
 pub mod errors;
 pub mod event;
 pub mod note;

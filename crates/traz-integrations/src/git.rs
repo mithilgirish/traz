@@ -13,10 +13,27 @@ pub const MAX_RANGE_COMMITS: usize = 200;
 /// Most files stored with one event (the database's limit).
 const MAX_EVENT_FILES: usize = 100;
 
+/// Git, set to write file names as they are, not as `"caf\303\251.txt"`.
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.quotepath=off"]);
+    cmd
+}
+
+/// Options of `git diff` and `git show` for a patch that looks the same with
+/// anybody's settings: diff.noprefix leaves out the `a/`, diff.external calls
+/// another program.
+const PATCH: [&str; 4] = [
+    "--no-color",
+    "--no-ext-diff",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
+
 /// Run git with `args` in `dir` (the current directory if `None`) and
 /// return its stdout.
 fn git_in(dir: Option<&Path>, args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
@@ -109,13 +126,15 @@ pub fn capture_commit_in(dir: Option<&Path>, rev: &str) -> Result<Event> {
     let changes = |extra: &[&str]| -> Result<String> {
         match (&first_parent, is_merge) {
             (Some(parent), true) => {
-                let mut args = vec!["diff", "--no-color"];
+                let mut args = vec!["diff"];
+                args.extend(PATCH);
                 args.extend_from_slice(extra);
                 args.extend([parent.as_str(), full.as_str()]);
                 git(&args)
             }
             _ => {
-                let mut args = vec!["show", "--format=", "--no-color"];
+                let mut args = vec!["show", "--format="];
+                args.extend(PATCH);
                 args.extend_from_slice(extra);
                 args.push(&full);
                 git(&args)
@@ -227,7 +246,9 @@ pub fn diff_of_files(root: &Path, files: &[String]) -> Option<String> {
     if files.is_empty() {
         return None;
     }
-    let mut args = vec!["diff", "HEAD", "--no-color", "--"];
+    let mut args = vec!["diff", "HEAD"];
+    args.extend(PATCH);
+    args.push("--");
     args.extend(files.iter().map(String::as_str));
     let mut diff = git_in(Some(root), &args).unwrap_or_default();
 
@@ -239,8 +260,10 @@ pub fn diff_of_files(root: &Path, files: &[String]) -> Option<String> {
         }
         // `git diff --no-index` exits 1 when the files differ, so read its
         // output directly instead of through `git_in`.
-        if let Ok(out) = Command::new("git")
-            .args(["diff", "--no-color", "--no-index", "--", "/dev/null", file])
+        if let Ok(out) = git_command()
+            .args(["diff", "--no-index"])
+            .args(PATCH)
+            .args(["--", "/dev/null", file])
             .current_dir(root)
             .output()
         {
@@ -273,15 +296,17 @@ pub fn uncommitted_files() -> Result<Vec<String>> {
 
 /// Get uncommitted changes (staged and unstaged) in the repository as a diff patch.
 pub fn get_uncommitted_diff() -> Result<Option<String>> {
-    let output = Command::new("git")
-        .args(["diff", "HEAD", "--no-color"])
+    let output = git_command()
+        .args(["diff", "HEAD"])
+        .args(PATCH)
         .output()
         .context("Failed to run git diff")?;
 
     if !output.status.success() {
         // Head might not exist yet if completely empty repo
-        let init_output = Command::new("git")
-            .args(["diff", "--no-color"])
+        let init_output = git_command()
+            .arg("diff")
+            .args(PATCH)
             .output()
             .context("Failed to run git diff fallback")?;
         if init_output.status.success() {
@@ -1240,6 +1265,61 @@ mod tests {
             .to_string();
         assert!(err.contains("incomplete traz section"), "{err}");
         assert_eq!(fs::read_to_string(&hook).unwrap(), broken, "left as it was");
+    }
+
+    /// Git writes them as `"caf\303\251.txt"` unless told otherwise.
+    #[test]
+    fn file_names_in_any_language_are_recorded_as_they_are() {
+        let dir = repo();
+        commit(&dir.0, "café.txt", "one\n", "first");
+        let event = capture_commit_in(Some(&dir.0), "HEAD").unwrap();
+        assert_eq!(event.files.as_deref(), Some(&["café.txt".to_string()][..]));
+        assert!(event.diff.unwrap().contains("+++ b/café.txt"));
+
+        // A changed file, and a new one that git does not know yet.
+        fs::write(dir.0.join("café.txt"), "two\n").unwrap();
+        fs::write(dir.0.join("日本語.txt"), "three\n").unwrap();
+        let files = ["café.txt", "日本語.txt"].map(String::from);
+        let diff = diff_of_files(&dir.0, &files).unwrap();
+        assert!(
+            diff.contains("+++ b/café.txt") && diff.contains("+two"),
+            "{diff}"
+        );
+        assert!(
+            diff.contains("+++ b/日本語.txt") && diff.contains("+three"),
+            "{diff}"
+        );
+    }
+
+    /// A patch has to name its files the same way for everybody: secrets files
+    /// are left out by their name.
+    #[test]
+    fn settings_of_git_do_not_change_a_patch() {
+        for setting in ["diff.noprefix", "diff.mnemonicPrefix", "diff.external"] {
+            let dir = repo();
+            run_git(&dir.0, &["config", setting, "true"]);
+            fs::create_dir(dir.0.join("c")).unwrap();
+            fs::write(dir.0.join(".env"), "SESSION=abcdef\n").unwrap();
+            commit(&dir.0, "c/main.c", "one\n", "first");
+            fs::write(dir.0.join("c/main.c"), "two\n").unwrap();
+            fs::write(dir.0.join("c/new.c"), "three\n").unwrap();
+            let files = ["c/main.c", "c/new.c"].map(String::from);
+            let turn = diff_of_files(&dir.0, &files).unwrap();
+            let mut commit = capture_commit_in(Some(&dir.0), "HEAD").unwrap();
+            traz_core::redact::sanitize_event(&mut commit);
+            let commit = commit.diff.unwrap();
+            let paths = |patch: &str| {
+                let files = traz_core::diff::split(patch);
+                files.iter().map(|f| f.to_string()).collect::<Vec<_>>()
+            };
+            assert_eq!(paths(&turn), ["c/main.c +1 -1", "c/new.c +1 -0"], "{turn}");
+            assert_eq!(paths(&commit)[1], "c/main.c +1 -0", "{setting}: {commit}");
+            for patch in [&turn, &commit] {
+                let line = "diff --git a/c/main.c b/c/main.c\n";
+                assert!(patch.contains(line), "{setting}: {patch}");
+            }
+            assert!(!commit.contains("abcdef"), "{setting}: {commit}");
+        }
     }
 
     #[test]

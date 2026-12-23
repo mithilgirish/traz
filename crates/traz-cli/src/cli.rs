@@ -434,6 +434,9 @@ pub enum Commands {
     Diff {
         /// Event ID to view the diff for
         id: i64,
+
+        /// Only this file or folder. The end of a path is enough: main.rs
+        file: Option<String>,
     },
 
     /// Generate a context summary for AI agents (markdown)

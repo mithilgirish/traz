@@ -13,8 +13,8 @@ use clap::Parser;
 use cli::{Cli, Commands, Shown};
 use confirm::Confirmation;
 use display::{
-    print_context, print_empty, print_event_detail, print_events, print_events_json, print_header,
-    print_success, print_warning,
+    print_context, print_diff, print_empty, print_event_detail, print_events, print_events_json,
+    print_header, print_success, print_warning,
 };
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -672,31 +672,34 @@ async fn run_command(
             }
         },
 
-        Commands::Diff { id } => {
-            match db.get_event(id).await? {
-                Some(event) => {
-                    if let Some(diff) = event.diff {
-                        let use_color = display::use_color();
-
-                        for line in diff.lines() {
-                            if use_color && line.starts_with('+') && !line.starts_with("+++") {
-                                println!("\x1b[32m{}\x1b[0m", line); // green
-                            } else if use_color && line.starts_with('-') && !line.starts_with("---")
-                            {
-                                println!("\x1b[31m{}\x1b[0m", line); // red
-                            } else if use_color && line.starts_with("@@") {
-                                println!("\x1b[36m{}\x1b[0m", line); // cyan
-                            } else {
-                                println!("{}", line);
-                            }
-                        }
-                    } else {
-                        print_empty(&format!("Event #{} has no associated code diff.", id));
-                    }
-                }
-                None => {
-                    print_empty(&format!("Event #{} not found.", id));
-                }
+        Commands::Diff { id, file } => {
+            let Some(event) = db.get_event(id).await? else {
+                print_empty(&format!("Event #{} not found.", id));
+                return Ok(());
+            };
+            let Some(diff) = event.diff else {
+                print_empty(&format!("Event #{} has no associated code diff.", id));
+                return Ok(());
+            };
+            let Some(file) = file else {
+                print_diff(&diff);
+                return Ok(());
+            };
+            let files = traz_core::diff::split(&diff);
+            let found = traz_core::diff::matching(&files, &file);
+            if found.is_empty() {
+                let names: Vec<String> = files.iter().map(|f| format!("  {f}")).collect();
+                let cut = match traz_core::diff::is_cut(&diff) {
+                    true => " Only its start was recorded.",
+                    false => "",
+                };
+                anyhow::bail!(
+                    "The change of event #{id} has no file {file}.{cut} It has:\n{}",
+                    names.join("\n")
+                );
+            }
+            for part in found {
+                print_diff(part.patch);
             }
         }
 

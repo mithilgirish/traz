@@ -30,6 +30,11 @@ impl<'a> Arguments<'a> {
         let known = schema["properties"].as_object();
         for (argument, value) in arguments.0.into_iter().flatten() {
             let Some(property) = known.and_then(|k| k.get(argument)) else {
+                // The server's instructions ask for format='dense' without
+                // saying which tools have more than one format.
+                if argument == "format" {
+                    continue;
+                }
                 let argument = shown(&Value::from(argument.as_str()));
                 let known: Vec<&str> = known.into_iter().flatten().map(|(n, _)| &**n).collect();
                 match known.as_slice() {
@@ -71,6 +76,11 @@ impl<'a> Arguments<'a> {
         }
     }
 
+    /// An `integer` argument.
+    pub(crate) fn number(&self, name: &str) -> Option<i64> {
+        self.get(name)?.as_i64()
+    }
+
     /// A `boolean` argument.
     pub(crate) fn flag(&self, name: &str) -> Option<bool> {
         self.get(name)?.as_bool()
@@ -87,7 +97,14 @@ fn mismatch(property: &Value, value: &Value) -> Option<String> {
         // A number can only mean its digits, as in `"id": 3`.
         "string" => (value.is_string() || value.is_number(), "text"),
         "boolean" => (value.is_boolean(), "true or false"),
-        "integer" => (value.is_i64() || value.is_u64(), "a whole number"),
+        "integer" => {
+            let least = property["minimum"].as_i64();
+            let fits = value.as_i64().is_some_and(|n| least.is_none_or(|l| n >= l));
+            return (!fits).then(|| match least {
+                Some(least) => format!("a whole number from {least} up"),
+                None => "a whole number".to_owned(),
+            });
+        }
         "number" => (value.is_number(), "a number"),
         "array" => (value.is_array(), "a list"),
         "object" => (value.is_object(), "an object"),
@@ -141,11 +158,15 @@ mod tests {
         let args = Arguments::check(&tool(), &params).unwrap();
         assert_eq!(args.text("id").as_deref(), Some("n3"));
         assert_eq!(args.flag("done"), Some(true));
+        assert_eq!(args.number("days"), Some(3));
         // A number is read as text, and null means that it was not given.
         let params = json!({ "arguments": { "id": 3, "done": null } });
         let args = Arguments::check(&tool(), &params).unwrap();
         assert_eq!(args.text("id").as_deref(), Some("3"));
         assert_eq!(args.flag("done"), None);
+        // Agents send this one to every tool.
+        let params = json!({ "arguments": { "id": "n3", "format": "dense" } });
+        assert!(Arguments::check(&tool(), &params).is_ok());
     }
 
     #[test]

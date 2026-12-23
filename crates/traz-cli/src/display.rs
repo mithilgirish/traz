@@ -196,6 +196,8 @@ pub fn print_event_detail(event: &Event) {
     let icon = type_icon(&event.event_type);
     let rel = relative_time(&event.timestamp);
     let ts = event.timestamp.format("%Y-%m-%d %H:%M:%S UTC");
+    let parts = event.diff.as_deref().map(traz_core::diff::split);
+    let parts = parts.unwrap_or_default();
 
     println!();
     println!("  {CYAN}◆{RESET}  {BOLD}{icon} {}{RESET}", event.title);
@@ -251,7 +253,17 @@ pub fn print_event_detail(event: &Event) {
             } else {
                 "  │    ├── "
             };
-            println!("{}{BLUE}{}{RESET}", guide, f);
+            let path = traz_core::diff::unquoted(f);
+            let lines = match parts.iter().find(|part| part.path == path) {
+                Some(part) if part.added + part.removed > 0 => {
+                    format!(
+                        " {GREEN}+{}{RESET} {MAGENTA}-{}{RESET}",
+                        part.added, part.removed
+                    )
+                }
+                _ => String::new(),
+            };
+            println!("{guide}{BLUE}{f}{RESET}{lines}");
         }
     }
 
@@ -266,12 +278,17 @@ pub fn print_event_detail(event: &Event) {
         println!("  {DIM}├──{RESET} {DIM}Tags:{RESET}     {YELLOW}{tag_str}{RESET}");
     }
 
-    if let Some(ref diff) = event.diff {
-        let line_count = diff.lines().count();
+    if let Some(diff) = &event.diff {
+        let added: usize = parts.iter().map(|part| part.added).sum();
+        let removed: usize = parts.iter().map(|part| part.removed).sum();
+        let cut = match traz_core::diff::is_cut(diff) {
+            true => "and more, only the start was recorded ",
+            false => "",
+        };
         println!(
-            "  {DIM}├──{RESET} {DIM}Diff:{RESET}     {GREEN}+{} lines{RESET} {DIM}(use `traz diff {}` to view){RESET}",
-            line_count,
-            event.id.unwrap_or(0)
+            "  {DIM}├──{RESET} {DIM}Diff:{RESET}     {GREEN}+{added}{RESET} {MAGENTA}-{removed}{RESET} \
+             {cut}{DIM}(use `traz diff {id}` to view, `traz diff {id} <file>` for one file){RESET}",
+            id = event.id.unwrap_or(0)
         );
     }
 
@@ -286,6 +303,24 @@ pub fn print_event_detail(event: &Event) {
         println!("  {DIM}└──{RESET} {DIM}Metadata: (none){RESET}");
     }
     println!();
+}
+
+/// Print a patch, coloured on a terminal.
+pub fn print_diff(diff: &str) {
+    let color = use_color();
+    for line in diff.lines() {
+        let code = match line.as_bytes() {
+            _ if !color => None,
+            [b'+', rest @ ..] if !rest.starts_with(b"++") => Some(32), // green
+            [b'-', rest @ ..] if !rest.starts_with(b"--") => Some(31), // red
+            [b'@', b'@', ..] => Some(36),                              // cyan
+            _ => None,
+        };
+        match code {
+            Some(code) => println!("\x1b[{code}m{line}\x1b[0m"),
+            None => println!("{line}"),
+        }
+    }
 }
 
 /// Print context summary with ANSI coloring
