@@ -179,7 +179,7 @@ mod tests {
             .search_events(
                 "Auth",
                 &crate::queries::read::SearchFilters {
-                    tool: Some("cursor"),
+                    tools: vec!["cursor"],
                     ..Default::default()
                 },
                 10,
@@ -188,6 +188,45 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].tool, "cursor");
+    }
+
+    /// The filters and the limit are numbered parameters of one statement.
+    #[tokio::test]
+    async fn search_filters_take_several_names_each() {
+        let db = test_db().await;
+        for (tool, kind, branch) in [
+            ("cursor", "bug_fix", "main"),
+            ("cursor", "bugfix", "dev"),
+            ("claude", "bugfix", "main"),
+            ("claude", "bugfix", "old"),
+            ("cursor", "feature", "main"),
+            ("git", "bug_fix", "main"),
+        ] {
+            let title = format!("Auth {tool} {kind} {branch}");
+            let event = sample_event(tool, kind, &title).with_branch(Some(branch.to_owned()));
+            db.insert_event(&event).await.unwrap();
+        }
+        let filters = crate::queries::read::SearchFilters {
+            tools: vec!["cursor", "claude"],
+            event_types: vec!["bugfix", "bug_fix"],
+            since: Some(chrono::Utc::now() - chrono::Duration::days(1)),
+            branch_names: Some(vec!["main", "dev"]),
+            tag: None,
+        };
+        // Without words to search for, the newest events that pass the filters.
+        for query in ["auth", ""] {
+            let found = db.search_events(query, &filters, 10).await.unwrap();
+            let mut titles: Vec<_> = found.iter().map(|e| e.title.as_str()).collect();
+            titles.sort_unstable();
+            let expected = [
+                "Auth claude bugfix main",
+                "Auth cursor bug_fix main",
+                "Auth cursor bugfix dev",
+            ];
+            assert_eq!(titles, expected, "{query:?}");
+            let found = db.search_events(query, &filters, 2).await.unwrap();
+            assert_eq!(found.len(), 2, "{query:?}");
+        }
     }
 
     #[tokio::test]

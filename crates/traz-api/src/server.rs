@@ -318,8 +318,8 @@ async fn search_events(
     let event_type_filter = filter.event_type;
 
     let filters = traz_db::SearchFilters {
-        tool: tool_filter.as_deref(),
-        event_type: event_type_filter.as_deref(),
+        tools: tool_filter.as_deref().into_iter().collect(),
+        event_types: event_type_filter.as_deref().into_iter().collect(),
         since: filter.since,
         ..Default::default()
     };

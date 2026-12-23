@@ -6,7 +6,7 @@ use traz_core::Event;
 use traz_core::note::parse_note_id;
 use traz_db::Db;
 
-use crate::arguments::Arguments;
+use crate::arguments::{self, Arguments, nothing_changed};
 use crate::session::McpSession;
 use crate::{notes, search, show};
 
@@ -550,17 +550,28 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
     };
     // The user says "look at n3" about an internal note.
     if name == "traz_show"
-        && let Some(id) = params["arguments"]["id"].as_str()
+        && let Some(given) = arguments::given(params)
+        && let Some(id) = given["id"].as_str()
         && id.trim_start().starts_with(['n', 'N'])
         && let Some(id) = parse_note_id(id)
     {
         return answer(notes::show(db, id, session).await);
     }
-    let args = &match Arguments::check(tool, params) {
+    let args = match Arguments::check(tool, params) {
         Ok(args) => args,
         Err(e) => return tool_err(&format!("{e}{}", nothing_changed(name))),
     };
+    let mut reply = call_tool(db, name, &args, session).await;
+    // First, because a filter that was ignored changes what the answer means.
+    if let Some(ignored) = args.ignored()
+        && let Some(Value::String(text)) = reply.pointer_mut("/content/0/text")
+    {
+        text.insert_str(0, &format!("Ignored: {ignored}\n\n"));
+    }
+    reply
+}
 
+async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) -> Value {
     match name {
         "traz_recent" => {
             let limit = args.number("limit").unwrap_or(10).clamp(1, 100) as u32;
@@ -606,7 +617,7 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
             if let Some(diff) = args.text("diff") {
                 event = event.with_diff(diff.to_owned());
             }
-            if let Some(agent) = args.text("agent_id").filter(|a| !a.trim().is_empty()) {
+            if let Some(agent) = args.words("agent_id") {
                 event = event.with_agent(agent.to_owned());
             }
             let branch = traz_integrations::git::get_current_branch_normalized();
@@ -933,18 +944,6 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
     }
 }
 
-/// Added to an error about the arguments of `tool`, so that the agent knows
-/// that the call did nothing.
-fn nothing_changed(tool: &str) -> &'static str {
-    match tool {
-        "traz_add" | "traz_checkpoint" | "traz_save_note" => " Nothing was saved.",
-        "traz_rollback" | "traz_rollup" | "traz_compress" | "traz_delete" => {
-            " Nothing was deleted."
-        }
-        _ => "",
-    }
-}
-
 pub(crate) fn output_format(args: &Arguments) -> traz_core::OutputFormat {
     traz_core::OutputFormat::from_str_opt(args.text("format"))
 }
@@ -1059,14 +1058,27 @@ mod tests {
         assert_eq!(message, "There is no internal note n2");
 
         // "Show me n1" can end up at traz_show, whose IDs are events otherwise.
-        let (failed, note) = call("traz_show", json!({ "id": "n1" })).await;
-        assert!(!failed && note.starts_with("n1 Try Redis\n"), "{note}");
+        for arguments in [json!({ "id": "n1" }), json!("{\"id\": \"n1\"}")] {
+            let (failed, note) = call("traz_show", arguments).await;
+            assert!(!failed && note.starts_with("n1 Try Redis\n"), "{note}");
+        }
         let (failed, message) = call("traz_show", json!({ "id": 1 })).await;
         assert!(failed);
         assert_eq!(message, "Event 1 not found.");
 
         let (_, stats) = call("traz_stats", json!({})).await;
         assert!(stats.contains("Internal Notes: 1 open, 0 done"), "{stats}");
+
+        // An agent that fills in every argument, for a new note and for the list.
+        let new = json!({
+            "id": "", "title": "Try Kafka", "text": "", "append": "", "done": "", "pinned": ""
+        });
+        let (failed, saved) = call("traz_save_note", new).await;
+        assert!(!failed, "{saved}");
+        assert!(saved.starts_with("Internal note n2 is saved"), "{saved}");
+        let blank = json!({ "id": "", "query": "", "state": "" });
+        let (_, notes) = call("traz_notes", blank).await;
+        assert!(notes.starts_with("2 open notes:"), "{notes}");
         cleanup_test_env(test_dir);
     }
 
@@ -2232,6 +2244,8 @@ mod tests {
             for (extra, expect) in [
                 (json!({ "dry_run": "yes" }), "must be true or false, not"),
                 (json!({ "dry_run": 1 }), "must be true or false, not 1."),
+                (json!({ "dry_run": "" }), "must be true or false, not"),
+                (json!({ "confirm": " " }), "must be true or false, not"),
                 (json!({ "confirm": "yes" }), "must be true or false, not"),
                 (json!({ "dryRun": true }), "no argument \"dryRun\""),
                 (json!({ "dry-run": true }), "no argument \"dry-run\""),
@@ -2585,9 +2599,23 @@ mod tests {
         cleanup_test_env(test_dir);
     }
 
-    /// Whatever a wrong argument means, every tool says so and does nothing.
+    /// Tools that change nothing, and answer in spite of an unknown argument.
+    const READING_TOOLS: [&str; 9] = [
+        "traz_recent",
+        "traz_search",
+        "traz_context",
+        "traz_stats",
+        "traz_recap",
+        "traz_show",
+        "traz_diff",
+        "traz_notes",
+        "traz_timeline",
+    ];
+
+    /// Whatever a wrong argument means, every tool says so, and does nothing if
+    /// it would save or delete something.
     #[tokio::test]
-    async fn every_tool_refuses_wrong_arguments() {
+    async fn every_tool_says_what_is_wrong_with_its_arguments() {
         let (db, test_dir) = setup_test_env("wrong_arguments").await;
         let session = experimental_session("claude-code");
         add_checkpoint(&db, &session, "cp", None).await;
@@ -2602,16 +2630,25 @@ mod tests {
                 (is_error(&res), text(&res).to_owned())
             };
             let nothing = nothing_changed(name);
+            assert_eq!(nothing.is_empty(), READING_TOOLS.contains(&name), "{name}");
 
+            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+            let required = tool["inputSchema"]["required"].as_array();
+            let needs_none = required.is_none_or(Vec::is_empty);
             let (failed, message) = ask(json!({ "wrong": 1 })).await;
-            assert!(failed, "{name}: {message}");
-            let start = format!("{name} has no argument \"wrong\". It takes");
-            assert!(message.starts_with(&start), "{message}");
-            assert!(message.ends_with(nothing), "{message}");
+            assert_eq!(failed, !(nothing.is_empty() && needs_none), "{message}");
+            let mut start = format!("{name} has no argument \"wrong\". It takes: ");
+            if properties.is_empty() {
+                assert!(!message.contains("wrong"), "{message}");
+            } else {
+                if !failed {
+                    start.insert_str(0, "Ignored: ");
+                }
+                assert!(message.starts_with(&start), "{message}");
+                assert!(message.ends_with(nothing), "{message}");
+            }
 
-            let none = json!({});
-            let properties = tool["inputSchema"]["properties"].as_object();
-            for (argument, property) in properties.unwrap_or(none.as_object().unwrap()) {
+            for (argument, property) in properties {
                 // No type is written in a way that the check does not know.
                 let kind = property["type"].as_str().unwrap();
                 assert!(
@@ -2624,13 +2661,9 @@ mod tests {
                 assert!(message.starts_with(&start), "{message}");
                 assert!(message.ends_with(nothing), "{message}");
             }
-            for argument in tool["inputSchema"]["required"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
+            for argument in required.into_iter().flatten() {
                 let mut others = json!({});
-                for (other, property) in properties.unwrap() {
+                for (other, property) in properties {
                     if other != argument {
                         others[other] = match property["type"].as_str() {
                             Some("integer") => json!(5),
@@ -2683,8 +2716,8 @@ mod tests {
             ),
             (
                 json!({ "type": "bug_fix", "title": "a", "files": "src/a.rs" }),
-                "Argument 'files' of traz_add must be a list such as [\"src/a.rs\"], not \
-                 \"src/a.rs\". Nothing was saved.",
+                "Argument 'files' of traz_add must be a list such as [\"src/a.rs\", \
+                 \"src/b.rs\"], not \"src/a.rs\". Nothing was saved.",
             ),
         ] {
             assert_eq!(add(arguments).await, (true, message.to_owned()));
@@ -2710,6 +2743,16 @@ mod tests {
         assert_eq!(message, format!("Event created with ID {}", id + 1));
         let event = db.get_event(id + 1).await.unwrap().unwrap();
         assert_eq!(event.event_type, "Design review");
+
+        // Gemini CLI and Antigravity add arguments of their own to every call.
+        let (failed, message) = add(json!({
+            "type": "decision", "title": "c", "files": "", "wait_for_previous": true,
+            "toolAction": "Saving", "toolSummary": "a decision"
+        }))
+        .await;
+        assert!(!failed, "{message}");
+        assert_eq!(message, format!("Event created with ID {}", id + 2));
+        assert_eq!(db.get_event(id + 2).await.unwrap().unwrap().files, None);
 
         // An event's ID works as it is written in traz's own answers.
         for id in [json!(id), json!(format!("#{id}")), json!(id.to_string())] {
@@ -2741,6 +2784,8 @@ mod tests {
             ("git", "commit", "Parser commit"),
             ("git", "commit", "Parser again"),
             ("claude-code", "bug_fix", "Parser fix"),
+            // Saved before traz_add knew that this is a bug_fix.
+            ("claude-code", "bugfix", "Parser hotfix"),
         ] {
             let [tool, kind, title] = [tool, kind, title].map(String::from);
             let event = Event::new(tool, kind, title, None, None, None);
@@ -2753,17 +2798,19 @@ mod tests {
         ] {
             let text = ask(filter).await;
             assert!(text.contains("Parser fix"), "{text}");
+            assert!(text.contains("Parser hotfix"), "{text}");
             assert!(!text.contains("Parser commit"), "{text}");
         }
         assert!(ask(json!({ "type": " " })).await.contains("Parser commit"));
         assert_eq!(
             ask(json!({ "type": "fix" })).await,
-            "This memory has no events of the type \"fix\". Its types: commit (2), bug_fix (1)."
+            "This memory has no events of the type \"fix\". Its types: commit (2), bug_fix (1), \
+             bugfix (1)."
         );
         assert_eq!(
             ask(json!({ "tool": "cursor" })).await,
-            "This memory has no events from the tool \"cursor\". Its tools: git (2), \
-             claude-code (1)."
+            "This memory has no events from the tool \"cursor\". Its tools: claude-code (2), \
+             git (2)."
         );
         assert_eq!(
             ask(json!({ "type": "commit", "tool": "claude-code" })).await,

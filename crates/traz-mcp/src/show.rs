@@ -101,7 +101,7 @@ pub(crate) async fn diff(db: &Db, args: &Arguments) -> Result<String> {
         return Ok("This event has no associated code diff.".to_owned());
     };
     let files = diff::split(&patch);
-    let Some(wanted) = args.text("file").filter(|file| !file.trim().is_empty()) else {
+    let Some(wanted) = args.words("file") else {
         if estimate_tokens(&patch) <= max_tokens {
             return Ok(patch);
         }
@@ -398,10 +398,6 @@ mod tests {
     #[tokio::test]
     async fn diff_says_what_is_wrong_with_its_arguments() {
         for (arguments, expected) in [
-            (
-                json!({ "path": "a.rs" }),
-                "has no argument \"path\". It takes: ",
-            ),
             (json!({ "max_tokens": "all" }), "must be a whole number"),
             (
                 json!({ "max_tokens": 0 }),

@@ -41,28 +41,30 @@ pub(crate) async fn search(db: &Db, args: &Arguments) -> Result<String> {
     let limit = args.number("limit").unwrap_or(LIMIT).clamp(1, 100) as usize;
     let max_tokens = usize::try_from(args.number("max_tokens").unwrap_or(MAX_TOKENS))?;
 
-    let filter = |name: &str| args.text(name).filter(|value| !value.trim().is_empty());
-    let types = db.count_by_type().await?;
-    let event_type = match filter("type").map(|wanted| name_in(&types, wanted)) {
-        Some(Err(wanted)) => {
-            return Ok(format!(
-                "This memory has no events of the type {wanted:?}. Its types: {}.",
-                listed(&types)
-            ));
-        }
-        found => found.and_then(Result::ok),
-    };
-    let tools = db.get_stats().await?;
-    let tool = match filter("tool").map(|wanted| name_in(&tools, wanted)) {
-        Some(Err(wanted)) => {
-            return Ok(format!(
-                "This memory has no events from the tool {wanted:?}. Its tools: {}.",
-                listed(&tools)
-            ));
-        }
-        found => found.and_then(Result::ok),
-    };
-    let tag = filter("tag");
+    let mut types = Vec::new();
+    if let Some(wanted) = args.words("type") {
+        types = match spellings(db.count_by_type().await?, wanted) {
+            Ok(types) => types,
+            Err(in_use) => {
+                return Ok(format!(
+                    "This memory has no events of the type {:?}. Its types: {in_use}.",
+                    short(wanted)
+                ));
+            }
+        };
+    }
+    let mut tools = Vec::new();
+    if let Some(wanted) = args.words("tool") {
+        tools = match spellings(db.get_stats().await?, wanted) {
+            Ok(tools) => tools,
+            Err(in_use) => {
+                return Ok(format!(
+                    "This memory has no events from the tool {:?}. Its tools: {in_use}.",
+                    short(wanted)
+                ));
+            }
+        };
+    }
 
     let branch = traz_integrations::git::get_current_branch_normalized()
         .filter(|branch| !branch.trim().is_empty());
@@ -74,9 +76,9 @@ pub(crate) async fn search(db: &Db, args: &Arguments) -> Result<String> {
         None => Vec::new(),
     };
     let filters = SearchFilters {
-        tool,
-        event_type,
-        tag,
+        tools: tools.iter().map(String::as_str).collect(),
+        event_types: types.iter().map(String::as_str).collect(),
+        tag: args.words("tag"),
         since: None,
         branch_names: (!branches.is_empty()).then(|| branches.iter().map(String::as_str).collect()),
     };
@@ -84,9 +86,9 @@ pub(crate) async fn search(db: &Db, args: &Arguments) -> Result<String> {
     // One more than asked for tells whether the limit hides any match.
     let results = db.hybrid_search(query, &filters, limit as u32 + 1).await?;
     if results.is_empty() {
-        let filters: Vec<String> = [("type", event_type), ("tool", tool), ("tag", tag)]
+        let filters: Vec<String> = ["type", "tool", "tag"]
             .iter()
-            .filter_map(|(name, value)| Some(format!(" with the {name} {:?}", (*value)?)))
+            .filter_map(|name| Some(format!(" with the {name} {:?}", short(args.words(name)?))))
             .collect();
         return Ok(format!(
             "[search] No events found matching \"{query}\"{}",
@@ -115,26 +117,36 @@ pub(crate) async fn search(db: &Db, args: &Arguments) -> Result<String> {
     ))
 }
 
-/// `wanted` as it is written in this memory, or `wanted` itself as the error if
-/// no event has it. An empty memory has no names to choose from.
-fn name_in<'a>(names: &'a [(String, i64)], wanted: &'a str) -> Result<&'a str, &'a str> {
-    let names = || names.iter().map(|(name, _)| name.as_str());
-    names()
-        .find(|name| *name == wanted)
-        .or_else(|| names().find(|name| same_name(name, wanted)))
-        .or_else(|| names().next().is_none().then_some(wanted))
-        .ok_or(truncate_on_char_boundary(wanted, 40))
+/// Every way in which `wanted` is written in this memory: `bug_fix`, and the
+/// `bugfix` of an older event. The error lists the names `in_use` if none is
+/// `wanted`. An empty memory has no names to choose from.
+fn spellings(in_use: Vec<(String, i64)>, wanted: &str) -> Result<Vec<String>, String> {
+    if in_use.is_empty() {
+        return Ok(vec![wanted.to_owned()]);
+    }
+    let (same, others): (Vec<_>, Vec<_>) = in_use
+        .into_iter()
+        .partition(|(name, _)| same_name(name, wanted));
+    if same.is_empty() {
+        return Err(listed(&others));
+    }
+    Ok(same.into_iter().map(|(name, _)| name).collect())
 }
 
 /// Whether two names differ only in case and separators, as `bugfix` and
 /// `Bug-Fix` do from `bug_fix`.
 pub(crate) fn same_name(a: &str, b: &str) -> bool {
     let letters = |name: &str| {
-        let letters = name.chars().filter(|c| c.is_alphanumeric());
+        let separator = |c: char| c == '_' || c == '-' || c.is_whitespace();
+        let letters = name.chars().filter(|&c| !separator(c));
         letters.flat_map(char::to_lowercase).collect::<String>()
     };
-    let a = letters(a);
-    !a.is_empty() && a == letters(b)
+    letters(a) == letters(b)
+}
+
+/// Enough of a name to recognize it.
+fn short(name: &str) -> &str {
+    truncate_on_char_boundary(name, 40)
 }
 
 /// `commit (46), bug_fix (18)`, the most frequent first.
@@ -145,7 +157,7 @@ fn listed(names: &[(String, i64)]) -> String {
         .map(|(name, events)| {
             // Stored text can hold line breaks.
             let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!("{} ({events})", truncate_on_char_boundary(&name, 40))
+            format!("{} ({events})", short(&name))
         })
         .collect();
     if names.len() > NAMES {

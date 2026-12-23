@@ -52,7 +52,7 @@ Token counts are estimates (3.5 bytes per token), so treat a budget as approxima
 
 ### Wrong arguments
 
-From v0.1.2, every tool checks its arguments. If a name is unknown, a value has the wrong type or a required argument is missing, the call is an error that says what is right, and nothing is saved or deleted:
+From v0.1.2, every tool checks its arguments. If a value has the wrong type or a required argument is missing, the call is an error that says what is right, and nothing is saved or deleted. Tools that save or delete something refuse an unknown name, too:
 
 ```text
 traz_add has no argument "event_type". It takes: agent_id, diff, files, summary, title, tool, type. Nothing was saved.
@@ -60,9 +60,16 @@ traz_add has no argument "event_type". It takes: agent_id, diff, files, summary,
 
 Before, such a call looked like success: `traz_add` with `files` as text said "Event created" and lost the file list.
 
-What can only mean one thing is accepted. Some clients send every value as text, so `"5"` is 5 and `"[\"src/a.rs\"]"` is a list. `"#142"` is event 142. Every tool accepts `format`, also those with a single format.
+Tools that only read answer in spite of an unknown name. The answer starts with a line that says what they ignored.
 
-`traz_search` finds a type or tool that is written a little differently: `bugfix` is `bug_fix`. If no event has the type or tool at all, the answer lists the ones in this memory. `traz_add` saves `bugfix` as `bug_fix`, too, so that all fixes have the same type.
+What can only mean one thing is accepted:
+
+- **Values as text.** Some clients send every value as text, so `"5"` is 5 and `"[\"src/a.rs\"]"` is a list. `"#142"` is event 142.
+- **Empty text.** Some agents fill in every argument. Where no text is asked for, `""` counts as not given. Only `dry_run` and `confirm` must be true or false.
+- **Arguments that AI tools add.** Gemini CLI adds `wait_for_previous` to every call, and Antigravity can add `toolSummary`, `toolAction` and `waitForPreviousTools`. They are ignored.
+- **`format`.** Every tool accepts it, also those with a single format.
+
+`traz_search` finds a type or tool in every way it is written: `bugfix` finds events of the types `bugfix` and `bug_fix`. If no event has the type or tool at all, the answer lists the ones in this memory. `traz_add` saves `bugfix` as `bug_fix`, so that new fixes all have the same type.
 
 ### Checkpoints
 
@@ -167,7 +174,7 @@ Dry run, nothing was deleted. traz_rollup would delete 2 event(s) of subagent 'c
 - If the owner wrote nothing since its checkpoint, the call succeeds and deletes nothing.
 - Events whose parent was deleted are re-linked to their nearest surviving ancestor.
 - `tool` or `target_tool` arguments that name another client are refused, as is an `agent_id` or `tool` that is not text.
-- Arguments that would otherwise be silently ignored are refused: `arguments` that is not a JSON object, and any name other than `agent_id`, `tool`, `target_tool` and, from v0.1.2, `dry_run`, `confirm` and `format`. A misspelled `agentId` would otherwise roll back the main agent. An empty `agent_id` is refused too; omit it to roll back the main agent. (`traz_rollup` likewise accepts only these and `summary`. From v0.1.2, `traz_compress` and `traz_delete` refuse unknown names too.)
+- Arguments that would otherwise be silently ignored are refused: `arguments` that is not a JSON object, and any name other than `agent_id`, `tool`, `target_tool` and, from v0.1.2, `dry_run`, `confirm`, `format` and what [AI tools add](#wrong-arguments) by themselves. A misspelled `agentId` would otherwise roll back the main agent. An empty `agent_id` is refused too; omit it to roll back the main agent. (`traz_rollup` likewise accepts only these and `summary`. From v0.1.2, `traz_compress` and `traz_delete` refuse unknown names too.)
 - If the current git branch cannot be determined (see [Branches](#branches)), the call is refused.
 - The client must have a name, as for rollups.
 - Everything happens in one transaction. That covers finding the checkpoint, re-linking, and deleting the events, their embeddings and their search-index entries. On any failure, nothing changes.

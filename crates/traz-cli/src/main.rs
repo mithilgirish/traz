@@ -381,8 +381,8 @@ async fn run_command(
             };
             let branch_refs: Vec<&str> = branch_refs_owned.iter().map(|s| s.as_str()).collect();
             let filters = traz_db::SearchFilters {
-                tool: tool.as_deref(),
-                event_type: event_type.as_deref(),
+                tools: tool.as_deref().into_iter().collect(),
+                event_types: event_type.as_deref().into_iter().collect(),
                 tag: tag.as_deref(),
                 since: since_dt,
                 branch_names: if branch_refs.is_empty() {

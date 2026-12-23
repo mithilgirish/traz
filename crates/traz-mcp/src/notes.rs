@@ -66,7 +66,7 @@ pub(crate) async fn call(
 }
 
 fn note_id(args: &Arguments) -> Result<Option<i64>> {
-    let Some(id) = args.text("id") else {
+    let Some(id) = args.words("id") else {
         return Ok(None);
     };
     let known = parse_note_id(id)
@@ -203,8 +203,7 @@ async fn save_note(db: &Db, args: &Arguments, session: &McpSession) -> Result<St
     let id = note_id(args)?;
     // Some agents fill in every argument. An empty one says nothing, and must
     // not remove the title or the text that the note has.
-    let [title, text, append] = ["title", "text", "append"]
-        .map(|name| args.text(name).filter(|text| !text.trim().is_empty()));
+    let [title, text, append] = ["title", "text", "append"].map(|name| args.words(name));
     let mut change = NoteChange {
         title,
         text,
