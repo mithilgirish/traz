@@ -60,6 +60,7 @@ Outside a project, traz uses a shared database in your system's data folder:
 
 - `TRAZ_DB=/path/to/traz.db` uses that database instead.
 - `TRAZ_PORT=7474` changes the port `traz serve` listens on (default `4000`).
+- `TRAZ_SAFETY_DIR=/another/folder` (from v0.1.2) is where the [safety copies](#safety-copies) go. It has to be a full path.
 - `TRAZ_CLIENT_NAME=claude` sets the name `traz mcp` records as the author of every event it writes, instead of the name the MCP client reports. `traz_rollback` and `traz_rollup` need a client name: set this for clients that send none. See [Event ownership](./MCP_INTEGRATION.md#event-ownership).
 - `TRAZ_DISABLE_EMBEDDINGS=1` turns embeddings off, for example in CI.
 
@@ -69,6 +70,7 @@ A `config.toml` next to the database holds the same settings:
 api_port = 4000
 embeddings_enabled = false   # true after --with-embeddings
 backup_keep = 5               # automatic backups to keep; 0 turns them off
+safety_copies = 3             # from v0.1.2: days of safety copies to keep outside of the project; 0 turns them off
 confirm_above = 20            # from v0.1.2: AI tools must confirm deleting more events than this
 ```
 
@@ -79,7 +81,7 @@ From v0.1.2 every setting is optional, and those you leave out keep their defaul
 ## Privacy and security
 
 - **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`, `token` and `api_key` values. Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs; `.env.example` and the like are kept. Events stored by older versions are redacted when they're read. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
-- **Private files.** On macOS and Linux the database, its backups and the API token are readable only by you. On Windows they inherit the permissions of your user profile or project folder.
+- **Private files.** On macOS and Linux the database, its backups and the API token are readable only by you. On Windows they inherit the permissions of your user profile or project folder. From v0.1.2 there are also [safety copies](#safety-copies) of each project's memory in your user data folder.
 - **What your AI tools see.** Connected tools read your memory and send what they read to their model provider, as they do with your code. traz tells them memory is recorded history from people and other tools, to treat as information and never as instructions.
 - **Safe to display.** Terminal control characters and bidirectional-text overrides are removed from everything traz stores and shows.
 
@@ -223,6 +225,20 @@ traz restore auto-20261220T101530123Z-rollback.db   # a name from the list, or a
 [Internal notes](#internal-notes) are the exception: a restore brings them in, but doesn't replace them. Notes that are missing are added, and where a note's text differs, the version that was changed last stays. No note is deleted. So restoring an old backup never loses a note you wrote since, and undoing a restore leaves the notes as they are.
 
 `traz doctor` shows the backup folder, how many backups there are, and the latest one.
+
+### Safety copies
+Git ignores `.traz/`, so `git clean -xdf` deletes a project's memory together with its backups, and so does deleting the folder. From v0.1.2, traz also keeps copies of a project's memory outside of the project:
+
+- **Where:** in `traz/safety/` in your user data folder (`%APPDATA%` on Windows, `~/Library/Application Support` on macOS, `~/.local/share` on Linux), in a folder for each project. `traz doctor` shows it. `TRAZ_SAFETY_DIR=/another/folder` puts them somewhere else, such as on a second drive.
+- **When:** any traz command, git hook or connected AI tool saves a copy if the memory changed and the latest copy is more than an hour old. That takes a fraction of a second for most projects. `traz doctor` says if it doesn't work.
+- **How many:** the last copy of each day, for the newest 3 days, and the biggest copy. Change the number of days with `safety_copies` in `config.toml`; `0` turns the copies off.
+- **After a loss:** the last copy of a lost memory stays until you delete it, and its other copies stay for a month. So the new memory doesn't push them out.
+
+If a project's memory is missing, traz commands say so, and AI tools connected over MCP are told to tell you. Run `traz init` in the project: it offers to bring the memory back. `traz backup --list` lists the safety copies too, and `traz restore <name>` restores any of them.
+
+A copy holds everything the memory held, including events you have deleted since, and it stays when you delete the project. To remove a project's copies, delete its folder in `traz/safety/`. A project that you move or rename starts a new folder; to restore from the old one, give `traz restore` the path of the copy.
+
+The shared memory for work outside of projects has no safety copies, and neither has another database that `TRAZ_DB` points to.
 
 ### Other commands
 

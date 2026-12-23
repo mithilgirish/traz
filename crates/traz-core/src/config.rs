@@ -25,6 +25,15 @@ pub struct TrazConfig {
     /// unless it passes `confirm: true`. `0` means every such call needs it.
     #[serde(default = "default_confirm_above")]
     pub confirm_above: usize,
+    /// How many safety copies of a project's memory to keep outside of the
+    /// project, one a day. `0` turns them off.
+    #[serde(default = "default_safety_copies")]
+    pub safety_copies: usize,
+    /// Where the safety copies of all projects go: `$TRAZ_SAFETY_DIR`, if that
+    /// is a full path, or a folder in the user's data folder. Not in
+    /// `config.toml`, because that file gets lost together with the memory.
+    #[serde(skip)]
+    pub safety_dir: Option<PathBuf>,
 }
 
 /// Port of the REST API when neither `api_port` nor `$TRAZ_PORT` is set.
@@ -37,6 +46,9 @@ pub const DEFAULT_BACKUP_KEEP: usize = 5;
 /// `confirm_above` is not set.
 pub const DEFAULT_CONFIRM_ABOVE: usize = 20;
 
+/// Safety copies kept when `safety_copies` is not set.
+pub const DEFAULT_SAFETY_COPIES: usize = 3;
+
 fn default_api_port() -> u16 {
     DEFAULT_API_PORT
 }
@@ -47,6 +59,15 @@ fn default_backup_keep() -> usize {
 
 fn default_confirm_above() -> usize {
     DEFAULT_CONFIRM_ABOVE
+}
+
+fn default_safety_copies() -> usize {
+    DEFAULT_SAFETY_COPIES
+}
+
+/// traz's folder in the user's data folder.
+fn shared_dir() -> Option<PathBuf> {
+    dirs::data_dir().map(|dir| dir.join("traz"))
 }
 
 impl TrazConfig {
@@ -78,10 +99,8 @@ impl TrazConfig {
         }
 
         // 3. Fallback to Global
-        let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        path.push("traz");
-        path.push("traz.db");
-        Self::load_or_default(path)
+        let dir = shared_dir().unwrap_or_else(|| PathBuf::from("traz"));
+        Self::load_or_default(dir.join("traz.db"))
     }
 
     fn load_or_default(db_path: PathBuf) -> Self {
@@ -119,6 +138,13 @@ impl TrazConfig {
         // Final enforcement of the resolved db_path
         config.db_path = db_path;
 
+        config.safety_dir = match std::env::var_os("TRAZ_SAFETY_DIR").map(PathBuf::from) {
+            // Any other would be a new folder for every place that traz runs in,
+            // most of them inside the project.
+            Some(dir) if dir.is_absolute() => Some(dir),
+            _ => shared_dir().map(|dir| dir.join("safety")),
+        };
+
         // Environment port override
         if let Ok(port_str) = std::env::var("TRAZ_PORT")
             && let Ok(p) = port_str.parse()
@@ -144,6 +170,8 @@ impl TrazConfig {
             embeddings_model_path: None,
             backup_keep: DEFAULT_BACKUP_KEEP,
             confirm_above: DEFAULT_CONFIRM_ABOVE,
+            safety_copies: DEFAULT_SAFETY_COPIES,
+            safety_dir: None,
         }
     }
 
@@ -179,7 +207,15 @@ mod tests {
     use super::*;
     use std::env;
     use std::fs;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::SystemTime;
+
+    /// Every test here reads environment variables, and some set them. Tests
+    /// run in parallel in one process, so each must hold this while it runs.
+    fn environment() -> MutexGuard<'static, ()> {
+        static ENVIRONMENT: Mutex<()> = Mutex::new(());
+        ENVIRONMENT.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     fn get_unique_temp_db_path(name: &str) -> (PathBuf, PathBuf) {
         let ts = SystemTime::now()
@@ -194,6 +230,7 @@ mod tests {
 
     #[test]
     fn test_config_default_values() {
+        let _environment = environment();
         let db_path = PathBuf::from("/tmp/traz.db");
         let config = TrazConfig::default_with_paths(db_path.clone());
         assert_eq!(config.db_path, db_path);
@@ -204,6 +241,7 @@ mod tests {
 
     #[test]
     fn test_config_env_db_override() {
+        let _environment = environment();
         let (db_path, test_dir) = get_unique_temp_db_path("env_db");
         unsafe {
             env::set_var("TRAZ_DB", &db_path);
@@ -220,6 +258,7 @@ mod tests {
 
     #[test]
     fn test_config_env_port_override() {
+        let _environment = environment();
         let (db_path, test_dir) = get_unique_temp_db_path("env_port");
         unsafe {
             env::set_var("TRAZ_PORT", "8888");
@@ -238,6 +277,7 @@ mod tests {
     /// It used to be ignored for lacking `db_path`.
     #[test]
     fn test_config_file_may_set_only_some_settings() {
+        let _environment = environment();
         let (db_path, test_dir) = get_unique_temp_db_path("partial");
         fs::write(
             test_dir.join("config.toml"),
@@ -262,7 +302,25 @@ mod tests {
     }
 
     #[test]
+    fn test_config_safety_dir_is_a_full_path() {
+        let _environment = environment();
+        let full = env::temp_dir().join("traz-copies");
+        let safety_dir = |value: &Path| {
+            unsafe { env::set_var("TRAZ_SAFETY_DIR", value) };
+            let config = TrazConfig::load_or_default(PathBuf::from("no-such-folder/traz.db"));
+            unsafe { env::remove_var("TRAZ_SAFETY_DIR") };
+            config.safety_dir
+        };
+        assert_eq!(safety_dir(&full).as_ref(), Some(&full));
+        for other in ["", "traz-copies", "../traz-copies"] {
+            let used = safety_dir(Path::new(other));
+            assert!(used.is_none_or(|dir| dir.is_absolute() && dir != full));
+        }
+    }
+
+    #[test]
     fn test_config_save_and_load() {
+        let _environment = environment();
         let (db_path, test_dir) = get_unique_temp_db_path("save_load");
 
         let mut config = TrazConfig::default_with_paths(db_path.clone());

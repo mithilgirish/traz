@@ -3,6 +3,7 @@ mod backup;
 mod backup_tests;
 mod database;
 mod queries;
+mod safety;
 
 pub use backup::{Backup, BackupError, BackupKind, BackupSummary, RestoreOutcome};
 pub use database::Db;
@@ -22,3 +23,4 @@ pub use queries::rollback::{RollbackError, RollbackOutcome, RollbackPreview};
 pub use queries::rollup::{
     RollupError, RollupOutcome, RollupPreview, RollupScope, check_rollup_summary,
 };
+pub use safety::{LostMemory, lost_memory};

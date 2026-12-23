@@ -22,6 +22,8 @@ mod tests {
                 embeddings_model_path: None,
                 backup_keep: traz_core::config::DEFAULT_BACKUP_KEEP,
                 confirm_above: traz_core::config::DEFAULT_CONFIRM_ABOVE,
+                safety_copies: 0,
+                safety_dir: None,
             },
             write_lock: tokio::sync::Mutex::new(()),
             pending_backup: std::sync::Mutex::new(None),
