@@ -305,7 +305,7 @@ The shared memory for work outside of projects has no safety copies, and neither
 | `traz rollback` | Forget one tool's events since its own last checkpoint (see [Rollbacks](./MCP_INTEGRATION.md#rollbacks)) |
 | `traz rollup` | Fold a subagent's events into one summary (see [Rollups](./MCP_INTEGRATION.md#rollups)) |
 | `traz doctor` | Checks the database, embedding model, git hooks, Claude Code recording and backups, and says what to fix. From v0.1.2 it also looks for stored secrets |
-| `traz setup <tool>` | Connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode` (and `gemini` for Gemini CLI on a paid plan) |
+| `traz setup <tool>` | Connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode`, and from v0.1.2 `copilot`, `kiro` or `warp` (and `gemini` for Gemini CLI on a paid plan) |
 | `traz hook` | Run by Claude Code's hooks to record its turns; you don't run it yourself |
 | `traz mcp` | The MCP server your AI tools start |
 | `traz serve` | A local REST API on port 4000, with a token (see [The REST API](#the-rest-api)) |

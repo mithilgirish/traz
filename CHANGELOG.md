@@ -22,6 +22,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - MCP: `traz_rollback`, `traz_rollup` and `traz_compress` accept `dry_run: true`, which lists the events they would delete and deletes nothing. Deleting more than 20 events needs `confirm: true`; without it the call is refused and says what it would delete. `confirm_above` in `config.toml` changes the limit (#38).
 - MCP: `traz_search` accepts `limit`, `format` (`markdown`, `dense` or `toon`) and `max_tokens` (#12).
 - `traz_diff` over MCP and `traz diff <id> <file>` return the change of one file or folder. `traz_diff` also accepts `max_tokens` (#78).
+- `traz init` and `traz setup` also connect **GitHub Copilot** (the CLI and VS Code), **Kiro** (the IDE and the CLI) and **Warp**. `traz setup copilot` used to print outdated instructions (#64).
+- `traz_stats` over MCP says which memory it uses, so you can see whether a tool started traz in your project (#64).
 - `traz context`, `traz recent --dense`, the REST `/context` route and the MCP tools `traz_recent`, `traz_context` and `traz_recap` (`dense` or `toon`) show each event's ID, which `traz show` and `traz_show` take (#12).
 
 ### Changed
@@ -50,6 +52,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - TUI: on Windows, the settings window could leave one of its corners on the page when it closed (#82).
 - A search for words with a dash or a slash of its own between them, such as `login - bug`, found nothing (#82).
 - Claude Code: what it sends by itself in the middle of a turn, such as the notice that a background task has ended, made traz forget the prompt, so the event was called "Claude Code edited 6 file(s)". The report of a subagent was taken for a prompt. Both also got related history added to them, as if they were questions (#80).
+- `traz init` and `traz setup` keep what you added to traz's entry in a tool's settings, such as an `env`. They no longer take a text such as `src/**/*.rs` for a comment, and they see an entry that you added by hand to a file with comments (#64).
 - `traz init --with-embeddings` rewrote all of `config.toml`, which removed the comments. It now changes only its own setting (#80).
 - File names with letters outside of ASCII, such as `café.txt`, were recorded as `"caf\303\251.txt"`, and a new file with such a name was missing from the diff of a Claude Code turn (#78).
 - Patches are recorded in the same format whatever git's `diff.external`, `diff.noprefix` and `diff.mnemonicPrefix` settings are. With `diff.external`, some events had the output of that program instead of a patch (#78).

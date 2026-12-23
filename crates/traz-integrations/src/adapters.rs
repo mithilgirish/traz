@@ -245,27 +245,6 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
              agy reads the project rules from AGENTS.md or GEMINI.md."
             .to_string()),
 
-        "copilot" | "github-copilot" | "vscode" => Ok("GitHub Copilot / VS Code MCP Integration\n\
-             ─────────────────────────────────────────\n\
-             Add this to your .vscode/mcp.json (workspace) or User settings.json (global):\n\n\
-             {\n\
-               \"servers\": {\n\
-                 \"traz\": {\n\
-                   \"type\": \"stdio\",\n\
-                   \"command\": \"traz\",\n\
-                   \"args\": [\"mcp\"]\n\
-                 }\n\
-               }\n\
-             }\n\n\
-             Project instructions are read from .github/copilot-instructions.md.\n\
-             Traz injects active sync rules into this file automatically on setup.\n\n\
-             To enable in VS Code:\n\
-             • Install the GitHub Copilot extension (v1.300+)\n\
-             • Enable agent mode: enable MCP support in Copilot settings\n\
-             • Restart VS Code to activate the traz MCP server\n\
-             • In Copilot Chat, use @workspace or Agent mode to access traz tools"
-            .to_string()),
-
         "aider" => Ok("Aider Integration\n\
              ─────────────────\n\
              Aider reads project conventions from CONVENTIONS.md in the project root.\n\
@@ -293,9 +272,11 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
                traz setup cursor    → Cursor\n\
                traz setup agy       → Antigravity (agy)\n\
                traz setup opencode  → OpenCode\n\
+               traz setup copilot   → GitHub Copilot (the CLI and VS Code)\n\
+               traz setup kiro      → Kiro (the IDE and the CLI)\n\
+               traz setup warp      → Warp's agent\n\
                traz setup gemini    → Gemini CLI (Code Assist Standard/Enterprise or a paid API key)\n\n\
              Instructions only:\n\
-               traz setup copilot   → GitHub Copilot in VS Code\n\
                traz setup aider     → Aider"
             .to_string()),
     }
@@ -349,7 +330,6 @@ mod tests {
             "claude",
             "claude-code",
             "cursor",
-            "vscode",
             "aider",
             "agy",
             "antigravity",
@@ -377,10 +357,6 @@ mod tests {
                 "cursor" => {
                     assert!(instructions.contains("Cursor"));
                     assert!(instructions.contains("Settings"));
-                }
-                "vscode" => {
-                    assert!(instructions.contains("VS Code"));
-                    assert!(instructions.contains("Copilot"));
                 }
                 "aider" => {
                     assert!(instructions.contains("Aider"));

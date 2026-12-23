@@ -83,6 +83,42 @@ traz setup opencode
 
 Adds traz to `~/.config/opencode/opencode.jsonc` (or your existing `opencode.json`) and the rules to `AGENTS.md`.
 
+## GitHub Copilot
+
+From v0.1.2, for the Copilot CLI and for Copilot in VS Code, which read the same servers:
+
+```bash
+traz setup copilot
+```
+
+Registers traz with `copilot mcp add`, or writes `~/.copilot/mcp-config.json` itself if the CLI isn't installed, and adds the rules to `AGENTS.md`. If you moved Copilot's settings with `COPILOT_HOME`, traz uses that folder. Check it with `copilot mcp list`.
+
+## Kiro
+
+From v0.1.2, for the Kiro IDE and the Kiro CLI:
+
+```bash
+traz setup kiro
+```
+
+Registers traz with `kiro-cli mcp add`, or writes `~/.kiro/settings/mcp.json` itself if the CLI isn't installed, and adds the rules to `AGENTS.md`. Check it with `kiro-cli mcp list`, or in the MCP servers view of the IDE.
+
+Use Kiro IDE 1.4.62 or newer. Version 1.0 and the ones after it started MCP servers outside your project, where traz finds the [shared memory](./USER_GUIDE.md#where-your-timeline-lives) and not your project's.
+
+## Warp
+
+From v0.1.2, for the agent of the Warp terminal:
+
+```bash
+traz setup warp
+```
+
+Adds traz to `.warp/.mcp.json` in your project and the rules to `AGENTS.md`, or to `WARP.md` if you have one, because Warp then reads only that. The file holds paths of your computer, so traz keeps it out of git.
+
+Then start traz in Warp, under **Settings > Agents > MCP servers > Detected from Warp**. Warp asks for that each time it opens, because the server belongs to a project.
+
+Claude Code, Codex and the other tools need none of this when you run them inside Warp: they start traz themselves.
+
 ---
 
 ## Subagents

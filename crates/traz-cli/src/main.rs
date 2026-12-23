@@ -1006,18 +1006,9 @@ async fn run_command(
                 // project rules their agents read.
                 let instructions = traz_integrations::adapters::setup_instructions(&tool)?;
                 println!("\n{}\n", instructions);
-                let rule_file = match tool_lower.as_str() {
-                    "git" | "shell" => None,
-                    "aider" => Some("CONVENTIONS.md"),
-                    "copilot" | "github-copilot" | "vscode" => {
-                        Some(".github/copilot-instructions.md")
-                    }
-                    // Warp reads AGENTS.md (or WARP.md, in capitals).
-                    "warp" => Some("AGENTS.md"),
-                    // An unknown name (often a typo): show the generic
-                    // steps, but write nothing no tool would read.
-                    _ => None,
-                };
+                // For an unknown name (often a typo), show the generic steps,
+                // but write nothing that no tool would read.
+                let rule_file = (tool_lower == "aider").then_some("CONVENTIONS.md");
                 if let Some(filename) = rule_file
                     && let Ok(cwd) = std::env::current_dir()
                 {
@@ -1610,6 +1601,7 @@ fn setup_tools(env: &traz_integrations::setup::Env, tools: &[traz_integrations::
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
     println!();
+    let width = tools.iter().map(|t| t.name().len()).max().unwrap_or(0);
     let mut restart = Vec::new();
     for &tool in tools {
         let steps = traz_integrations::setup::setup(env, tool);
@@ -1620,7 +1612,7 @@ fn setup_tools(env: &traz_integrations::setup::Env, tools: &[traz_integrations::
             format!("{MAGENTA}✗{RESET}")
         } else if steps
             .iter()
-            .any(|s| matches!(s.outcome, Outcome::Manual(_)))
+            .any(|s| matches!(s.outcome, Outcome::Manual(_)) || s.hint.is_some())
         {
             format!("{YELLOW}!{RESET}")
         } else {
@@ -1636,18 +1628,23 @@ fn setup_tools(env: &traz_integrations::setup::Env, tools: &[traz_integrations::
             })
             .collect();
         println!(
-            "  {mark} {BOLD}{:<12}{RESET} {}",
+            "  {mark} {BOLD}{:<width$}{RESET}  {}",
             tool.name(),
             parts.join(", ")
         );
         for step in &steps {
-            if let Outcome::Manual(how) | Outcome::Failed(how) = &step.outcome {
-                for line in how.lines() {
-                    println!("      {DIM}{line}{RESET}");
-                }
+            let how = match &step.outcome {
+                Outcome::Manual(how) | Outcome::Failed(how) => Some(how.as_str()),
+                _ => step.hint,
+            };
+            for line in how.unwrap_or_default().lines() {
+                println!("      {DIM}{line}{RESET}");
             }
         }
-        if steps.iter().any(|s| s.outcome == Outcome::Done) {
+        // A tool with a hint has its own way to start traz.
+        if steps.iter().any(|s| s.outcome == Outcome::Done)
+            && steps.iter().all(|s| s.hint.is_none())
+        {
             restart.push(tool.name());
         }
     }

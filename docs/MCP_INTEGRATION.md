@@ -22,7 +22,7 @@ When a tool connects, traz sends it short instructions: read the latest events a
 | `traz_search` | Events matching words, and by meaning when embeddings are on |
 | `traz_show` | Everything about one event, except a long patch |
 | `traz_diff` | The patch recorded with one event, or its part for one file |
-| `traz_stats` | Event counts by tool |
+| `traz_stats` | Event counts by tool, and from v0.1.2 which memory (database file) is in use |
 | `traz_add` | Record a fix, decision or refactor |
 | `traz_checkpoint` | Save where a session got to, so a new chat can pick it up |
 | `traz_rollback` | Forget what this client (or one of its subagents) wrote since its own last checkpoint |
@@ -270,7 +270,11 @@ The global database (used when there is no `.traz/` directory) is shared by ever
 
 ## Connect your tool
 
-`traz init` connects every tool it finds, and `traz setup <tool>` connects one. They register traz by its full path and add the project rules. Restart the tool afterwards, and check with `traz doctor`. To do it by hand:
+`traz init` connects every tool it finds, and `traz setup <tool>` connects one. They register traz by its full path and add the project rules. Restart the tool afterwards, and check with `traz doctor`.
+
+To see whether a tool found your project's memory, ask its agent to call `traz_stats`. From v0.1.2, the first line names the memory that it uses: your project's `.traz/traz.db`, or another one if the tool started traz outside of the project.
+
+To connect a tool by hand:
 
 ### Claude Code
 
@@ -345,6 +349,66 @@ Add to `~/.config/opencode/opencode.jsonc`, or `opencode.jsonc` in your project:
   }
 }
 ```
+
+### GitHub Copilot
+
+```bash
+copilot mcp add traz -- traz mcp
+```
+
+Or add to `~/.copilot/mcp-config.json`, which the Copilot CLI and Copilot in VS Code read:
+
+```json
+{
+  "mcpServers": {
+    "traz": {
+      "type": "local",
+      "command": "traz",
+      "args": ["mcp"],
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+### Kiro
+
+```bash
+kiro-cli mcp add --name traz --scope global --command traz --args mcp
+```
+
+Or add to `~/.kiro/settings/mcp.json`, which the Kiro IDE and the Kiro CLI read:
+
+```json
+{
+  "mcpServers": {
+    "traz": {
+      "command": "traz",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Warp
+
+Add to `.warp/.mcp.json` in your project:
+
+```json
+{
+  "mcpServers": {
+    "traz": {
+      "command": "traz",
+      "args": ["mcp"],
+      "working_directory": "/path/to/your/project"
+    }
+  }
+}
+```
+
+Then start it in Warp, under **Settings > Agents > MCP servers > Detected from Warp**. Warp asks for that each time it opens.
+
+Warp starts the servers in `~/.warp/.mcp.json` by itself, but in your home folder, where traz finds the shared memory and not your project's. If you mostly work on one project, you can put the entry there, with that project as the `working_directory`. For the same reason, leave *Auto-spawn servers from third-party agents* off: it starts the traz of Claude Code and Codex in your home folder.
 
 ### Any other MCP tool
 

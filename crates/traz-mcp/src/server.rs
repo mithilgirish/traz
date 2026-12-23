@@ -1,6 +1,7 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::sync::Arc;
 use traz_core::Event;
 use traz_core::note::parse_note_id;
@@ -295,7 +296,7 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
         }),
         json!({
             "name": "traz_stats",
-            "description": "Get database statistics including total events and event counts per tool.",
+            "description": "Get which memory (database file) is in use, the number of events, and the events of each tool.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
@@ -549,6 +550,21 @@ fn event_line(event: &Event) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Which memory this server works with. A tool that starts it outside of the
+/// project gives its agent another memory than the project's, and nothing else
+/// shows that.
+fn memory_line(path: &Path) -> String {
+    let line = format!("Memory: {}", path.display());
+    let folder = path.parent().and_then(Path::file_name);
+    match std::env::current_dir() {
+        Ok(dir) if folder.is_none_or(|folder| folder != ".traz") => format!(
+            "{line} (not of a project: traz was started in {})",
+            dir.display()
+        ),
+        _ => line,
+    }
+}
+
 async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
     let default_params = json!({});
     let params = req.get("params").unwrap_or(&default_params);
@@ -702,7 +718,7 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
                 Ok(s) => s,
                 Err(e) => return tool_err(&format!("Failed to get stats: {}", e)),
             };
-            let mut summary = format!("Total Events: {}\n", count);
+            let mut summary = format!("{}\nTotal Events: {}\n", memory_line(db.path()), count);
             match db.count_notes().await {
                 Ok(notes) if notes.open + notes.done > 0 => summary.push_str(&format!(
                     "Internal Notes: {} open, {} done\n",
@@ -1355,8 +1371,31 @@ mod tests {
         let res = handle_tool_call(&db, &stats_payload, &McpSession::new(false, None)).await;
         let text = res["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("Total Events: 1"));
+        let memory = format!("Memory: {}", db.path().display());
+        assert!(text.starts_with(&memory), "{text}");
 
         cleanup_test_env(test_dir);
+    }
+
+    #[test]
+    fn stats_tell_when_the_memory_is_not_of_a_project() {
+        let project = Path::new("my")
+            .join("project")
+            .join(".traz")
+            .join("traz.db");
+        assert_eq!(
+            memory_line(&project),
+            format!("Memory: {}", project.display())
+        );
+        let shared = Path::new("data").join("traz").join("traz.db");
+        assert_eq!(
+            memory_line(&shared),
+            format!(
+                "Memory: {} (not of a project: traz was started in {})",
+                shared.display(),
+                std::env::current_dir().unwrap().display()
+            )
+        );
     }
 
     #[tokio::test]
@@ -2637,7 +2676,8 @@ mod tests {
     /// it would save or delete something.
     #[tokio::test]
     async fn every_tool_says_what_is_wrong_with_its_arguments() {
-        let (mut db, test_dir) = setup_test_env("wrong_arguments").await;
+        // The answers can name this folder, so it is not called "wrong" itself.
+        let (mut db, test_dir) = setup_test_env("arguments").await;
         db.config.save_prompts = Some(true);
         let session = experimental_session("claude-code");
         add_checkpoint(&db, &session, "cp", None).await;

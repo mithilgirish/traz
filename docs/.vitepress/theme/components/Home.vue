@@ -60,6 +60,9 @@ const tools = [
   { name: 'Cursor', link: '/AGENT_INTEGRATION#cursor' },
   { name: 'Antigravity', link: '/AGENT_INTEGRATION#antigravity' },
   { name: 'OpenCode', link: '/AGENT_INTEGRATION#opencode' },
+  { name: 'GitHub Copilot', link: '/AGENT_INTEGRATION#github-copilot' },
+  { name: 'Kiro', link: '/AGENT_INTEGRATION#kiro' },
+  { name: 'Warp', link: '/AGENT_INTEGRATION#warp' },
 ]
 </script>
 

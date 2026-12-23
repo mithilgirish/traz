@@ -118,53 +118,12 @@ pub fn install_claude_hooks(project_dir: &Path, traz_bin: &Path) -> Result<PathB
     if new_text != text {
         crate::git::write_atomic(&path, &new_text)?;
     }
-    exclude_from_git(project_dir);
+    crate::git::keep_out_of_git(
+        project_dir,
+        ".claude/settings.local.json",
+        "traz: machine-specific Claude Code settings",
+    );
     Ok(path)
-}
-
-/// Keep `.claude/settings.local.json` out of commits: it holds this
-/// machine's paths. Uses the repository's private `.git/info/exclude`, so
-/// no tracked file changes. Does nothing outside a repository or when the
-/// file is already ignored.
-fn exclude_from_git(project_dir: &Path) {
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .current_dir(project_dir)
-            .output()
-            .ok()
-    };
-    let ignored = git(&["check-ignore", "-q", ".claude/settings.local.json"])
-        .is_some_and(|o| o.status.success());
-    if ignored {
-        return;
-    }
-    let Some(out) =
-        git(&["rev-parse", "--git-path", "info/exclude"]).filter(|o| o.status.success())
-    else {
-        return;
-    };
-    let exclude = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let exclude = if exclude.is_absolute() {
-        exclude
-    } else {
-        project_dir.join(exclude)
-    };
-    let Ok(mut text) = crate::git::read_existing(&exclude) else {
-        return;
-    };
-    // Tracked files are never "ignored", so check the file itself too.
-    if text
-        .lines()
-        .any(|l| l.trim() == ".claude/settings.local.json")
-    {
-        return;
-    }
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str("# traz: machine-specific Claude Code settings\n.claude/settings.local.json\n");
-    let _ = crate::git::write_atomic(&exclude, &text);
 }
 
 /// Which of traz's Claude Code hooks are configured for `project_dir`.
