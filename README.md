@@ -360,7 +360,7 @@ A: Ensure you have initialized Cursor at least once so the `~/.cursor` configura
 A: In headless CI environments missing certain runtime libraries, `fastembed-rs` may fail to generate embeddings. Set the `TRAZ_DISABLE_EMBEDDINGS=1` environment variable during automated testing to bypass vector generation.
 
 **Q: How do I clear my context timeline?**
-A: Delete the project's `.traz/` folder and run `traz init` again. That removes its backups too, so copy `.traz/traz.db` somewhere else first if you may want it back. From v0.1.2, `traz init` then offers to bring back the last safety copy: answer no.
+A: Delete the project's `.traz/` folder and run `traz init` again. That removes its backups too: if you may want the memory back, run `traz backup` first and move the file it names out of `.traz/`. From v0.1.2, `traz init` then offers to bring back the last safety copy: answer no.
 
 ## Roadmap
 

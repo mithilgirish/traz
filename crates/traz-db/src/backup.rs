@@ -171,6 +171,17 @@ pub struct BackupSummary {
     pub notes: u64,
 }
 
+impl BackupSummary {
+    /// How many things there are to bring back.
+    pub fn total(&self) -> u64 {
+        self.events + self.notes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+}
+
 /// Result of [`Db::restore_backup`].
 #[derive(Debug, Clone)]
 pub struct RestoreOutcome {

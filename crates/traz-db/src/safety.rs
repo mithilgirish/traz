@@ -22,16 +22,21 @@
 //! # When, and how many
 //!
 //! A copy is due when something was written to the database and the latest copy
-//! is an hour old. Only the last copy of a day stays, and only the newest
-//! `safety_copies` days do (default 3, `0` turns the copies off). The biggest
-//! copy stays, too: otherwise the copies of the new and nearly empty memory
-//! that follows a lost one would push out the lost one.
+//! is an hour old. These stay:
+//!
+//! - the last copy of each day, for the newest `safety_copies` days (default 3,
+//!   `0` turns the copies off)
+//! - the biggest copy
+//! - for a memory that was lost, its last copy for good, and the last ones of
+//!   its newest 30 days until the memory after it is a month old. The setting
+//!   gets lost together with the memory, and the copies of a new, nearly empty
+//!   memory must not push out those of the lost one.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use chrono::{Duration, Local, Utc};
+use chrono::{DateTime, Duration, Local, Utc};
 use traz_core::TrazConfig;
 
 use crate::backup::{Backup, BackupKind, create_private_dir, list_backups, sidecar};
@@ -39,6 +44,14 @@ use crate::database::Db;
 
 /// How old the latest copy has to be before the next one is due.
 const RENEW_AFTER: Duration = Duration::hours(1);
+
+/// How old a memory has to be before only one copy is kept of the memory that
+/// was lost before it.
+const KEEP_LOST_FOR: Duration = Duration::days(30);
+
+/// The most days to keep copies of until then. A tool that syncs `.traz` can
+/// make a new file of the database each time, which looks like a loss.
+const LOST_DAYS: usize = 30;
 
 const PROJECT_FILE: &str = "project.txt";
 
@@ -51,6 +64,12 @@ pub struct LostMemory {
 }
 
 impl Db {
+    /// Whether this memory holds nothing, apart from deleted notes.
+    pub async fn is_empty(&self) -> Result<bool> {
+        let notes = self.count_notes().await?;
+        Ok(self.count_events().await? == 0 && notes.open + notes.done == 0)
+    }
+
     /// The folder for this memory's safety copies. `None` if it has none,
     /// because it is not a project's or they are turned off.
     pub fn safety_dir(&self) -> Option<PathBuf> {
@@ -60,10 +79,11 @@ impl Db {
         folder_of(&project_of(self.path())?, &self.config)
     }
 
-    /// This memory's safety copies, newest first.
+    /// This memory's safety copies, newest first, with any other backup that
+    /// somebody put into their folder.
     pub fn safety_copies(&self) -> Result<Vec<Backup>> {
         match self.safety_dir() {
-            Some(dir) => list_backups(&dir),
+            Some(dir) => copies_in(&dir),
             None => Ok(Vec::new()),
         }
     }
@@ -74,17 +94,16 @@ impl Db {
         let Some(dir) = self.safety_dir() else {
             return Ok(None);
         };
-        // A clock that was wrong once can leave a copy from the future.
         let now = Utc::now();
-        let copies = list_backups(&dir)?;
-        if let Some(latest) = copies.iter().find(|copy| copy.created_at <= now)
+        if let Some(latest) = daily(&copies_in(&dir)?, now).first()
             && (now - latest.created_at < RENEW_AFTER
                 || !self.written_since(latest.created_at.into()))
         {
             return Ok(None);
         }
-        let notes = self.count_notes().await?;
-        if self.count_events().await? == 0 && notes.open + notes.done == 0 {
+        // The copy is of the file. On macOS and Linux that can be another
+        // database than this one, which somebody deleted while it was in use.
+        if Db::open(self.path()).await?.is_empty().await? {
             return Ok(None);
         }
 
@@ -96,11 +115,21 @@ impl Db {
             std::fs::write(dir.join(PROJECT_FILE), shown(&project) + "\n")
                 .with_context(|| format!("Failed to write to {}", dir.display()))?;
         }
-        for old in outdated(&list_backups(&dir)?, self.config.safety_copies) {
-            std::fs::remove_file(&old.path)
-                .with_context(|| format!("Failed to remove {}", old.path.display()))?;
+        let copies = copies_in(&dir)?;
+        let days = self.config.safety_copies;
+        for old in outdated(&copies, days, self.started(), Utc::now()) {
+            // Too many copies are not worth an error.
+            if let Err(e) = std::fs::remove_file(&old.path) {
+                tracing::warn!("Could not remove {}: {e}", old.path.display());
+            }
         }
         Ok(Some(copy))
+    }
+
+    /// When the database file was created, if the file system knows that.
+    fn started(&self) -> Option<DateTime<Utc>> {
+        let file = std::fs::metadata(self.path()).ok()?;
+        Some(file.created().ok()?.into())
     }
 
     /// Whether something was written to the database after `time`.
@@ -115,45 +144,101 @@ impl Db {
 }
 
 /// The project of the nearest folder, from `folder` upwards, that has safety
-/// copies. Call it where no project's memory was found: then that one is lost.
+/// copies but no memory. `config` is the one found for `folder`: its memory is
+/// the shared one then, or that of a project further up.
+///
+/// This does not depend on `safety_copies`, which is not the project's own.
 pub fn lost_memory(folder: &Path, config: &TrazConfig) -> Option<LostMemory> {
-    if config.safety_copies == 0 {
-        return None;
-    }
     let folder = std::fs::canonicalize(folder).ok()?;
-    folder.ancestors().find_map(|project| {
-        let copies = list_backups(&folder_of(project, config)?).ok()?;
-        Some(LostMemory {
-            project: shown(project).into(),
-            copy: copies.into_iter().next()?,
+    let found = holder_of(&config.db_path);
+    folder
+        .ancestors()
+        .take_while(|project| Some(*project) != found.as_deref())
+        .find_map(|project| {
+            let copies = copies_in(&folder_of(project, config)?).ok()?;
+            Some(LostMemory {
+                project: shown(project).into(),
+                copy: copies.into_iter().next()?,
+            })
         })
-    })
 }
 
-/// Which of `copies`, newest first, are not worth keeping.
-fn outdated(copies: &[Backup], days: usize) -> Vec<&Backup> {
-    let day = |copy: &Backup| copy.created_at.with_timezone(&Local).date_naive();
-    let biggest = copies.iter().rev().max_by_key(|copy| copy.size_bytes);
-    let mut seen = Vec::new();
+/// The backups in `dir`, newest first. Those from the future come last: they
+/// were made while the clock was wrong, and are not the newest.
+fn copies_in(dir: &Path) -> Result<Vec<Backup>> {
+    let now = Utc::now();
+    let mut copies = list_backups(dir)?;
+    copies.sort_by_key(|copy| copy.created_at > now);
+    Ok(copies)
+}
+
+/// The safety copies among `copies` that count: not a backup that somebody put
+/// there, and none from the future.
+fn daily(copies: &[Backup], now: DateTime<Utc>) -> Vec<&Backup> {
+    let counts = |copy: &&Backup| copy.kind == BackupKind::Daily && copy.created_at <= now;
+    copies.iter().filter(counts).collect()
+}
+
+/// Which of `copies`, newest first, are not worth keeping. `started` is when
+/// the current memory's database was created: an older copy is of a memory that
+/// was lost.
+fn outdated(
+    copies: &[Backup],
+    days: usize,
+    started: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Vec<&Backup> {
+    let copies = daily(copies, now);
+    // A start in the future says nothing: the clock was wrong.
+    let started = started.filter(|time| *time <= now);
+    let biggest = copies.iter().copied().rev().max_by_key(|c| c.size_bytes);
+
+    let [mut current, mut lost] = [Vec::new(), Vec::new()];
     copies
-        .iter()
+        .into_iter()
         .filter(|copy| {
-            let last_of_its_day = !seen.contains(&day(copy));
+            let (seen, days) = match started {
+                Some(start) if copy.created_at < start => match now - start < KEEP_LOST_FOR {
+                    true => (&mut lost, LOST_DAYS),
+                    false => (&mut lost, 1),
+                },
+                _ => (&mut current, days),
+            };
+            let day = copy.created_at.with_timezone(&Local).date_naive();
+            let last_of_its_day = !seen.contains(&day);
             if last_of_its_day {
-                seen.push(day(copy));
+                seen.push(day);
             }
-            let recent = last_of_its_day && seen.len() <= days;
-            !recent && Some(*copy) != biggest
+            let stays = last_of_its_day && seen.len() <= days;
+            !stays && Some(*copy) != biggest
         })
         .collect()
 }
 
-/// The project that the database at `path` belongs to: the folder that has the
-/// `.traz` folder.
-fn project_of(path: &Path) -> Option<PathBuf> {
+/// The folder that has the `.traz` folder with the database at `path`. `None`
+/// if it is not a project's memory.
+fn holder_of(path: &Path) -> Option<PathBuf> {
     let folder = path.parent().filter(|dir| dir.ends_with(".traz"))?;
-    let folder = std::fs::canonicalize(folder).ok()?;
-    folder.parent().map(Path::to_owned)
+    if path.file_name()? != "traz.db" {
+        return None;
+    }
+    let holder = match folder.parent()? {
+        here if here.as_os_str().is_empty() => Path::new("."),
+        holder => holder,
+    };
+    std::fs::canonicalize(holder).ok()
+}
+
+/// The project that the memory at `path` belongs to. Its `.traz` can be a link:
+/// to the memory of another project, which it shares then, or to a folder with
+/// any name, which says nothing about a project.
+fn project_of(path: &Path) -> Option<PathBuf> {
+    let holder = holder_of(path)?;
+    let memory = std::fs::canonicalize(path.parent()?).ok()?;
+    match memory.parent() {
+        Some(owner) if memory.ends_with(".traz") => Some(owner.to_owned()),
+        _ => Some(holder),
+    }
 }
 
 /// The folder for the copies of `project`, a canonical path.
@@ -231,6 +316,38 @@ mod tests {
             std::fs::rename(&copy.path, copy.path.with_file_name(name)).unwrap();
         }
 
+        /// As if the memory had been started days ago. Linux has no way to
+        /// change when a file was created.
+        #[cfg(any(windows, target_os = "macos"))]
+        fn started_days_ago(&self, days: u64) {
+            #[cfg(target_os = "macos")]
+            use std::os::macos::fs::FileTimesExt;
+            #[cfg(windows)]
+            use std::os::windows::fs::FileTimesExt;
+            let time = SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
+            let file = std::fs::OpenOptions::new().write(true).open(self.db.path());
+            let times = std::fs::FileTimes::new().set_created(time);
+            file.unwrap().set_times(times).unwrap();
+        }
+
+        /// Delete the memory, and start a new one in the same folder.
+        async fn lose_memory(self) -> Self {
+            let Self {
+                db,
+                folder,
+                data,
+                dir,
+            } = self;
+            drop(db);
+            std::fs::remove_dir_all(folder.join(".traz")).unwrap();
+            Self {
+                db: open(&folder, &data).await,
+                folder,
+                data,
+                dir,
+            }
+        }
+
         async fn events_in_copies(&self) -> Vec<u64> {
             let mut events = Vec::new();
             for copy in self.db.safety_copies().unwrap() {
@@ -304,15 +421,39 @@ mod tests {
         assert!(again.written_since(now));
     }
 
-    /// Otherwise there would be no copies until that time.
+    /// Otherwise there would be no copies until that time, and the first one to
+    /// bring back would be an old one.
     #[tokio::test]
     async fn a_copy_from_the_future_does_not_count() {
-        let project = Project::new().await;
+        let mut project = Project::new().await;
+        project.db.config.safety_copies = 1;
         project.add_event("a").await;
         let copy = project.save().await.unwrap();
         project.age(copy, -60 * 24 * 365);
+        project.add_event("b").await;
         assert!(project.save().await.is_some());
         assert_eq!(project.save().await, None);
+        // It stays, in case it is today's clock that is wrong.
+        assert_eq!(project.events_in_copies().await, [2, 1]);
+    }
+
+    /// `traz backup` promises that its backups are never removed.
+    #[tokio::test]
+    async fn a_backup_that_somebody_put_there_stays() {
+        let project = Project::new().await;
+        project.add_event("a").await;
+        let copy = project.save().await.unwrap();
+        let backup = project.db.backup().await.unwrap();
+        let moved = copy.path.with_file_name(backup.file_name());
+        std::fs::rename(&backup.path, &moved).unwrap();
+        // It is no reason to save no copy, either.
+        project.age(copy, 90);
+        project.add_event("b").await;
+        project.save().await.unwrap();
+        assert!(moved.is_file());
+        assert_eq!(project.db.safety_copies().unwrap().len(), 2 + 1);
+        let found = project.db.resolve_backup(&backup.file_name()).unwrap();
+        assert_eq!(found, moved);
     }
 
     /// Notes alone are worth a copy, too.
@@ -341,27 +482,46 @@ mod tests {
         db.config.safety_dir = Some(project.data.clone());
         assert_eq!(db.safety_dir(), None);
         assert!(db.save_safety_copy().await.unwrap().is_none());
+        // Another database in the project's `.traz` is not its memory.
+        let test = project.folder.join(".traz").join("test.db");
+        let mut db = Db::open(&test).await.unwrap();
+        db.config.safety_dir = Some(project.data.clone());
+        assert_eq!(db.safety_dir(), None);
         assert!(!project.data.exists());
+    }
+
+    /// `hour` o'clock on a day in the winter of 2026.
+    fn at(day: u32, hour: u32) -> DateTime<Utc> {
+        let first = Local.with_ymd_and_hms(2026, 1, 1, hour, 0, 0).unwrap();
+        (first + Duration::days(i64::from(day) - 1)).to_utc()
+    }
+
+    /// Which copies are outdated, as "day hour". A copy is its day, its hour and
+    /// its size, and the last one was just saved. The memory began at `started`.
+    fn outdated(
+        copies: &[(u32, u32, usize)],
+        days: usize,
+        started: Option<(u32, u32)>,
+    ) -> Vec<String> {
+        let folder = tempfile::tempdir().unwrap();
+        for &(day, hour, size) in copies {
+            let stamp = at(day, hour).format("%Y%m%dT%H%M%S%3fZ");
+            let path = folder.path().join(format!("daily-{stamp}.db"));
+            std::fs::write(path, vec![0; size]).unwrap();
+        }
+        let started = started.map(|(day, hour)| at(day, hour));
+        let &(day, hour, _) = copies.last().unwrap();
+        let copies = copies_in(folder.path()).unwrap();
+        super::outdated(&copies, days, started, at(day, hour))
+            .into_iter()
+            .map(|copy| copy.created_at.with_timezone(&Local))
+            .map(|time| time.format("%-j %-H").to_string())
+            .collect()
     }
 
     #[test]
     fn the_last_copies_of_the_newest_days_and_the_biggest_one_are_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let outdated = |copies: &[(u32, u32, usize)]| {
-            let folder = tempfile::tempdir_in(&dir).unwrap();
-            for &(day, hour, size) in copies {
-                let time = Local.with_ymd_and_hms(2026, 1, day, hour, 0, 0).unwrap();
-                let stamp = time.to_utc().format("%Y%m%dT%H%M%S%3fZ");
-                let path = folder.path().join(format!("daily-{stamp}.db"));
-                std::fs::write(path, vec![0; size]).unwrap();
-            }
-            let copies = list_backups(folder.path()).unwrap();
-            super::outdated(&copies, 3)
-                .into_iter()
-                .map(|copy| copy.created_at.with_timezone(&Local))
-                .map(|time| time.format("%-d %-H").to_string())
-                .collect::<Vec<_>>()
-        };
+        let outdated = |copies: &[_]| outdated(copies, 3, None);
         assert_eq!(outdated(&[(1, 9, 5), (2, 9, 5), (3, 9, 5)]), [""; 0]);
         assert_eq!(
             outdated(&[(1, 9, 5), (1, 10, 5), (1, 12, 5)]),
@@ -379,9 +539,73 @@ mod tests {
         assert_eq!(outdated(&[(1, 9, 95), (1, 10, 1), (1, 11, 2)]), ["1 10"]);
     }
 
+    /// The setting is lost, too, so only one day may be left of many. And the
+    /// new memory can soon be bigger than the lost one.
+    #[test]
+    fn the_copies_of_a_lost_memory_stay_for_a_month() {
+        let lost = [(1, 9, 5), (2, 9, 5), (3, 9, 5), (3, 11, 6)];
+        let with = |new: &[(u32, u32, usize)]| [&lost[..], new].concat();
+        let started = Some((3, 12));
+        // On the same day, and after four weeks.
+        let copies = with(&[(3, 13, 7), (3, 14, 8)]);
+        assert_eq!(outdated(&copies, 1, started), ["3 13", "3 9"]);
+        let copies = with(&[(31, 9, 9), (32, 9, 9)]);
+        assert_eq!(outdated(&copies, 1, started), ["31 9", "3 9"]);
+        // Later, the last one stays.
+        let copies = with(&[(33, 9, 9), (34, 9, 9)]);
+        let expected = ["33 9", "3 9", "2 9", "1 9"];
+        assert_eq!(outdated(&copies, 1, started), expected);
+        // A start in the future does not count.
+        let copies = with(&[(4, 9, 9)]);
+        let expected = ["3 11", "3 9", "2 9", "1 9"];
+        assert_eq!(outdated(&copies, 1, Some((99, 9))), expected);
+        // Each day looks like a loss, when a tool that syncs makes new files.
+        let copies: Vec<_> = (1..=40).map(|day| (day, 9, 5)).collect();
+        let removed = outdated(&copies, 3, Some((40, 8)));
+        assert_eq!(removed.len(), 40 - 1 - LOST_DAYS);
+        assert_eq!(removed.last().unwrap(), "1 9");
+    }
+
+    #[tokio::test]
+    async fn a_small_lost_memory_is_not_pushed_out() {
+        let project = Project::new().await;
+        project.add_event("lost").await;
+        let lost = project.save().await.unwrap();
+        project.age(lost, 61);
+        let project = project.lose_memory().await;
+        if project.db.started().is_none() {
+            return; // Not every file system knows when a file was created.
+        }
+        // On the same day, and as big.
+        project.add_event("new").await;
+        project.save().await.unwrap();
+        assert_eq!(project.events_in_copies().await, [1, 1]);
+    }
+
+    /// It is the new database that is copied. Windows does not delete an open
+    /// file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_with_a_deleted_database_saves_no_empty_copy() {
+        let project = Project::new().await;
+        project.add_event("a").await;
+        let copy = project.save().await.unwrap();
+        project.age(copy, 90);
+        std::fs::remove_dir_all(project.folder.join(".traz")).unwrap();
+        let new = open(&project.folder, &project.data).await;
+        assert!(!project.db.is_empty().await.unwrap());
+        assert_eq!(project.save().await, None);
+        let copies = new.safety_copies().unwrap();
+        assert_eq!(copies.len(), 1);
+        let content = new.inspect_backup(&copies[0].path).await.unwrap();
+        assert_eq!(content.events, 1);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
     async fn outdated_copies_are_removed() {
         let project = Project::new().await;
+        project.started_days_ago(20);
         for minutes in [9, 7, 5, 3, 1].map(|days| days * 24 * 60) {
             project.add_event("a").await;
             project.age(project.save().await.unwrap(), minutes);
@@ -424,6 +648,66 @@ mod tests {
         assert_eq!(restored.restored_events, 2);
         assert!(copy.is_file(), "the copy stays");
         drop(db);
+    }
+
+    /// A folder in a project can have a memory of its own. Without it, traz uses
+    /// the one of the project.
+    #[tokio::test]
+    async fn a_lost_memory_inside_another_project_is_found() {
+        let project = Project::new().await;
+        project.add_event("a").await;
+        project.save().await.unwrap();
+        let api = project.folder.join("api");
+        let db = open(&api, &project.data).await;
+        let [tool, kind, title] = ["cli", "note", "b"].map(String::from);
+        let event = traz_core::Event::new(tool, kind, title, None, None, None);
+        db.insert_event(&event).await.unwrap();
+        let saved = db.save_safety_copy().await.unwrap().unwrap();
+        let mut config = db.config.clone();
+        let find = |folder: &Path, config: &TrazConfig| {
+            lost_memory(folder, config).map(|lost| lost.copy.path)
+        };
+        config.db_path = db.path().to_owned();
+        assert_eq!(find(&api, &config), None);
+        drop(db);
+        std::fs::remove_dir_all(api.join(".traz")).unwrap();
+
+        config.db_path = project.db.path().to_owned();
+        assert_eq!(find(&api, &config).as_ref(), Some(&saved.path));
+        assert_eq!(find(&project.folder, &config), None);
+        // The setting is that of the memory in use, not of the lost one.
+        config.safety_copies = 0;
+        assert_eq!(find(&api, &config), Some(saved.path));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_leads_to_the_copies_of_the_right_project() {
+        use std::os::unix::fs::symlink;
+        let project = Project::new().await;
+        project.add_event("a").await;
+        project.save().await.unwrap();
+        // Two projects whose memories are in one other place.
+        let mut names = Vec::new();
+        for name in ["one", "two"] {
+            let memory = project.dir.path().join("memories").join(name);
+            let folder = project.dir.path().join(name);
+            std::fs::create_dir_all(&memory).unwrap();
+            std::fs::create_dir(&folder).unwrap();
+            symlink(&memory, folder.join(".traz")).unwrap();
+            let copies = open(&folder, &project.data).await.safety_dir().unwrap();
+            names.push(copies.file_name().unwrap().to_str().unwrap().to_owned());
+        }
+        assert!(names[0].starts_with("one-") && names[1].starts_with("two-"));
+        // A worktree that uses the memory of its project.
+        let worktree = project.dir.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        symlink(project.folder.join(".traz"), worktree.join(".traz")).unwrap();
+        let db = open(&worktree, &project.data).await;
+        assert_eq!(db.safety_dir(), project.db.safety_dir());
+        let mut config = db.config.clone();
+        config.db_path = db.path().to_owned();
+        assert_eq!(lost_memory(&worktree, &config), None);
     }
 
     #[tokio::test]

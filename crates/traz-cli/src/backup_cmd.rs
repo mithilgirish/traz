@@ -26,7 +26,10 @@ pub async fn run_backup(db: &Db, list: bool) -> Result<()> {
                 println!("    {}", describe(backup));
             }
         }
-        let copies = db.safety_copies()?;
+        let copies = db.safety_copies().unwrap_or_else(|e| {
+            print_warning(&format!("Could not list the safety copies: {e:#}"));
+            Vec::new()
+        });
         if let Some(dir) = db.safety_dir().filter(|_| !copies.is_empty()) {
             print_info(&format!(
                 "{} safety cop{} outside the project, in {}:",

@@ -83,13 +83,13 @@ async fn run() -> Result<()> {
 
             let db_existed = config.db_path.exists();
             let db = Arc::new(Db::open(&config.db_path).await?);
-            safety_cmd::warn_about_loss(&command, &config);
-            let meanwhile = safety_cmd::runs_for_hours(&command);
-            if meanwhile {
+            safety_cmd::warn_about_loss(Some(&command), &config);
+            if safety_cmd::runs_for_hours(&command) {
                 safety_cmd::save_meanwhile(&db);
             }
+            let saves_a_copy = safety_cmd::saves_a_copy(&command);
             run_command(command, &config, db.clone(), db_existed).await?;
-            if !meanwhile {
+            if saves_a_copy {
                 safety_cmd::save(&db).await;
             }
         }
@@ -141,7 +141,7 @@ async fn run_command(
             } else {
                 Confirmation::Unavailable
             };
-            safety_cmd::offer_lost_memory(&db, confirmation).await?;
+            safety_cmd::offer_lost_memory(&db, confirmation).await;
 
             if with_embeddings {
                 println!("  Downloading embedding model (all-MiniLM-L6-v2, ~90MB)...");
@@ -1031,6 +1031,7 @@ async fn run_command(
 
             let mut db_healthy = false;
             let mut fts5_supported = false;
+            let mut copies_work = true;
 
             match Db::open(&config.db_path).await {
                 Ok(database) => {
@@ -1049,7 +1050,7 @@ async fn run_command(
                     }
 
                     print_doctor_backups(&database);
-                    safety_cmd::print_doctor_safety(&database);
+                    copies_work = safety_cmd::print_doctor_safety(&database).await;
                     print_doctor_capture();
                 }
                 Err(e) => {
@@ -1094,7 +1095,11 @@ async fn run_command(
             // Summary
             println!("\n  ──────────────────────────────────────────────────────────");
 
-            if db_healthy && fts5_supported && (!embeddings_enabled || model_ok) {
+            if db_healthy && fts5_supported && !copies_work {
+                println!(
+                    "  {YELLOW}⚠ No safety copy of this memory can be saved. The reason is above.{RESET}"
+                );
+            } else if db_healthy && fts5_supported && (!embeddings_enabled || model_ok) {
                 println!(
                     "  {GREEN}🎉 Everything looks solid! traz is fully healthy on this machine.{RESET}"
                 );
@@ -1130,15 +1135,7 @@ async fn run_command(
         }
 
         Commands::Mcp => {
-            let lost = safety_cmd::lost_memory(config);
-            let notice = lost.map(|lost| {
-                format!(
-                    "Tell the user: {} Until then you see the memory shared by all folders \
-                     without one of their own.",
-                    safety_cmd::describe_loss(&lost)
-                )
-            });
-            traz_mcp::run_mcp_server(db, notice).await?;
+            traz_mcp::run_mcp_server(db, safety_cmd::notice_of_loss(config)).await?;
         }
 
         Commands::Hook { platform, event } => {
@@ -1172,6 +1169,7 @@ async fn run_command(
 async fn run_interactive() -> Result<()> {
     let config = TrazConfig::resolve();
     let db = Arc::new(Db::open(&config.db_path).await?);
+    safety_cmd::warn_about_loss(None, &config);
     safety_cmd::save_meanwhile(&db);
 
     let is_first_run = db.count_events().await.unwrap_or(0) == 0;
@@ -1333,6 +1331,7 @@ async fn run_interactive() -> Result<()> {
         }
     }
 
+    safety_cmd::save(&db).await;
     Ok(())
 }
 

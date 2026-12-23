@@ -29,9 +29,9 @@ pub struct TrazConfig {
     /// project, one a day. `0` turns them off.
     #[serde(default = "default_safety_copies")]
     pub safety_copies: usize,
-    /// Where the safety copies of all projects go: `$TRAZ_SAFETY_DIR`, or a
-    /// folder in the user's data folder. Not in `config.toml`, because that
-    /// file gets lost together with the memory.
+    /// Where the safety copies of all projects go: `$TRAZ_SAFETY_DIR`, if that
+    /// is a full path, or a folder in the user's data folder. Not in
+    /// `config.toml`, because that file gets lost together with the memory.
     #[serde(skip)]
     pub safety_dir: Option<PathBuf>,
 }
@@ -138,8 +138,10 @@ impl TrazConfig {
         // Final enforcement of the resolved db_path
         config.db_path = db_path;
 
-        config.safety_dir = match std::env::var_os("TRAZ_SAFETY_DIR") {
-            Some(dir) if !dir.is_empty() => Some(dir.into()),
+        config.safety_dir = match std::env::var_os("TRAZ_SAFETY_DIR").map(PathBuf::from) {
+            // Any other would be a new folder for every place that traz runs in,
+            // most of them inside the project.
+            Some(dir) if dir.is_absolute() => Some(dir),
             _ => shared_dir().map(|dir| dir.join("safety")),
         };
 
@@ -297,6 +299,23 @@ mod tests {
         assert_eq!(config.confirm_above, DEFAULT_CONFIRM_ABOVE);
 
         let _ = fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn test_config_safety_dir_is_a_full_path() {
+        let _environment = environment();
+        let full = env::temp_dir().join("traz-copies");
+        let safety_dir = |value: &Path| {
+            unsafe { env::set_var("TRAZ_SAFETY_DIR", value) };
+            let config = TrazConfig::load_or_default(PathBuf::from("no-such-folder/traz.db"));
+            unsafe { env::remove_var("TRAZ_SAFETY_DIR") };
+            config.safety_dir
+        };
+        assert_eq!(safety_dir(&full).as_ref(), Some(&full));
+        for other in ["", "traz-copies", "../traz-copies"] {
+            let used = safety_dir(Path::new(other));
+            assert!(used.is_none_or(|dir| dir.is_absolute() && dir != full));
+        }
     }
 
     #[test]
