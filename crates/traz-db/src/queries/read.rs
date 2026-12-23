@@ -108,6 +108,31 @@ impl Db {
         })
     }
 
+    /// The commits that were recorded last, the newest first: the hash of each
+    /// (a short one in events of old versions) and when it was recorded.
+    pub async fn recorded_commits(&self, limit: u32) -> Result<Vec<(String, DateTime<Utc>)>> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT hash, created_at FROM (
+                     SELECT id, created_at, CASE WHEN json_valid(metadata) THEN
+                         COALESCE(json_extract(metadata, '$.commit'),
+                                  json_extract(metadata, '$.commit_hash')) END AS hash
+                     FROM events WHERE type = 'commit')
+                 WHERE typeof(hash) = 'text' AND length(hash) >= 7
+                 ORDER BY id DESC LIMIT ?1",
+                libsql::params![limit],
+            )
+            .await?;
+        let mut commits = Vec::new();
+        while let Some(row) = rows.next().await? {
+            if let Ok(at) = DateTime::parse_from_rfc3339(&row.get::<String>(1)?) {
+                commits.push((row.get(0)?, at.with_timezone(&Utc)));
+            }
+        }
+        Ok(commits)
+    }
+
     /// A number that changes whenever another connection or process commits
     /// to this database (SQLite's `PRAGMA data_version`). It does not change
     /// for this connection's own writes. Lets a viewer notice new events

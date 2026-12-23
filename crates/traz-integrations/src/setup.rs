@@ -69,6 +69,14 @@ impl Tool {
         })
     }
 
+    /// The tool that records events under `name`: one of its command-line
+    /// names, or the name its MCP client sends, such as `codex-mcp-client`.
+    pub fn from_client(name: &str) -> Option<Tool> {
+        let name = name.split("-mcp-client").next().unwrap_or(name);
+        let name = name.strip_suffix("-client").unwrap_or(name);
+        Tool::from_id(name.strip_suffix("-vscode").unwrap_or(name))
+    }
+
     /// Tools traz still sets up by name (`traz setup gemini`,
     /// `--tools gemini`) but no longer finds and offers by itself.
     ///
@@ -530,6 +538,25 @@ fn hooks_point_at(env: &Env) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_is_known_by_the_name_of_its_client() {
+        for (name, tool) in [
+            ("claude-code", Some(Tool::ClaudeCode)),
+            ("Claude", Some(Tool::ClaudeCode)),
+            ("codex-mcp-client", Some(Tool::Codex)),
+            ("cursor-vscode", Some(Tool::Cursor)),
+            ("antigravity-client", Some(Tool::Antigravity)),
+            ("gemini-cli-mcp-client", Some(Tool::GeminiCli)),
+            ("gemini-cli-mcp-client-traz", Some(Tool::GeminiCli)),
+            ("opencode", Some(Tool::OpenCode)),
+            ("claude-ai", None),
+            ("git", None),
+            ("", None),
+        ] {
+            assert_eq!(Tool::from_client(name), tool, "{name}");
+        }
+    }
 
     struct Fixture {
         root: PathBuf,

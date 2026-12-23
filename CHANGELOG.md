@@ -15,6 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - Deleted notes can be brought back for 30 days. Backups hold the notes, and `traz restore` adds missing ones without replacing later changes.
 - **Safety copies**: every day, a copy of each project's memory goes to your user data folder, because `git clean -xdf` or deleting the folder removes `.traz/` together with its backups. If a project's memory is missing, traz says so, and `traz init` offers to bring it back. `traz backup --list`, `traz restore` and `traz doctor` include the copies. `safety_copies` in `config.toml` sets how many days to keep (default 3, `0` turns them off), and `TRAZ_SAFETY_DIR` where they go (#77).
 - **Saved prompts**: traz can save every prompt you give Claude Code, with the start of the reply, the branch and commit, the files it changed and the event that holds the change. Each has a number, such as `p12`. It is off until you say yes: `traz init` asks once, and `traz prompts on` and `off` change it. `traz prompts` lists them and has `search`, `show` and `delete`. Agents can read them with the MCP tool `traz_prompts`, which exists only while this is on. Prompts are kept apart from the timeline and are never added to an agent's context (#80).
+- **Cuby in the header of `traz tui`**: the logo has a face that shows at a glance how traz is doing, and Cuby says who saved what: “Got it! Claude Code saved #142.” It turns red when something is not recorded any more, such as commits because a git hook is gone or failed, and says which command helps. Without that, a missing hook looked like a quiet day. `s` opens the settings, where Cuby can be turned off (#81).
 - MCP: `traz_rollback`, `traz_rollup` and `traz_compress` accept `dry_run: true`, which lists the events they would delete and deletes nothing. Deleting more than 20 events needs `confirm: true`; without it the call is refused and says what it would delete. `confirm_above` in `config.toml` changes the limit (#38).
 - MCP: `traz_search` accepts `limit`, `format` (`markdown`, `dense` or `toon`) and `max_tokens` (#12).
 - `traz_diff` over MCP and `traz diff <id> <file>` return the change of one file or folder. `traz_diff` also accepts `max_tokens` (#78).
@@ -27,9 +28,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - MCP: `traz_show` leaves out a code change of more than 1,000 tokens and shows how many lines changed in each file instead. `traz_diff` returns 8,000 tokens at most and names the files that it left out. A large commit used to return everything, up to 53,000 tokens in traz's own history (#78).
 - `traz show` prints the changed lines of each file (#78).
 - `traz delete`, `undo`, `rewind`, `rollback`, `rollup` and `compress` list the events they will delete and ask first. `--yes` skips the question. **Scripts, and AI agents that run these commands, must now pass `--yes`**: without a terminal and without `--yes`, nothing is deleted and the command fails (#38).
+- `traz init --no-hooks` is remembered in `config.toml` (`git_hooks = false`), and `traz doctor` no longer calls these hooks missing (#81).
 - `traz_compress` and `traz_delete` refuse arguments they do not know, as `traz_rollback` and `traz_rollup` already did, so a misspelled `dryRun` cannot delete anything (#38).
 
 ### Fixed
+- TUI: what you change in the settings is there the next time, in every project, and the settings window no longer cuts off its text (#81).
+- `traz cuby dance` cleared the terminal, showed made-up numbers and left a menu that did nothing. Cuby now dances below the command and leaves the rest of the terminal alone (#81).
 - TUI: a search result that was older than the events loaded in the list could not be opened, and `Esc` quit traz instead of clearing a search kept with `Enter` (#76).
 - TUI on Windows: pasted text was read as keys, so a paste into the timeline could run commands such as deleting an event. It now goes only where text is typed, and is ignored elsewhere. Characters typed with AltGr, such as `@` on many keyboards, were ignored in the compress summary (#76).
 - TUI: event details, settings and dialogs had white text in the light theme, too pale to read (#76).
@@ -41,6 +45,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A line break in a stored title, summary, file name or tag could make one event look like several in markdown and `dense` output, and `dense` output swapped the tool and the event type when the budget was small (#12).
 - A `config.toml` that sets only some settings was ignored: it needed `db_path` and `api_port`. Settings left out now keep their defaults (#38).
 - Windows: traz could crash with an access violation, or fail with "bad parameter or other API misuse", after closing a database connection, as it does after every backup. libSQL closed each connection twice; libSQL 0.10.0 closes it once, and traz now uses it (#68).
+
+### Removed
+- `traz cuby mood premium`, a joke that asked for Bitcoin (#81).
 
 ## [0.1.1] — 2026-12-21
 

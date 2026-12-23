@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crossterm::event::Event;
-use traz_core::Note;
+use traz_core::{Note, TuiSettings};
 use traz_db::SavedNote;
 
 pub mod app;
+pub mod cuby;
 pub mod cuby_tui;
 pub mod diff;
 pub mod editor;
@@ -97,16 +98,36 @@ pub async fn edit_note(db_path: PathBuf, note: Option<Note>) -> Result<Option<Sa
 /// Open the database and load the newest page of events (all branches, hook
 /// events included) and the notes.
 async fn load_app(db_path: &Path) -> Result<App> {
+    let project = db_path.parent().unwrap_or(Path::new("."));
+    let shared = TuiSettings::dir().unwrap_or_else(|| project.to_path_buf());
+    load_app_with(db_path, &shared).await
+}
+
+/// The same, with the settings that are saved in the folder `shared`.
+async fn load_app_with(db_path: &Path, shared: &Path) -> Result<App> {
     let db = traz_db::Db::open(db_path).await?;
-    let theme = db_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("theme.json");
     let events = db.get_latest_events(timeline::PAGE_SIZE).await?;
     let total_count = db.count_events().await.unwrap_or(0);
-    let mut app = App::new(db, events, total_count, theme);
+    let project = db_path.parent().unwrap_or(Path::new("."));
+    let mut app = App::new(db, events, total_count, theme_file(project, shared));
+    match TuiSettings::load(shared) {
+        Ok(settings) => app.settings = settings,
+        Err(e) => app.set_status(&format!("✗ {}", app::in_one_line(&e))),
+    }
+    app.settings_dir = Some(shared.to_path_buf());
     notes::reload(&mut app).await?;
     Ok(app)
+}
+
+/// The file with the user's own colours: that of the project, if it has one,
+/// or the one for all projects.
+fn theme_file(project: &Path, shared: &Path) -> PathBuf {
+    let own = project.join("theme.json");
+    if own.exists() {
+        own
+    } else {
+        shared.join("theme.json")
+    }
 }
 
 /// Take over the terminal until the user quits.
@@ -133,6 +154,7 @@ async fn event_loop(
         // user for; the next one retries.
         let _ = app.poll_for_changes().await;
         notes::autosave(app).await;
+        cuby::watch(app).await;
 
         terminal.draw(|f| draw(f, app))?;
 
@@ -157,4 +179,86 @@ fn read_events() -> Result<Vec<Event>> {
         wait = Duration::from_millis(if pasting { 20 } else { 0 });
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyCode;
+    use traz_core::TuiTheme;
+
+    async fn press(app: &mut App, keys: &str) {
+        for key in keys.chars() {
+            let key = if key == '<' {
+                KeyCode::Esc
+            } else {
+                KeyCode::Char(key)
+            };
+            input::handle_input(app, key.into()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_are_there_the_next_time_in_every_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("user");
+        let [one, two] = ["one", "two"].map(|p| dir.path().join(p).join("traz.db"));
+
+        let mut app = load_app_with(&one, &shared).await.unwrap();
+        assert_eq!(app.settings, TuiSettings::default());
+        press(&mut app, "s jj j <").await;
+        let light = TuiSettings {
+            theme: TuiTheme::Light,
+            timeline_line: true,
+            event_ids: false,
+            cuby: false,
+        };
+        assert_eq!(app.settings, light);
+        assert_eq!(app.not_saved, None);
+        drop(app);
+
+        let mut app = load_app_with(&two, &shared).await.unwrap();
+        assert_eq!(app.settings, light);
+        // The user's own colours are for every project, too…
+        press(&mut app, "s <").await;
+        assert_eq!(app.settings.theme, TuiTheme::Custom);
+        assert!(shared.join("theme.json").exists());
+        drop(app);
+        let app = load_app_with(&one, &shared).await.unwrap();
+        assert_eq!(app.settings.theme, TuiTheme::Custom);
+        assert_eq!(app.custom_theme_path, shared.join("theme.json"));
+        drop(app);
+        // …unless a project has its own.
+        let own = one.with_file_name("theme.json");
+        std::fs::write(&own, "{}").unwrap();
+        let app = load_app_with(&one, &shared).await.unwrap();
+        assert_eq!(app.custom_theme_path, own);
+    }
+
+    #[tokio::test]
+    async fn a_setting_that_cannot_be_saved_still_counts_for_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tui.toml");
+        std::fs::write(&file, "theme = \"blue\"\n").unwrap();
+        let mut app = load_app_with(&dir.path().join("traz.db"), dir.path())
+            .await
+            .unwrap();
+        let said = app.status_message.clone().unwrap();
+        assert!(said.contains("tui.toml is invalid"), "{said}");
+        assert!(!said.contains('\n'), "{said:?}");
+        press(&mut app, "sj ").await;
+        assert!(!app.settings.timeline_line);
+        let why = app.not_saved.clone().unwrap();
+        assert!(why.contains("was not changed"), "{why}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "theme = \"blue\"\n"
+        );
+        // With the file repaired, the next change is saved.
+        std::fs::write(&file, "").unwrap();
+        press(&mut app, " ").await;
+        assert_eq!(app.not_saved, None);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(saved, "timeline_line = true\n");
+    }
 }

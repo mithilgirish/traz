@@ -188,6 +188,9 @@ async fn run_command(
                 }
             }
 
+            if let Err(e) = config.clone().set_git_hooks(!no_hooks) {
+                print_warning(&format!("Could not save the choice about git hooks: {e:#}"));
+            }
             if !no_hooks {
                 let bin = std::env::current_exe().unwrap_or_else(|_| "traz".into());
                 match traz_integrations::git::install_hooks(std::path::Path::new("."), &bin) {
@@ -1064,7 +1067,7 @@ async fn run_command(
 
                     print_doctor_backups(&database);
                     copies_work = safety_cmd::print_doctor_safety(&database).await;
-                    print_doctor_capture();
+                    print_doctor_capture(config.git_hooks);
                     println!(
                         "     - Your Prompts:     {DIM}{}{RESET}",
                         prompt_cmd::describe(&database).await?
@@ -1466,10 +1469,10 @@ fn safe_write(path: &std::path::Path, content: &str, append: bool) -> std::io::R
     }
 }
 
-/// The backup lines of `traz doctor`.
 /// Report whether git commits and Claude Code turns are being recorded
-/// for the repository in the current directory.
-fn print_doctor_capture() {
+/// for the repository in the current directory, which may not want its
+/// commits recorded.
+fn print_doctor_capture(wants_git_hooks: bool) {
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
     let Some(root) = traz_integrations::git::repo_root_of_cwd() else {
@@ -1495,6 +1498,9 @@ fn print_doctor_capture() {
             Some(custom) => println!(
                 "     - Git Hooks:        {YELLOW}⚠ Not installed: git uses the hooks in `{custom}` \
                  (core.hooksPath).{RESET} Add `traz capture` to its post-commit hook to record commits."
+            ),
+            None if !wants_git_hooks && hooks.iter().all(|(_, on)| !on) => println!(
+                "     - Git Hooks:        {DIM}Not installed. Run `traz init` if you want them after all.{RESET}"
             ),
             None => println!(
                 "     - Git Hooks:        {YELLOW}⚠ Missing: {}{RESET}. Run `traz init` to install them.",
@@ -1524,6 +1530,7 @@ fn print_doctor_capture() {
     }
 }
 
+/// The backup lines of `traz doctor`.
 fn print_doctor_backups(db: &Db) {
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();

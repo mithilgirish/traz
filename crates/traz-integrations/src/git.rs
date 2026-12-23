@@ -32,7 +32,7 @@ const PATCH: [&str; 4] = [
 
 /// Run git with `args` in `dir` (the current directory if `None`) and
 /// return its stdout.
-fn git_in(dir: Option<&Path>, args: &[&str]) -> Result<String> {
+pub(crate) fn git_in(dir: Option<&Path>, args: &[&str]) -> Result<String> {
     let mut cmd = git_command();
     if let Some(dir) = dir {
         cmd.current_dir(dir);

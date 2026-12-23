@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use traz_core::Event;
+use traz_core::{Event, TuiSettings, TuiTheme};
 use traz_db::Db;
+
+use crate::cuby::{News, Watch};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfirmAction {
@@ -51,12 +53,22 @@ impl CompressDialog {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ThemeOption {
-    Dark,
-    Light,
-    Custom,
+/// A row of the settings window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setting {
+    Theme,
+    TimelineLine,
+    EventIds,
+    Cuby,
 }
+
+/// The rows, in their order.
+pub const SETTINGS: [Setting; 4] = [
+    Setting::Theme,
+    Setting::TimelineLine,
+    Setting::EventIds,
+    Setting::Cuby,
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppMode {
@@ -87,13 +99,15 @@ pub struct App {
     /// in which case the rewind is refused.
     pub branch_probe: fn() -> anyhow::Result<Option<String>>,
 
-    // Aesthetic Preference Switches
-    pub is_dark_mode: bool,
-    pub theme_option: ThemeOption,
+    /// How traz looks: what the settings window changes.
+    pub settings: TuiSettings,
+    /// The folder where they are saved. Without one they are not.
+    pub settings_dir: Option<std::path::PathBuf>,
+    /// Why the last change could not be saved.
+    pub not_saved: Option<String>,
     pub custom_theme_path: std::path::PathBuf,
-    pub show_timeline: bool,
-    pub show_gutters: bool,
-    pub selected_setting: usize, // Index for selected setting in settings modal (0 to 2)
+    /// The selected row of the settings window, one of [`SETTINGS`].
+    pub selected_setting: usize,
     /// The key list is shown over the current screen.
     pub show_help: bool,
     /// How many of the newest events are loaded; grows a page at a time.
@@ -107,8 +121,10 @@ pub struct App {
     pub keys_down: Vec<char>,
     /// Events that arrived while traz was open, and when.
     pub fresh: HashMap<i64, Instant>,
-    /// How many events arrived in the last refresh, shown briefly.
-    pub new_arrivals: Option<(usize, Instant)>,
+    /// The events that arrived last, shown briefly.
+    pub new_arrivals: Option<News>,
+    /// Whether traz still records what it recorded before.
+    pub watch: Watch,
     /// The internal notes and their page.
     pub notes: crate::notes::NotesPage,
     /// The page traz was started on ([`AppMode::List`] or [`AppMode::Notes`]).
@@ -117,9 +133,6 @@ pub struct App {
 
 /// How often the list checks the database for changes made elsewhere.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(2);
-
-/// How long the "+N new" note stays in the header.
-const ARRIVAL_NOTE: Duration = Duration::from_secs(6);
 
 impl App {
     pub fn new(
@@ -142,11 +155,10 @@ impl App {
             db,
             total_count,
             branch_probe: traz_integrations::git::branch_for_deletion,
-            is_dark_mode: true,
-            theme_option: ThemeOption::Dark,
+            settings: TuiSettings::default(),
+            settings_dir: None,
+            not_saved: None,
             custom_theme_path,
-            show_timeline: true,
-            show_gutters: true,
             selected_setting: 0,
             show_help: false,
             load_limit: crate::timeline::PAGE_SIZE,
@@ -155,6 +167,7 @@ impl App {
             keys_down: Vec::new(),
             fresh: HashMap::new(),
             new_arrivals: None,
+            watch: Watch::default(),
             notes: Default::default(),
             home: AppMode::List,
         }
@@ -188,11 +201,59 @@ impl App {
             .is_some_and(|at| at.elapsed() < Duration::from_secs(crate::timeline::FRESH_SECS))
     }
 
-    /// How many events arrived in the last refresh, while that is news.
-    pub fn arrivals(&self) -> Option<usize> {
-        self.new_arrivals
-            .filter(|(_, at)| at.elapsed() < ARRIVAL_NOTE)
-            .map(|(n, _)| n)
+    /// The events that arrived last, while that is news.
+    pub fn news(&self) -> Option<&News> {
+        self.new_arrivals.as_ref().filter(|news| news.is_fresh())
+    }
+
+    /// Change the selected setting to its next value, and save it.
+    pub fn change_setting(&mut self) {
+        let before = self.settings.clone();
+        let settings = &mut self.settings;
+        let changed = match SETTINGS[self.selected_setting] {
+            Setting::Theme => {
+                settings.theme = match settings.theme {
+                    TuiTheme::Dark => TuiTheme::Light,
+                    TuiTheme::Light => TuiTheme::Custom,
+                    TuiTheme::Custom => TuiTheme::Dark,
+                };
+                match settings.theme {
+                    TuiTheme::Dark => "The theme is Catppuccin Dark",
+                    TuiTheme::Light => "The theme is Catppuccin Light",
+                    TuiTheme::Custom => {
+                        write_theme_template(&self.custom_theme_path);
+                        "The theme is your own, from theme.json"
+                    }
+                }
+            }
+            Setting::TimelineLine => {
+                settings.timeline_line = !settings.timeline_line;
+                match settings.timeline_line {
+                    true => "The timeline has its line",
+                    false => "The timeline has no line",
+                }
+            }
+            Setting::EventIds => {
+                settings.event_ids = !settings.event_ids;
+                match settings.event_ids {
+                    true => "Event IDs are shown",
+                    false => "Event IDs are hidden",
+                }
+            }
+            Setting::Cuby => {
+                settings.cuby = !settings.cuby;
+                match settings.cuby {
+                    true => "Cuby is back",
+                    false => "Cuby is off",
+                }
+            }
+        };
+        let saved = match &self.settings_dir {
+            Some(dir) => self.settings.save(&before, dir),
+            None => Ok(()),
+        };
+        self.not_saved = saved.err().map(|e| in_one_line(&e));
+        self.set_status(&format!("✓ {changed}"));
     }
 
     /// Load the next page of older events, keeping the selection.
@@ -221,14 +282,14 @@ impl App {
         if mark_new {
             let now = Instant::now();
             let newest_known = known.iter().max().copied().unwrap_or(0);
-            let arrived: Vec<i64> = events
+            let arrived: Vec<&Event> = events
                 .iter()
-                .filter_map(|e| e.id)
-                .filter(|id| *id > newest_known && !known.contains(id))
+                .filter(|e| e.id.is_some_and(|id| id > newest_known))
                 .collect();
             if !arrived.is_empty() {
-                self.new_arrivals = Some((arrived.len(), now));
-                self.fresh.extend(arrived.into_iter().map(|id| (id, now)));
+                self.new_arrivals = Some(News::new(&arrived));
+                let ids = arrived.iter().filter_map(|e| e.id);
+                self.fresh.extend(ids.map(|id| (id, now)));
             }
         }
         let horizon = Duration::from_secs(crate::timeline::FRESH_SECS);
@@ -265,6 +326,10 @@ impl App {
         if changed {
             self.refresh(true).await?;
             crate::notes::refresh(self).await?;
+            if self.watch.stopped.is_some() {
+                // It may be recording again.
+                self.watch.hurry();
+            }
         }
         Ok(())
     }
@@ -329,6 +394,37 @@ impl App {
     }
 }
 
+/// An error without the lines that show the place in the file.
+pub fn in_one_line(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    text.lines().next().unwrap_or_default().to_owned()
+}
+
+/// Write a `theme.json` to start from, if there is none.
+fn write_theme_template(path: &std::path::Path) {
+    if path.exists() {
+        return;
+    }
+    let template = serde_json::json!({
+        "bg_dark": "#1a1b26",
+        "panel_bg": "#1f2335",
+        "sel_bg": "#33467c",
+        "text_muted": "#565f89",
+        "text_main": "#c0caf5",
+        "blue": "#7aa2f7",
+        "green": "#9ece6a",
+        "pink": "#bb9af3",
+        "yellow": "#e0af68",
+        "red": "#f7768e"
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&template) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, text);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,8 +465,7 @@ mod tests {
         assert_eq!(app.mode, AppMode::List);
         assert_eq!(app.search_query, "");
         assert!(app.status_message.is_none());
-        assert!(app.is_dark_mode);
-        assert_eq!(app.theme_option, ThemeOption::Dark);
+        assert_eq!(app.settings, TuiSettings::default());
         assert_eq!(app.custom_theme_path, custom_theme);
 
         // Close the database first: Windows cannot delete an open file.

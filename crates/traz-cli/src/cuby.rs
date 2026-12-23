@@ -42,7 +42,6 @@ pub fn colorize_ascii_line(
                 "focused" | "determined" => "=  =",
                 "derp" | "buggy" => "O  o",
                 "chill" | "content" => "~  ~",
-                "premium" | "monetized" => "$  $",
                 _ => "■  ■",
             };
 
@@ -75,7 +74,7 @@ pub fn print_cuby_side_by_side(expression: &str, text_lines: &[String]) {
         "happy" | "curious" | "excited" | "starstruck" => CYAN,
         "sad" | "sleepy" | "crying" | "overwhelmed" => BLUE,
         "angry" | "scowling" | "error" | "offline" => MAGENTA,
-        "dizzy" | "confused" | "premium" | "monetized" => YELLOW,
+        "dizzy" | "confused" => YELLOW,
         "chill" | "content" => CYAN,
         _ => BLUE,
     };
@@ -331,8 +330,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
                     format!("{}Which mood?{} 🤔", BOLD, RESET),
                     "Tell me which mood to show! Available moods:".to_string(),
                     "  neutral, happy, sad, angry, surprised, wink, suspicious,".to_string(),
-                    "  error, excited, dizzy, asleep, crying, focused, derp, chill, premium"
-                        .to_string(),
+                    "  error, excited, dizzy, asleep, crying, focused, derp, chill".to_string(),
                 ];
                 print_cuby_side_by_side("curious", &lines);
                 return Ok(());
@@ -365,15 +363,16 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
                 "focused" | "determined" => "Laser focus engaged. Let's squash some bugs.",
                 "derp" | "buggy" => "I am a potato. Beep boop potato.",
                 "chill" | "content" => "Code is compiling, tests are passing. Life is good.",
-                "premium" | "monetized" => "To unlock advanced memories, please insert 0.0001 BTC.",
                 _ => "",
             };
 
             if quote.is_empty() {
                 let lines = vec![
                     format!("{}Invalid mood: '{}'{} 😵", BOLD, requested_mood, RESET),
-                    "Valid moods: neutral, happy, sad, angry, surprised, wink, suspicious,".to_string(),
-                    "             error, excited, dizzy, asleep, crying, focused, derp, chill, premium".to_string(),
+                    "Valid moods: neutral, happy, sad, angry, surprised, wink, suspicious,"
+                        .to_string(),
+                    "             error, excited, dizzy, asleep, crying, focused, derp, chill"
+                        .to_string(),
                 ];
                 print_cuby_side_by_side("derp", &lines);
             } else {
@@ -396,7 +395,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
         }
 
         "dance" | "disco" => {
-            play_dance_animation(80, 20, 50)?;
+            dance();
         }
 
         "sing" | "song" | "poem" => {
@@ -464,7 +463,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
                     CYAN, RESET
                 ),
                 format!(
-                    "  {}cuby mood <mood>{} - Force me into any of my 16 expressions!",
+                    "  {}cuby mood <mood>{} - Force me into any of my 15 expressions!",
                     CYAN, RESET
                 ),
             ];
@@ -473,26 +472,6 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
     }
 
     Ok(())
-}
-
-fn draw_bar(percentage: u32) -> String {
-    let filled = (percentage / 10) as usize;
-    let empty = 10 - filled;
-    format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
-}
-
-fn get_status_commentary(happiness: u32, hunger: u32, brain_power: u32) -> &'static str {
-    if hunger > 70 {
-        "I'm starving! Feed me some delicious traces! 🍕"
-    } else if happiness < 40 {
-        "I'm feeling a bit lonely... Could you pet me? 🥺"
-    } else if brain_power > 80 {
-        "My brain is pulsing with engineering knowledge! 🧠⚡"
-    } else if happiness > 80 {
-        "Purrrr... I'm so happy coding with you! 🥰"
-    } else {
-        "I'm ready! Let's write some beautiful software!"
-    }
 }
 
 fn get_random_song() -> &'static str {
@@ -507,71 +486,92 @@ fn get_random_song() -> &'static str {
     songs[idx]
 }
 
-fn clear_terminal() {
-    // Clear terminal screen and scrollback buffer using the system clear command.
-    // If it fails, fallback to ANSI escape codes.
-    if std::process::Command::new("clear").status().is_err() {
-        print!("\x1b[2J\x1b[H");
+/// How far to the right each step of the dance is, the eyes, and the music.
+const DANCE: [(usize, &str, &str); 13] = [
+    (0, "wink", "♪"),
+    (1, "happy", "♪ ♫"),
+    (2, "wink_right", "♪ ♫ ♪"),
+    (3, "happy", "  ♫ ♪"),
+    (4, "excited", "    ♪"),
+    (3, "wink", "♫"),
+    (2, "happy", "♫ ♪"),
+    (1, "wink_right", "♫ ♪ ♫"),
+    (0, "happy", "  ♪ ♫"),
+    (1, "excited", "    ♫"),
+    (2, "excited", "♪   ♪"),
+    (1, "excited", "♫ ♪ ♫"),
+    (0, "happy", "That was fun!"),
+];
+
+/// Cuby dances in its place: each step is drawn over the one before, and the
+/// rest of the terminal stays as it is.
+fn dance() {
+    use std::io::{IsTerminal, Write};
+
+    let is_live = std::io::stdout().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb");
+    println!();
+    if !is_live {
+        // A file or a pipe has no use for the steps in between.
+        print!("{}", dance_step(DANCE.len() - 1, ""));
+        println!();
+        return;
     }
+    for step in 0..DANCE.len() {
+        if step > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(170));
+            print!("\x1b[{CUBY_ROWS}A");
+        }
+        print!("{}", dance_step(step, "\x1b[K"));
+        let _ = std::io::stdout().flush();
+    }
+    println!();
 }
 
-fn render_game_screen(expression: &str, happiness: u32, hunger: u32, brain_power: u32) {
+/// The rows of Cuby, from the top of its frame to its feet.
+const CUBY_ROWS: usize = 6;
+
+/// One step of the dance, with `end` at the end of each row.
+fn dance_step(step: usize, end: &str) -> String {
     #[allow(non_snake_case)]
-    let (RESET, BOLD, DIM, _CYAN, GREEN, _YELLOW, _MAGENTA, _BLUE) = crate::display::get_colors();
-
-    clear_terminal();
-
-    let happy_bar = draw_bar(happiness);
-    let hunger_bar = draw_bar(hunger);
-    let brain_bar = draw_bar(brain_power);
-
-    let lines = vec![
-        format!("{}── Play with Cuby! ──{}", BOLD, RESET),
-        format!("{}Happiness:{} {} {}%", DIM, RESET, happy_bar, happiness),
-        format!("{}Hunger:   {} {} {}%", DIM, RESET, hunger_bar, hunger),
-        format!("{}Brain IQ: {} {} {}%", DIM, RESET, brain_bar, brain_power),
-        "".to_string(),
-        format!(
-            "\"{}\"",
-            get_status_commentary(happiness, hunger, brain_power)
-        ),
-    ];
-
-    print_cuby_side_by_side(expression, &lines);
-
-    println!("  {}What should we do?{}", BOLD, RESET);
-    println!("  {}1.{} Pet Cuby 👋", GREEN, RESET);
-    println!("  {}2.{} Feed a Context Treat 🍕", GREEN, RESET);
-    println!("  {}3.{} Sing a Developer Song 🎶", GREEN, RESET);
-    println!("  {}4.{} Let's Dance! 💃", GREEN, RESET);
-    println!("  {}5.{} Exit Game 🚪", GREEN, RESET);
-}
-
-pub fn play_dance_animation(happiness: u32, hunger: u32, brain_power: u32) -> Result<()> {
-    #[allow(non_snake_case)]
-    let (_RESET, _BOLD, _DIM, CYAN, _GREEN, _YELLOW, _MAGENTA, BLUE) = crate::display::get_colors();
-
-    let dance_frames = vec![
-        ("wink", CYAN),
-        ("wink_right", BLUE),
-        ("happy", CYAN),
-        ("excited", BLUE),
-        ("wink", CYAN),
-        ("wink_right", BLUE),
-        ("happy", CYAN),
-        ("excited", BLUE),
-    ];
-
-    for (mood, _) in &dance_frames {
-        render_game_screen(mood, happiness, hunger, brain_power);
-        use std::io::Write;
-        std::io::stdout().flush().ok();
-        std::thread::sleep(std::time::Duration::from_millis(200));
+    let (RESET, BOLD, _DIM, CYAN, _GREEN, _YELLOW, _MAGENTA, BLUE) = crate::display::get_colors();
+    let (right, eyes, music) = DANCE[step];
+    let color = if step.is_multiple_of(2) { CYAN } else { BLUE };
+    let mut out = String::new();
+    for row in 0..CUBY_ROWS {
+        let art = colorize_ascii_line(row, eyes, color, RESET);
+        // One foot is a little ahead of the body.
+        let ahead = usize::from(row == CUBY_ROWS - 1 && step % 2 == 1);
+        let music = match row {
+            2 => format!("   {BOLD}{music}{RESET}"),
+            _ => String::new(),
+        };
+        out += &format!("  {}{art}{music}{end}\n", " ".repeat(right + ahead));
     }
-    Ok(())
+    out
 }
 
 pub async fn play_game(db: Arc<Db>) -> Result<()> {
     traz_tui::cuby_tui::run_cuby_game(db.path().to_path_buf()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The next step starts so many rows further up.
+    #[test]
+    fn each_step_of_the_dance_has_the_same_rows() {
+        for (step, (_, _, music)) in DANCE.iter().enumerate() {
+            let drawn = dance_step(step, "|");
+            assert_eq!(drawn.matches("|\n").count(), CUBY_ROWS);
+            assert_eq!(drawn.lines().count(), CUBY_ROWS);
+            assert!(drawn.contains(music), "{drawn}");
+            // It must not wrap, not even in a narrow terminal.
+            assert!(drawn.lines().all(|line| line.chars().count() < 40));
+        }
+        let steps = DANCE.windows(2);
+        let widest = steps.map(|two| two[0].0.abs_diff(two[1].0)).max();
+        assert_eq!(widest, Some(1), "Cuby does not jump");
+    }
 }
