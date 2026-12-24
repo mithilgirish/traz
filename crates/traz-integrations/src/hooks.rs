@@ -245,7 +245,7 @@ pub async fn handle_hook_with(
                             "- **[{}] {}** ({}): {}\n",
                             event.event_type,
                             event.title,
-                            event.tool,
+                            event.owner(),
                             event.summary.as_deref().unwrap_or_default()
                         ));
                     }

@@ -44,7 +44,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - MCP: `traz_show` leaves out a code change of more than 1,000 tokens and shows how many lines changed in each file instead. `traz_diff` returns 8,000 tokens at most and names the files that it left out. A large commit used to return everything, up to 53,000 tokens in traz's own history (#78).
 - MCP: the tools that only read are marked as such (`readOnlyHint`). Codex asked you before it called one of them, and `codex exec` could not use them at all (#85).
 - `traz show` prints the changed lines of each file (#78).
-- Lists name the subagent that wrote an event, as `claude-code/planner` (#25).
+- `traz recent`, `context`, `search`, `recap` and `show`, and the lists that AI tools get, name the subagent that wrote an event, as `claude-code/planner` (#25).
 - `traz delete`, `undo`, `rewind`, `rollback`, `rollup` and `compress` list the events they will delete and ask first. `--yes` skips the question. **Scripts, and AI agents that run these commands, must now pass `--yes`**: without a terminal and without `--yes`, nothing is deleted and the command fails (#38).
 - `traz init --no-hooks` is remembered in `config.toml` (`git_hooks = false`), and `traz doctor` no longer calls these hooks missing (#81).
 - `traz cuby play` opens Cuby's room instead of the pet game, whose hunger and happiness had nothing to do with your project. `traz cuby feed` saves a `note`; it used to save a `decision`. `traz cuby ask` understands a question in your own words; it used to find nothing unless an event had every word of it (#82).

@@ -725,7 +725,8 @@ mod tests {
                 OutputFormat::Dense,
                 OutputFormat::Toon,
             ] {
-                for max_tokens in [80, usize::MAX] {
+                // Each level of detail has a line of its own.
+                for max_tokens in [25, 40, 80, usize::MAX] {
                     let mut budget = TokenBudget::new(max_tokens);
                     let events = vec![event.clone()];
                     let text = build_optimized_context(events, format, &mut budget, false, None);

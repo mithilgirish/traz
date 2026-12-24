@@ -516,6 +516,8 @@ mod tests {
                     }
                     let only = whose.map(|whose| format!("{only}{whose}\n"));
                     assert!(only.iter().all(|only| context.contains(only)), "{context}");
+                    let has_hint = context.contains("Events on other branches are not shown");
+                    assert_eq!(has_hint, wanted.is_empty(), "{context}");
                     // Who else is in the memory is clutter then.
                     let has_statistics =
                         context.contains("tools|") || context.contains("## Tools Used");
@@ -550,6 +552,24 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn a_blank_name_filters_nothing() {
+        let whose = |tool, agent| crate::SearchFilters::written_by(tool, agent).whose();
+        assert_eq!(whose(None, None), None);
+        for blank in ["", " ", "\n"] {
+            let filters = crate::SearchFilters::written_by(Some(blank), Some(blank));
+            assert!(filters.tools.is_empty() && filters.agents.is_empty());
+            assert_eq!(whose(Some("cursor"), Some(blank)).unwrap(), "cursor");
+            assert_eq!(whose(Some(blank), Some("a")).unwrap(), "agent a");
+        }
+        assert_eq!(whose(Some("cursor"), Some("a\nb")).unwrap(), "cursor/a b");
+        let filters = crate::SearchFilters {
+            agents: vec!["planner", " planner "],
+            ..Default::default()
+        };
+        assert_eq!(filters.whose().unwrap(), "agent planner");
     }
 
     #[tokio::test]

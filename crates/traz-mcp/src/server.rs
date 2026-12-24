@@ -645,7 +645,7 @@ fn tags(args: &Arguments) -> Vec<String> {
 }
 
 /// Whose events a call asks for, or the reply if there are none of theirs.
-async fn writer<'a>(db: &Db, args: &'a Arguments) -> Result<search::Writer<'a>, Value> {
+async fn writer(db: &Db, args: &Arguments) -> Result<search::Writer, Value> {
     match search::Writer::wanted(db, args).await {
         Ok(writer) => writer.map_err(|nobody| tool_ok(&nobody)),
         Err(e) => Err(tool_err(&e.to_string())),
@@ -3073,8 +3073,8 @@ mod tests {
             assert!(!answer.contains("Its tools"), "{reader}: {answer}");
             assert_eq!(
                 ask(reader, json!({ "agent_id": "planner" })).await,
-                "This memory has no events from the agent \"planner\". None of its events has \
-                 an agent_id."
+                "This memory has no events from the agent \"planner\". Its events have no \
+                 agent_id."
             );
         }
 
@@ -3118,13 +3118,40 @@ mod tests {
             assert_eq!(
                 ask(reader, json!({ "agent_id": "reviewer", "tool": "cursor" })).await,
                 "This memory has no events from the agent \"reviewer\" of the tool \"cursor\". \
-                 Its agents: planner (1)."
+                 That tool's agents: planner (1)."
             );
             assert_eq!(
                 ask(reader, json!({ "tool": "codex" })).await,
                 "This memory has no events from the tool \"codex\". Its tools: claude-code (2), \
-                 cursor (1)."
+                 cursor (1). Leave out `tool` for the events of all of them."
             );
+        }
+
+        // An ID that somebody saved with blanks, and one that is long.
+        let long = format!(
+            "reviewer-{}",
+            "3f2b8c1e-7d44-4b9a-9c1e-5a6b7c8d9e0f".repeat(2)
+        );
+        for (agent, title) in [
+            (" tester\n1 ", "Lexer of the tester"),
+            (long.as_str(), "Lexer of the reviewer"),
+        ] {
+            let arguments = json!({ "type": "test", "title": title, "agent_id": agent });
+            let res = handle_tool_call(&db, &call("traz_add", arguments), &session).await;
+            assert!(!is_error(&res), "{res}");
+        }
+        let answer = ask("traz_recent", json!({ "agent_id": "nobody" })).await;
+        for (agent, title) in [
+            ("tester 1", "Lexer of the tester"),
+            (long.as_str(), "Lexer of the reviewer"),
+        ] {
+            // What the answer names can be asked for.
+            assert!(answer.contains(&format!("{agent} (1)")), "{answer}");
+            for agent in [agent.to_owned(), format!(" {agent}\n")] {
+                let found = ask("traz_recent", json!({ "agent_id": agent })).await;
+                assert!(found.contains(title), "{found}");
+                assert_eq!(found.matches("Lexer").count(), 1, "{found}");
+            }
         }
 
         cleanup_test_env(test_dir);
@@ -3176,7 +3203,7 @@ mod tests {
         assert_eq!(
             ask(json!({ "tool": "cursor" })).await,
             "This memory has no events from the tool \"cursor\". Its tools: claude-code (2), \
-             git (2)."
+             git (2). Leave out `tool` for the events of all of them."
         );
         assert_eq!(
             ask(json!({ "type": "commit", "tool": "claude-code" })).await,

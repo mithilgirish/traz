@@ -54,13 +54,15 @@ struct FilterQuery {
 
 impl FilterQuery {
     fn filters(&self) -> SearchFilters<'_> {
+        let event_type = self.event_type.as_deref();
         SearchFilters {
-            tools: self.tool.as_deref().into_iter().collect(),
-            agents: self.agent_id.as_deref().into_iter().collect(),
-            event_types: self.event_type.as_deref().into_iter().collect(),
+            event_types: event_type
+                .into_iter()
+                .filter(|name| !name.trim().is_empty())
+                .collect(),
             since: self.since,
             until: self.until,
-            ..Default::default()
+            ..SearchFilters::written_by(self.tool.as_deref(), self.agent_id.as_deref())
         }
     }
 }
@@ -509,6 +511,7 @@ mod tests {
         for route in ["/events?", "/search?search=parser&", "/context?"] {
             for (filter, wanted) in [
                 ("", [true, true, true]),
+                ("tool=&agent_id=&event_type=", [true, true, true]),
                 ("agent_id=planner", [false, true, true]),
                 ("tool=claude-code", [true, true, false]),
                 ("tool=claude-code&agent_id=planner", [false, true, false]),

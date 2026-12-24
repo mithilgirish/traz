@@ -3,6 +3,8 @@
 
 use anyhow::Result;
 use serde_json::{Value, json};
+use traz_core::note::one_line;
+use traz_core::redact::strip_controls;
 use traz_db::{Db, SearchFilters};
 
 use crate::arguments::Arguments;
@@ -13,12 +15,15 @@ use crate::server::{FORMATS, output_format, truncate_on_char_boundary};
 const LIMIT: i64 = 10;
 const MAX_TOKENS: i64 = 2000;
 
-/// Most types or tools that an answer names.
+/// Most types, tools or agents that an answer names.
 const NAMES: usize = 20;
+
+/// Enough bytes of a name to recognize it.
+const SHORT: usize = 40;
 
 /// The argument `tool` of a tool that shows events.
 pub(crate) fn of_tool() -> Value {
-    json!({ "type": "string", "description": "Only events of this tool, such as claude-code" })
+    json!({ "type": "string", "description": "Only events of this tool, such as claude-code. Leave out for the events of all tools." })
 }
 
 /// The argument `agent_id` of a tool that shows events.
@@ -27,41 +32,52 @@ pub(crate) fn of_agent() -> Value {
 }
 
 /// Whose events a call asks for, with `tool` and `agent_id`.
-pub(crate) struct Writer<'a> {
+pub(crate) struct Writer {
     /// Every way in which the tool is written in this memory.
     tools: Vec<String>,
-    agent: Option<&'a str>,
+    /// And the agent, which can have blanks around it.
+    agents: Vec<String>,
 }
 
-impl<'a> Writer<'a> {
+impl Writer {
     /// The inner error is the answer to a call that asks for a tool or an agent
     /// without events. It names the ones that there are.
-    pub(crate) async fn wanted(db: &Db, args: &'a Arguments) -> Result<Result<Self, String>> {
+    pub(crate) async fn wanted(db: &Db, args: &Arguments) -> Result<Result<Self, String>> {
         let mut tools = Vec::new();
         if let Some(wanted) = args.words("tool") {
             tools = match spellings(db.get_stats().await?, wanted) {
                 Ok(tools) => tools,
                 Err(in_use) => {
                     return Ok(Err(format!(
-                        "This memory has no events from the tool {:?}. Its tools: {in_use}.",
+                        "This memory has no events from the tool {:?}. Its tools: {in_use}. \
+                         Leave out `tool` for the events of all of them.",
                         short(wanted)
                     )));
                 }
             };
         }
-        let agent = args.words("agent_id").map(str::trim);
-        if let Some(wanted) = agent {
-            // Only the exact name: `agent-1-1` is not `agent-11`.
+        let mut agents = Vec::new();
+        if let Some(wanted) = args.words("agent_id") {
+            // Otherwise only the exact name: `agent-1-1` is not `agent-11`.
             let in_use = db.count_by_agent(&tools).await?;
-            if !in_use.iter().any(|(name, _)| name == wanted) {
-                let of_tool = match args.words("tool") {
-                    Some(tool) => format!(" of the tool {:?}", short(tool)),
-                    None => String::new(),
+            let names = in_use.iter().map(|(name, _)| name);
+            agents = names
+                .filter(|name| one_line(name) == one_line(wanted))
+                .cloned()
+                .collect();
+            if agents.is_empty() {
+                let (of_tool, whose) = match args.words("tool") {
+                    Some(tool) => (format!(" of the tool {:?}", short(tool)), "That tool's"),
+                    None => (String::new(), "Its"),
                 };
                 let others = if in_use.is_empty() {
-                    "None of its events has an agent_id".to_owned()
+                    format!("{whose} events have no agent_id")
                 } else {
-                    format!("Its agents: {}", listed(&in_use))
+                    // Whole, because only a whole one can be asked for.
+                    format!(
+                        "{whose} agents: {}",
+                        listed(&in_use, traz_db::MAX_FIELD_LEN)
+                    )
                 };
                 return Ok(Err(format!(
                     "This memory has no events from the agent {:?}{of_tool}. {others}.",
@@ -69,13 +85,13 @@ impl<'a> Writer<'a> {
                 )));
             }
         }
-        Ok(Ok(Self { tools, agent }))
+        Ok(Ok(Self { tools, agents }))
     }
 
     pub(crate) fn filters(&self) -> SearchFilters<'_> {
         SearchFilters {
             tools: self.tools.iter().map(String::as_str).collect(),
-            agents: self.agent.into_iter().collect(),
+            agents: self.agents.iter().map(String::as_str).collect(),
             ..Default::default()
         }
     }
@@ -185,7 +201,7 @@ fn spellings(in_use: Vec<(String, i64)>, wanted: &str) -> Result<Vec<String>, St
         .into_iter()
         .partition(|(name, _)| same_name(name, wanted));
     if same.is_empty() {
-        return Err(listed(&others));
+        return Err(listed(&others, SHORT));
     }
     Ok(same.into_iter().map(|(name, _)| name).collect())
 }
@@ -201,20 +217,20 @@ pub(crate) fn same_name(a: &str, b: &str) -> bool {
     letters(a) == letters(b)
 }
 
-/// Enough of a name to recognize it.
 fn short(name: &str) -> &str {
-    truncate_on_char_boundary(name, 40)
+    truncate_on_char_boundary(name, SHORT)
 }
 
-/// `commit (46), bug_fix (18)`, the most frequent first.
-fn listed(names: &[(String, i64)]) -> String {
+/// `commit (46), bug_fix (18)`, the most frequent first, with at most `longest`
+/// bytes of each name.
+fn listed(names: &[(String, i64)], longest: usize) -> String {
     let mut listed: Vec<String> = names
         .iter()
         .take(NAMES)
         .map(|(name, events)| {
-            // Stored text can hold line breaks.
-            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!("{} ({events})", short(&name))
+            // Stored text can hold line breaks and terminal codes.
+            let name = one_line(&strip_controls(name));
+            format!("{} ({events})", truncate_on_char_boundary(&name, longest))
         })
         .collect();
     if names.len() > NAMES {

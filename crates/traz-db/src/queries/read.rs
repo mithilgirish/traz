@@ -19,12 +19,27 @@ pub struct SearchFilters<'a> {
     pub branch_names: Option<Vec<&'a str>>,
 }
 
-impl SearchFilters<'_> {
+impl<'a> SearchFilters<'a> {
+    /// The events that `tool` wrote, or only its subagent `agent_id`. A blank
+    /// name counts as not given.
+    pub fn written_by(tool: Option<&'a str>, agent_id: Option<&'a str>) -> Self {
+        let given = |name: &&str| !name.trim().is_empty();
+        Self {
+            tools: tool.into_iter().filter(given).collect(),
+            agents: agent_id.into_iter().filter(given).collect(),
+            ..Default::default()
+        }
+    }
+
     /// Whose events pass, as `claude-code/planner`, `claude-code` or
     /// `agent planner`. `None` if everyone's do.
     pub fn whose(&self) -> Option<String> {
-        let [tools, agents] =
-            [&self.tools, &self.agents].map(|names| traz_core::note::one_line(&names.join(" or ")));
+        let [tools, agents] = [&self.tools, &self.agents].map(|names| {
+            let names = names.iter().map(|name| traz_core::note::one_line(name));
+            let mut names: Vec<String> = names.collect();
+            names.dedup();
+            names.join(" or ")
+        });
         match (tools.is_empty(), agents.is_empty()) {
             (true, true) => None,
             (true, false) => Some(format!("agent {agents}")),
@@ -432,6 +447,7 @@ impl Db {
     ) -> Result<String> {
         let total = self.count_events().await?;
         let whose = filters.whose();
+        let is_of_one = whose.is_some();
         let stats = match whose {
             Some(_) => Vec::new(),
             None => self.get_stats().await?,
@@ -506,6 +522,7 @@ impl Db {
             Some(format!("## Recent Activity (last {})", events.len()))
         };
 
+        let is_empty = events.is_empty();
         let optimized = traz_core::build_optimized_context(
             events,
             format,
@@ -515,6 +532,14 @@ impl Db {
         );
 
         ctx.push_str(&optimized);
+        if is_empty && is_of_one && filters.branch_names.is_some() {
+            // They can have worked in another worktree.
+            let hint = "Events on other branches are not shown here.\n";
+            if budget.would_fit(hint) {
+                budget.consume(hint);
+                ctx.push_str(hint);
+            }
+        }
 
         // ── Budget usage footer (dense/toon only) ────────────────
         if matches!(

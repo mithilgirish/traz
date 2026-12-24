@@ -73,15 +73,17 @@ The answer names the replaced event, so an agent notices a wrong ID: `Event crea
 When several agents share a memory, one of them can read only what it needs. From v0.1.2, `traz_recent`, `traz_context`, `traz_search` and `traz_recap` take:
 
 - **`tool`:** only events of this tool, such as `claude-code`.
-- **`agent_id`:** only events of this subagent, by the exact ID that it passed to `traz_add` or `traz_checkpoint`.
+- **`agent_id`:** only events of this subagent, by the whole ID that it passed to `traz_add` or `traz_checkpoint`.
 
 ```json
 { "name": "traz_context", "arguments": { "tool": "claude-code", "agent_id": "planner" } }
 ```
 
-Two tools can have a subagent with the same ID, so pass both to get only one of them. `tool` alone also returns the events of the tool's subagents. Lists show who wrote an event as `claude-code/planner`. If this memory has no events of that tool or agent, the answer lists the ones it has.
+Two tools can have a subagent with the same ID, so pass both to get only one of them. `tool` alone also returns the events of the tool's subagents. Lists show who wrote an event as `claude-code/planner`. If this memory has no events of that tool or agent, the answer lists the ones it has. Leave both out for everyone's events.
 
-Every event has a `tool`. An event without an `agent_id` is from the tool's main agent.
+- **Without an ID.** Every event has a `tool`. An event without an `agent_id` counts as the main agent's, also if a subagent wrote it and did not pass its ID.
+- **Other branches.** `traz_context` and `traz_search` show the current branch and the ones it came from. If a subagent worked on another branch, use `traz_recent` or `traz_recap`.
+- **After a rollup.** `traz_rollup` replaces a subagent's events with one summary, which belongs to the agent that called it. It is not found by the subagent's ID any more.
 
 ### Wrong arguments
 

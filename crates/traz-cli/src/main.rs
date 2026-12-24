@@ -305,7 +305,7 @@ async fn run_command(
         } => {
             let filters = traz_db::SearchFilters {
                 event_types: event_type.as_deref().into_iter().collect(),
-                ..written_by(&tool, &agent_id)
+                ..traz_db::SearchFilters::written_by(tool.as_deref(), agent_id.as_deref())
             };
             let events = db.get_filtered_events(limit, &filters).await?;
             if events.is_empty() {
@@ -349,7 +349,7 @@ async fn run_command(
                 - chrono::Duration::try_hours(hours as i64).unwrap_or(chrono::Duration::zero());
             let filters = traz_db::SearchFilters {
                 since: Some(since),
-                ..written_by(&tool, &agent_id)
+                ..traz_db::SearchFilters::written_by(tool.as_deref(), agent_id.as_deref())
             };
             let events = db.get_filtered_events(limit, &filters).await?;
             if events.is_empty() {
@@ -416,7 +416,7 @@ async fn run_command(
                 } else {
                     Some(branch_refs)
                 },
-                ..written_by(&tool, &agent_id)
+                ..traz_db::SearchFilters::written_by(tool.as_deref(), agent_id.as_deref())
             };
 
             let results = db.hybrid_search(&query, &filters, limit).await?;
@@ -808,7 +808,7 @@ async fn run_command(
                     deduplicate,
                     &traz_db::SearchFilters {
                         branch_names: branch_filter,
-                        ..written_by(&tool, &agent_id)
+                        ..traz_db::SearchFilters::written_by(tool.as_deref(), agent_id.as_deref())
                     },
                 )
                 .await?;
@@ -1746,18 +1746,6 @@ pub async fn do_import(db: &traz_db::Db, input: &str) -> anyhow::Result<(usize, 
     Ok((imported, skipped))
 }
 
-/// Only the events of `--tool` and `--agent-id`, or everyone's without them.
-fn written_by<'a>(
-    tool: &'a Option<String>,
-    agent_id: &'a Option<String>,
-) -> traz_db::SearchFilters<'a> {
-    traz_db::SearchFilters {
-        tools: tool.as_deref().into_iter().collect(),
-        agents: agent_id.as_deref().into_iter().collect(),
-        ..Default::default()
-    }
-}
-
 /// The owner given by `--tool` and `--agent-id`.
 fn cli_owner(tool: &str, agent_id: Option<String>) -> Result<traz_core::EventOwner> {
     let tool = tool.trim();
@@ -1815,6 +1803,31 @@ mod tests {
         let old = db.get_event_by_uuid(&old.uuid).await.unwrap().unwrap();
         let (_, newer) = db.superseded(&old).await.unwrap();
         assert_eq!(newer[0].title, "Use libSQL");
+    }
+
+    #[test]
+    fn one_agent_can_be_asked_for() {
+        for command in [
+            vec!["recent"],
+            vec!["recap"],
+            vec!["context"],
+            vec!["search", "parser"],
+            vec!["add", "--event-type", "test", "--title", "a"],
+        ] {
+            let given = ["--tool", "cursor", "--agent-id", "planner"];
+            let args = ["traz"].iter().chain(&command).chain(&given);
+            let cli = Cli::try_parse_from(args).unwrap();
+            let (tool, agent_id) = match cli.command.unwrap() {
+                Commands::Recent { tool, agent_id, .. }
+                | Commands::Recap { tool, agent_id, .. }
+                | Commands::Context { tool, agent_id, .. }
+                | Commands::Search { tool, agent_id, .. } => (tool, agent_id),
+                Commands::Add { tool, agent_id, .. } => (Some(tool), agent_id),
+                _ => panic!("{command:?} is another command"),
+            };
+            assert_eq!(tool.as_deref(), Some("cursor"), "{command:?}");
+            assert_eq!(agent_id.as_deref(), Some("planner"), "{command:?}");
+        }
     }
 
     #[test]
