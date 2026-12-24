@@ -557,11 +557,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn finished_agents_are_cleared() {
         let mut page = Page::busy().await;
+        // A program that had the number of this one before.
+        let mut before = live_process();
+        before.started.push('0');
         let gone = LiveReport {
-            process: Some(LiveProcess {
-                started: "0".into(),
-                ..live_process()
-            }),
+            process: Some(before),
             ..LiveReport::new("kiro", "crashed", asked("Crash"))
         };
         page.other.report(&gone).await.unwrap();

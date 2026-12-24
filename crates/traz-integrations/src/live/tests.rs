@@ -1207,10 +1207,8 @@ async fn a_task_whose_program_is_gone_is_stale() {
     let store = LiveStore::open(&project.store()).await.unwrap();
     // The program that runs the tests, and another one that had its number before.
     let running = LiveProcess::from(process::find(std::process::id()).unwrap());
-    let gone = LiveProcess {
-        started: running.started.replace(|c: char| c.is_ascii_digit(), "0"),
-        ..running.clone()
-    };
+    let mut gone = running.clone();
+    gone.started.push('0');
     for (session, process, news) in [
         ("crashed", &gone, asked("a")),
         ("finished", &gone, asked("b")),

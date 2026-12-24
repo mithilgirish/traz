@@ -256,12 +256,12 @@ mod tests {
         assert_eq!(active(&live).await.unwrap(), nobody);
         assert!(!live.store.exists(), "asking makes no file");
         let store = LiveStore::open(&live.store).await.unwrap();
+        // A program that had the number of this one before.
+        let mut before = LiveProcess::from(process::find(std::process::id()).unwrap());
+        before.started.push('0');
         let gone = LiveReport {
             project: live.project.clone(),
-            process: Some(LiveProcess {
-                pid: std::process::id(),
-                started: "0".into(),
-            }),
+            process: Some(before),
             ..LiveReport::new("codex", "s", asked("Crash"))
         };
         store.report(&gone).await.unwrap();
