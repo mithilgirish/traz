@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use traz_core::redact::ExactTexts;
-use traz_db::{BackupKind, CopyResult, Db, Finding, Item, Scrubbed, ScrubbedCopies};
+use traz_db::{BackupKind, CopyResult, Db, Finding, Item, LiveStore, Scrubbed, ScrubbedCopies};
 use traz_integrations::hooks::clean_open_turns;
 
 use crate::confirm::Confirmation;
@@ -86,7 +86,8 @@ async fn scrub(
     let copies = db.find_secrets_in_copies(exact).await?;
     let data_dir = db.path().parent().unwrap_or(Path::new("."));
     let turns = clean_open_turns(data_dir, exact, false)?;
-    let held = Held::new(&findings, &copies, turns);
+    let agents = clean_agents(db, exact, false).await;
+    let held = Held::new(&findings, &copies, turns, *agents.as_ref().unwrap_or(&0));
 
     if held.is_empty() {
         let everywhere = looked_at(db, &copies).await?;
@@ -99,7 +100,8 @@ async fn scrub(
         print_warning(&missing);
     }
     if dry_run {
-        for problem in copies.iter().filter_map(|copy| copy.result.as_ref().err()) {
+        let problems = copies.iter().filter_map(|copy| copy.result.as_ref().err());
+        for problem in problems.chain(agents.as_ref().err()) {
             print_warning(problem);
         }
     }
@@ -120,8 +122,12 @@ async fn scrub(
         not_done.push(format!("Could not clean the turns of Claude Code: {e:#}"));
         0
     });
+    let agents = clean_agents(db, exact, true).await.unwrap_or_else(|e| {
+        not_done.push(e);
+        0
+    });
 
-    let done = Held::new(&scrubbed.cleaned, &copies.copies, turns);
+    let done = Held::new(&scrubbed.cleaned, &copies.copies, turns, agents);
     if !done.is_empty() {
         print_success(&format!("Removed them from {}.", done.places()));
         print_info(match exact.is_empty() {
@@ -146,6 +152,19 @@ async fn scrub(
         count(not_done.len() as u64, "file")
     );
     Ok(true)
+}
+
+/// How many of the coding agents in `traz agents` have secrets in what is kept of
+/// them, or what is wrong. With `write`, the secrets are removed.
+async fn clean_agents(db: &Db, exact: &ExactTexts, write: bool) -> Result<usize, String> {
+    let Some(store) = db.config.live_db.as_ref().filter(|store| store.exists()) else {
+        return Ok(0);
+    };
+    let cleaned = async { LiveStore::open(store).await?.scrub(exact, write).await };
+    cleaned.await.map_err(|e| {
+        let store = store.display();
+        format!("Could not look for secrets in what `traz agents` shows ({store}): {e:#}")
+    })
 }
 
 /// What can still hold secrets, one file each, and what to do about it. `path` is
@@ -257,13 +276,15 @@ struct Held<'a> {
     safety: (usize, usize),
     /// Unfinished turns of Claude Code.
     turns: usize,
+    /// Coding agents in `traz agents`.
+    agents: usize,
     /// Whether there is one that traz knows and hides, not only the text that the
     /// user gave.
     recognised: bool,
 }
 
 impl<'a> Held<'a> {
-    fn new(findings: &'a [Finding], copies: &[CopyResult], turns: usize) -> Self {
+    fn new(findings: &'a [Finding], copies: &[CopyResult], turns: usize, agents: usize) -> Self {
         let count = |daily: bool| {
             let those = copies
                 .iter()
@@ -276,12 +297,14 @@ impl<'a> Held<'a> {
             backups: count(false),
             safety: count(true),
             turns,
+            agents,
             recognised: findings.iter().any(Finding::is_hidden),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.findings.is_empty() && self.backups.0 + self.safety.0 + self.turns == 0
+        let others = [self.backups.0, self.safety.0, self.turns, self.agents];
+        self.findings.is_empty() && others == [0; 4]
     }
 
     /// What holds them in the memory, one per line, and then the other files.
@@ -334,6 +357,10 @@ impl<'a> Held<'a> {
             .collect();
         if self.turns > 0 {
             others.push(count(self.turns as u64, "unfinished Claude Code turn"));
+        }
+        if self.agents > 0 {
+            let entries = count(self.agents as u64, "entry");
+            others.push(format!("{entries} of `traz agents`"));
         }
         others
     }
@@ -426,7 +453,7 @@ pub async fn print_doctor_secrets(db: &Db) -> Result<bool> {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-    use traz_core::Event;
+    use traz_core::{Event, LiveNews, LiveReport};
 
     const NAME: &str = "Bluewhale";
 
@@ -440,6 +467,7 @@ mod tests {
         db.config.backup_keep = 5;
         db.config.safety_copies = 3;
         db.config.safety_dir = Some(folder.path().join("safety"));
+        db.config.live_db = Some(folder.path().join("live.db"));
         let title = format!("Start {NAME}");
         let event = Event::new("cli".into(), "note".into(), title, None, None, None);
         db.insert_event(&event).await.unwrap();
@@ -493,6 +521,11 @@ mod tests {
         std::fs::create_dir_all(&sessions).unwrap();
         let turn = sessions.join("claude_turn_61.json");
         std::fs::write(&turn, r#"{"prompts":["Go, Bluewhale"],"files":[]}"#).unwrap();
+        let store = db.config.live_db.clone().unwrap();
+        let agents = LiveStore::open(&store).await.unwrap();
+        let task = Some("Call Bluewhale".to_owned());
+        let asked = LiveReport::new("codex", "s1", LiveNews::Asked { task });
+        agents.report(&asked).await.unwrap();
 
         let yes = |_: &str| true;
         assert!(
@@ -509,6 +542,8 @@ mod tests {
                 .unwrap()
                 .contains("Go, [REDACTED]")
         );
+        let agent = agents.find("codex", "s1").await.unwrap().unwrap();
+        assert_eq!(agent.task.as_deref(), Some("Call [REDACTED]"));
         // Then there is nothing to ask about.
         let never = |_: &str| panic!("asked");
         for confirmation in [Confirmation::Ask(&never), Confirmation::Unavailable] {
@@ -535,6 +570,12 @@ mod tests {
         let error = scrub(&db, &name(), false, Confirmation::Given).await;
         let error = error.unwrap_err().to_string();
         assert_eq!(error, "Secrets can still be in 2 files; see above");
+
+        // A file that traz cannot read there.
+        std::fs::write(db.config.live_db.as_ref().unwrap(), "Bluewhale").unwrap();
+        let error = scrub(&db, &name(), false, Confirmation::Given).await;
+        let error = error.unwrap_err().to_string();
+        assert_eq!(error, "Secrets can still be in 3 files; see above");
     }
 
     #[test]
@@ -614,7 +655,7 @@ mod tests {
         let (db, _folder) = memory().await;
         let mut finding = db.find_secrets(&name()).await.unwrap().remove(0);
         let mut copies = db.find_secrets_in_copies(&name()).await.unwrap();
-        let held = Held::new(std::slice::from_ref(&finding), &copies, 0);
+        let held = Held::new(std::slice::from_ref(&finding), &copies, 0, 0);
         assert!(!held.recognised);
         assert_eq!(
             held.lines(),
@@ -640,7 +681,7 @@ mod tests {
         let mut findings = vec![finding.clone(); 21];
         finding.item = Item::Prompt(7);
         findings.push(finding);
-        let held = Held::new(&findings, &copies, 2);
+        let held = Held::new(&findings, &copies, 2, 3);
         assert!(held.recognised);
         let lines = held.lines();
         assert_eq!(lines.len(), 1 + 20 + 1 + 1);
@@ -659,18 +700,25 @@ mod tests {
         assert_eq!(lines[21], "  … and 2 more");
         assert_eq!(
             lines[22],
-            "ℹ They are also in 1 of 2 backups, 1 of 2 safety copies and 2 unfinished Claude Code \
-             turns."
+            "ℹ They are also in 1 of 2 backups, 1 of 2 safety copies, 2 unfinished Claude Code \
+             turns and 3 entries of `traz agents`."
         );
 
         assert_eq!(
             held.places(),
-            "21 events, 1 saved prompt, 1 backup, 1 safety copy and 2 unfinished Claude Code turns"
+            "21 events, 1 saved prompt, 1 backup, 1 safety copy, 2 unfinished Claude Code turns \
+             and 3 entries of `traz agents`"
         );
 
-        let nothing = Held::new(&[], &[], 0);
+        let nothing = Held::new(&[], &[], 0, 0);
         assert!(nothing.is_empty() && nothing.lines().is_empty());
-        let copies_only = Held::new(&[], &copies, 0);
+        let agent_only = Held::new(&[], &[], 0, 1);
+        assert!(!agent_only.is_empty());
+        assert_eq!(
+            agent_only.lines(),
+            ["ℹ Secrets are in 1 entry of `traz agents`."]
+        );
+        let copies_only = Held::new(&[], &copies, 0, 0);
         assert!(!copies_only.is_empty());
         assert!(copies_only.lines()[0].starts_with("ℹ Secrets are in 1 of 2 backups"));
     }

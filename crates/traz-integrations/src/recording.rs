@@ -201,7 +201,7 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claude_settings::{install_claude_hooks, settings_path};
+    use crate::claude_settings::{Live, install_claude_hooks, settings_path};
     use crate::git::install_hooks;
     use chrono::TimeDelta;
     use std::fs;
@@ -447,7 +447,7 @@ mod tests {
         for dir in [repository, tempfile::tempdir().unwrap()] {
             let dir = dir.path();
             assert_eq!(stopped(dir, None), None);
-            install_claude_hooks(dir, Path::new("/opt/traz")).unwrap();
+            install_claude_hooks(dir, Path::new("/opt/traz"), Live::No).unwrap();
             assert_eq!(stopped(dir, None), None);
             let settings = fs::read_to_string(settings_path(dir)).unwrap();
             let settings = settings.replace("hook claude summarize", "hook claude other");

@@ -12,6 +12,8 @@ use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use traz_core::{EventOwner, Note};
 
+use crate::active::Live;
+
 /// Environment variable that pins the client name for this server process.
 ///
 /// Set it in the MCP server config (e.g. `"env": {"TRAZ_CLIENT_NAME": "claude"}`)
@@ -50,6 +52,8 @@ pub struct ClientInfo {
 pub struct McpSession {
     /// Whether experimental tools are exposed.
     pub experimental: bool,
+    /// Where it is kept what the coding agents are doing, if it is.
+    pub(crate) live: Option<Live>,
     /// Client identity from `initialize`, once received.
     client: Option<ClientInfo>,
     /// Normalized `TRAZ_CLIENT_NAME`, which takes precedence over `client`.
@@ -66,6 +70,7 @@ impl McpSession {
     pub fn new(experimental: bool, client_override: Option<&str>) -> Self {
         Self {
             experimental,
+            live: None,
             client: None,
             client_override: client_override.and_then(normalize_client_name),
             notes_read: Mutex::default(),

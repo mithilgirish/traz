@@ -1,3 +1,4 @@
+mod active;
 mod arguments;
 mod notes;
 mod prompts;

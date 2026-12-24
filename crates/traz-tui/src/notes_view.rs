@@ -20,7 +20,7 @@ use crate::timeline::agent_color;
 use crate::ui::Theme;
 
 /// From this width on, the sheet is beside the list.
-const SPLIT_WIDTH: u16 = 84;
+pub(crate) const SPLIT_WIDTH: u16 = 84;
 /// The widest text on the sheet. Longer lines are hard to follow.
 const TEXT_WIDTH: u16 = 90;
 /// Columns for the time in the list: "59m ago", "Dec 2025".
@@ -51,11 +51,11 @@ pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
     }
 }
 
-fn muted(theme: &Theme) -> Style {
+pub(crate) fn muted(theme: &Theme) -> Style {
     Style::default().fg(theme.text_muted)
 }
 
-fn key_style(theme: &Theme) -> Style {
+pub(crate) fn key_style(theme: &Theme) -> Style {
     Style::default().fg(theme.blue).add_modifier(Modifier::BOLD)
 }
 
@@ -69,7 +69,7 @@ fn view_name(view: NoteState) -> &'static str {
 
 /// A short time for the list: within the hour how long ago it was, today the
 /// time, and otherwise the day.
-fn short_time(at: DateTime<Utc>, now: DateTime<Local>) -> String {
+pub(crate) fn short_time(at: DateTime<Utc>, now: DateTime<Local>) -> String {
     let at = at.with_timezone(&Local);
     let minutes = now.signed_duration_since(at).num_minutes();
     if minutes < 1 {
@@ -86,7 +86,7 @@ fn short_time(at: DateTime<Utc>, now: DateTime<Local>) -> String {
 }
 
 /// The same for the sheet, where there is room for the day and the time.
-fn long_time(at: DateTime<Utc>, now: DateTime<Local>) -> String {
+pub(crate) fn long_time(at: DateTime<Utc>, now: DateTime<Local>) -> String {
     let at = at.with_timezone(&Local);
     if at.year() != now.year() {
         at.format("%b %-d, %Y").to_string()
@@ -186,7 +186,7 @@ fn draw_list(f: &mut Frame, app: &mut App, theme: &Theme, area: Rect) {
 }
 
 /// The line `y` of `area`.
-fn line_at(area: Rect, y: u16) -> Rect {
+pub(crate) fn line_at(area: Rect, y: u16) -> Rect {
     Rect {
         y: area.y + y,
         height: 1,
@@ -377,7 +377,7 @@ fn draw_welcome(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             Span::styled(what, muted(theme)),
         ])
     };
-    let mut lines = vec![
+    let lines = vec![
         Line::styled("No notes yet", heading),
         Line::raw(""),
         Line::styled(
@@ -393,6 +393,17 @@ fn draw_welcome(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         way("traz note \"an idea\"", "write one from the command line"),
         way("\"save this as a note\"", "say this to your AI agent"),
     ];
+    draw_in_the_middle(f, app, theme, area, lines);
+}
+
+/// `lines` in the middle of an empty page, with Cuby above them if there is room.
+pub(crate) fn draw_in_the_middle(
+    f: &mut Frame,
+    app: &App,
+    theme: &Theme,
+    area: Rect,
+    mut lines: Vec<Line>,
+) {
     let (columns, rows) = (CUBY.0 as u16, CUBY.1 as u16 / 2);
     let fits = area.height >= lines.len() as u16 + rows + 3;
     let shows_cuby = app.settings.cuby && fits;
@@ -664,7 +675,7 @@ fn is_heading(line: &str) -> bool {
 }
 
 /// At the right edge of `area`, if not all of its `total` rows are shown.
-fn draw_scrollbar(f: &mut Frame, theme: &Theme, area: Rect, total: usize, first: usize) {
+pub(crate) fn draw_scrollbar(f: &mut Frame, theme: &Theme, area: Rect, total: usize, first: usize) {
     let height = usize::from(area.height);
     if total <= height || area.width == 0 || height == 0 {
         return;

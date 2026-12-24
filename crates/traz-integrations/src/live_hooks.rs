@@ -1,0 +1,292 @@
+//! The hooks with which the coding agents tell traz what they are doing (see
+//! [`crate::live`]): where each tool wants them, and what they look like there.
+//!
+//! They are for every project, as the MCP server is. The hooks of others in the
+//! same file stay, and a second run changes nothing. Claude Code's are in
+//! [`crate::claude_settings`], next to the ones that record its work.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value, json};
+
+use crate::claude_settings::{Live, installed_live_hooks};
+use crate::settings_file::edit;
+use crate::setup::{Env, Outcome, Tool, opencode_dir};
+
+/// How long a tool waits for one of these hooks at most, in seconds. They need a
+/// small part of one.
+pub(crate) const TIMEOUT: u64 = 10;
+
+/// Codex waits no longer than this for its last hooks.
+const LAST_TIMEOUT: u64 = 3;
+
+/// What traz wants to hear from `tool`, by the names that the tool has for it.
+fn events(tool: Tool) -> &'static [&'static str] {
+    match tool {
+        Tool::Codex => &[
+            "SessionStart",
+            "UserPromptSubmit",
+            "PermissionRequest",
+            "Stop",
+            "Interrupt",
+            "SessionEnd",
+        ],
+        Tool::Cursor => &[
+            "sessionStart",
+            "beforeSubmitPrompt",
+            "afterFileEdit",
+            "stop",
+            "sessionEnd",
+        ],
+        // It says when the agent runs a prompt for a permission, but not when the
+        // user has answered, and the agent would look like it waits ever since.
+        // Kiro is the same.
+        Tool::Copilot => &[
+            "sessionStart",
+            "userPromptSubmitted",
+            "agentStop",
+            "errorOccurred",
+            "sessionEnd",
+        ],
+        Tool::Kiro => &["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"],
+        // It has none for the end of a chat.
+        Tool::Antigravity => &["SessionStart", "PreInvocation", "Stop"],
+        Tool::ClaudeCode | Tool::GeminiCli | Tool::OpenCode | Tool::Warp => &[],
+    }
+}
+
+/// The file in which `tool` looks for the hooks of every project. `None` if traz
+/// has none for it.
+fn place(env: &Env, tool: Tool) -> Option<PathBuf> {
+    Some(match tool {
+        Tool::Codex => env.codex_folder().join("hooks.json"),
+        Tool::Cursor => env.home.join(".cursor").join("hooks.json"),
+        Tool::Copilot => env.copilot_folder().join("hooks").join("traz.json"),
+        // A hook that fails stops the prompt in Kiro, and its documentation does
+        // not say which program runs one on Windows. So there would be no way to
+        // write one that does no harm after traz was removed.
+        Tool::Kiro if cfg!(windows) => return None,
+        Tool::Kiro => env.kiro_folder().join("hooks").join("traz.json"),
+        Tool::Antigravity => env.home.join(".gemini").join("config").join("hooks.json"),
+        Tool::OpenCode => opencode_dir(&env.home).join("plugins").join("traz.js"),
+        // Claude Code has them in the project. Google serves the Gemini CLI only
+        // to some companies now, and the shell can tell about it (see
+        // `crate::shell`). Warp's agent has no hooks, and is no program of its own.
+        Tool::ClaudeCode | Tool::GeminiCli | Tool::Warp => return None,
+    })
+}
+
+/// Add traz's hooks to `tool`, or bring them up to date. `None` if there are none
+/// for it.
+pub(crate) fn install(env: &Env, tool: Tool) -> Option<Outcome> {
+    let path = place(env, tool)?;
+    let bin = &env.traz_bin;
+    Some(match tool {
+        // A file of its own.
+        Tool::OpenCode => write(&path, &plugin(bin)),
+        Tool::Copilot => write(&path, &pretty(&copilot(bin))),
+        Tool::Kiro => write(&path, &pretty(&kiro(bin))),
+        // Together with the hooks of others.
+        Tool::Antigravity => {
+            let ours = antigravity(bin);
+            edit(&path, &json!({ "traz": &ours }), |root| {
+                let mut ours = ours.clone();
+                // Whoever switched them off wants that.
+                if let Some(enabled) = root.get("traz").and_then(|old| old.get("enabled")) {
+                    ours["enabled"] = enabled.clone();
+                }
+                root.insert("traz".into(), ours);
+                Ok(())
+            })
+        }
+        _ => {
+            let mut whole = Map::new();
+            // An empty file is fine for this, so it cannot fail.
+            let _ = add_handlers(&mut whole, tool, bin);
+            edit(&path, &Value::Object(whole), |root| {
+                add_handlers(root, tool, bin)
+            })
+        }
+    })
+}
+
+/// Whether traz's hooks are where `tool` looks for them. `None` if there are none
+/// for it.
+pub fn are_installed(env: &Env, tool: Tool) -> Option<bool> {
+    if tool == Tool::ClaudeCode {
+        // Those that every version of it has.
+        let hooks = installed_live_hooks(&env.project, Live::For(None));
+        return Some(hooks.iter().all(|(_, is_on)| *is_on));
+    }
+    let text = std::fs::read_to_string(place(env, tool)?).unwrap_or_default();
+    if tool == Tool::OpenCode {
+        return Some(text.contains("[\"hook\", \"opencode\", event]"));
+    }
+    let calls = |event: &&str| text.contains(&format!(" hook {} {event}", tool.id()));
+    Some(events(tool).iter().all(calls))
+}
+
+/// Write `text` to a file that belongs to traz.
+fn write(path: &Path, text: &str) -> Outcome {
+    if std::fs::read_to_string(path).is_ok_and(|old| old == text) {
+        return Outcome::Unchanged;
+    }
+    match crate::git::write_atomic(path, text) {
+        Ok(()) => Outcome::Done,
+        Err(e) => Outcome::Failed(format!("{e:#}")),
+    }
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_default() + "\n"
+}
+
+/// Which program reads the command of a hook.
+#[derive(Clone, Copy)]
+enum Runner {
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+impl Runner {
+    /// What runs the hooks of Codex and Cursor.
+    const USUAL: Runner = if cfg!(windows) {
+        Runner::PowerShell
+    } else {
+        Runner::Posix
+    };
+}
+
+/// The command that tells traz about the `event` of `tool`.
+fn command(bin: &Path, runner: Runner, tool: Tool, event: &str) -> String {
+    let bin = bin.display().to_string();
+    let bin = match cfg!(windows) {
+        true => bin.replace('\\', "/"),
+        false => bin,
+    };
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "/._-:+".contains(c);
+    let program = match runner {
+        // They all read it the same way.
+        _ if bin.chars().all(is_plain) => bin,
+        Runner::Posix => format!("'{}'", bin.replace('\'', r"'\''")),
+        Runner::PowerShell => format!("& '{}'", bin.replace('\'', "''")),
+        // Quotes would be lost if the tool puts its own around the command.
+        Runner::Cmd => {
+            let is_special = |c: char| c.is_ascii() && !is_plain(c);
+            let escaped = bin
+                .chars()
+                .flat_map(|c| is_special(c).then_some('^').into_iter().chain([c]));
+            escaped.collect()
+        }
+    };
+    format!("{program} hook {} {event}", tool.id())
+}
+
+/// Add traz's handlers to the hooks of Codex or Cursor in `root`. One that is
+/// there already is replaced where it is: Codex knows the hooks that the user
+/// trusts by their place.
+fn add_handlers(root: &mut Map<String, Value>, tool: Tool, bin: &Path) -> Result<(), String> {
+    if tool == Tool::Cursor {
+        root.entry("version").or_insert_with(|| json!(1));
+    }
+    let hooks = root.entry("hooks").or_insert_with(|| json!({}));
+    let hooks = hooks.as_object_mut().ok_or("\"hooks\" is not an object")?;
+    for event in events(tool) {
+        let ours = handler(bin, tool, event);
+        let all = hooks.entry(*event).or_insert_with(|| json!([]));
+        let all = all
+            .as_array_mut()
+            .ok_or_else(|| format!("\"hooks.{event}\" is not a list"))?;
+        match all.iter_mut().find_map(|entry| own_handler(entry, tool)) {
+            Some(handler) => *handler = ours,
+            None if tool == Tool::Cursor => all.push(ours),
+            // Codex has groups of them, as Claude Code does.
+            None => all.push(json!({ "hooks": [ours] })),
+        }
+    }
+    Ok(())
+}
+
+/// traz's handler in `entry`, which is a handler or a group of them.
+fn own_handler(entry: &mut Value, tool: Tool) -> Option<&mut Value> {
+    let call = format!(" hook {} ", tool.id());
+    let is_own = |handler: &Value| {
+        let command = handler["command"].as_str();
+        command.is_some_and(|command| command.contains(&call))
+    };
+    if is_own(entry) {
+        return Some(entry);
+    }
+    let group = entry.get_mut("hooks")?.as_array_mut()?;
+    group.iter_mut().find(|handler| is_own(handler))
+}
+
+/// How Codex or Cursor calls traz.
+fn handler(bin: &Path, tool: Tool, event: &str) -> Value {
+    let command = command(bin, Runner::USUAL, tool, event);
+    if tool == Tool::Cursor {
+        return json!({ "command": command, "timeout": TIMEOUT });
+    }
+    // Codex goes on while a hook runs, but does not wait for it before it quits.
+    if matches!(event, "Interrupt" | "SessionEnd") {
+        json!({ "type": "command", "command": command, "timeout": LAST_TIMEOUT })
+    } else {
+        json!({ "type": "command", "command": command, "timeout": TIMEOUT, "async": true })
+    }
+}
+
+fn copilot(bin: &Path) -> Value {
+    let hooks = events(Tool::Copilot).iter().map(|event| {
+        let command = |runner| command(bin, runner, Tool::Copilot, event);
+        let handler = json!({
+            "type": "command",
+            "bash": command(Runner::Posix),
+            "powershell": command(Runner::PowerShell),
+            "timeoutSec": TIMEOUT,
+        });
+        (event.to_string(), json!([handler]))
+    });
+    json!({ "version": 1, "hooks": Map::from_iter(hooks) })
+}
+
+fn kiro(bin: &Path) -> Value {
+    let hook = |event: &&str| {
+        // A prompt has to work without traz.
+        let command = command(bin, Runner::Posix, Tool::Kiro, event) + " || true";
+        json!({
+            "name": format!("traz: {event}"),
+            "trigger": event,
+            "action": { "type": "command", "command": command },
+            "timeout": TIMEOUT,
+            "enabled": true,
+        })
+    };
+    let hooks: Vec<_> = events(Tool::Kiro).iter().map(hook).collect();
+    json!({ "version": "v1", "hooks": hooks })
+}
+
+fn antigravity(bin: &Path) -> Value {
+    let runner = if cfg!(windows) {
+        Runner::Cmd
+    } else {
+        Runner::Posix
+    };
+    let mut entry = json!({ "enabled": true });
+    for event in events(Tool::Antigravity) {
+        let command = command(bin, runner, Tool::Antigravity, event);
+        entry[*event] = json!([{ "type": "command", "command": command, "timeout": TIMEOUT }]);
+    }
+    entry
+}
+
+/// The plugin for OpenCode, which has no commands as hooks.
+fn plugin(bin: &Path) -> String {
+    let bin = serde_json::to_string(&bin.display().to_string()).unwrap_or_default();
+    include_str!("live_hooks/opencode.js")
+        .replace("\r\n", "\n")
+        .replace("\"__TRAZ__\"", &bin)
+}
+
+#[cfg(test)]
+mod tests;

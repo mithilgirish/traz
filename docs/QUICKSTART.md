@@ -51,7 +51,7 @@ This one command:
 
 1. Creates a `.traz/` folder for the project's timeline and adds it to `.gitignore`.
 2. Installs git hooks that record every commit (with its files and diff), the commits a merging `git pull` brings in (so PRs merged on GitHub are recorded), branch switches and pushes. Hooks you already have keep working.
-3. Finds your AI coding tools (Claude Code, Codex, Cursor, Antigravity, OpenCode, and from v0.1.2 GitHub Copilot, Kiro and Warp), asks once, and connects each one: the MCP server, the rules file its agent reads, and for Claude Code the hooks that record every turn that edits files.
+3. Finds your AI coding tools (Claude Code, Codex, Cursor, Antigravity, OpenCode, and from v0.1.2 GitHub Copilot, Kiro and Warp), asks once, and connects each one: the MCP server, the rules file its agent reads, and for Claude Code the hooks that record every turn that edits files. From v0.1.2 it also adds hooks with which they tell traz [what they are doing](./USER_GUIDE.md#coding-agents).
 
 ```
   ✓ Claude Code  MCP server added, work recording hooks added, CLAUDE.md added
@@ -86,6 +86,8 @@ traz recap                                   # what happened in the last 24 hour
 ```
 
 Then start a new session in your AI tool and ask what you were working on. It reads the answer from `traz_recent`.
+
+From v0.1.2, `traz agents` shows what your AI tools are doing right now. Codex runs the hooks for that only after you trust them: type `/hooks` in it.
 
 ---
 

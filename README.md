@@ -227,6 +227,23 @@ Generate a time-bounded summary, commonly used for daily standups or morning syn
 $ traz recap --hours 24
 ```
 
+**See What Your Agents Are Doing (from v0.1.2):**
+Which coding agents work on this computer right now, on what and for how long, which one waits for you, and which one crashed.
+```console
+$ traz agents list
+
+  Coding agents on this computer (3)
+  ────────────────────────────────────
+  ? Codex        waiting for the user for 1m  [shop · feat/cart · PID 18220 · 2 files]
+                 Add a discount code
+                 may it run `npm test`?
+  ● Claude Code  running for 2m  [shop · feat/cart · PID 19404 · 1 file]
+                 Fix the login form on mobile
+  ✓ Cursor       completed 1h ago after 12m  [blog · main]
+                 Write the release post
+```
+`traz agents` opens this as a page that updates by itself. See the [User Guide](./docs/USER_GUIDE.md#coding-agents).
+
 ### Maintenance Commands
 
 **Checkpoints and Rollback:**
@@ -282,7 +299,8 @@ The TUI provides:
 - Interactive filtering by AI tool, event type, or timestamp.
 - Detailed inspection of specific debug logs or diffs associated with an event.
 - Internal notes with a simple editor, on a page of their own (from v0.1.2; press `Tab`, or run `traz notes`).
-- Cuby's room, which shows what your project did: a book for every decision, a firefly for every fixed bug, and Cuby typing along while Claude Code works (from v0.1.2; press `Tab` twice, or run `traz cuby play`).
+- Your coding agents, live: what each of them is doing, in all your projects (from v0.1.2; press `a`, or run `traz agents`).
+- Cuby's room, which shows what your project did: a book for every decision, a firefly for every fixed bug, and Cuby typing along while Claude Code works (from v0.1.2; press `Shift+Tab`, or run `traz cuby play`).
 
 ## Agent Integration (MCP)
 
@@ -309,6 +327,8 @@ traz init
 | Warp, from v0.1.2 | Adds the server to the project's `.warp/.mcp.json`, which git ignores, and rules to `AGENTS.md` (or your `WARP.md`). You start the server in Warp's settings |
 
 Gemini CLI is not offered: Google stopped serving it to Google AI Pro, Ultra and free users on June 18, 2026; the Antigravity CLI (`agy`) replaces it. On a paid plan (Gemini Code Assist Standard or Enterprise, or a paid API key), `traz setup gemini` still connects it.
+
+From v0.1.2 it also adds hooks with which these tools tell traz [what they are doing](./docs/USER_GUIDE.md#coding-agents), except for Warp, and Kiro on Windows. Codex runs them only after you trust them: type `/hooks` in it.
 
 It also installs git hooks that record every commit, the commits a merging `git pull` brings in (so PRs merged on GitHub are recorded too), branch switches and pushes. Pulls with `--rebase`, and a fresh clone, run no hook that sees the new commits; `traz capture --range <from>..<to>` records those. If the repository uses `core.hooksPath` (a shared or committed hooks folder, or a hook manager such as husky), traz leaves it alone and says what to add.
 

@@ -1,0 +1,802 @@
+//! What the coding agents on this computer are doing (see [`traz_core::live`]).
+//!
+//! Their hooks say most of it. The rest comes from the programs that run and
+//! from the files that the agents keep their chats in, so that an agent that
+//! crashed, or was stopped without a hook, does not stay busy.
+
+use std::path::{Path, PathBuf};
+use std::{env, fs};
+
+use anyhow::Result;
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::Value;
+use traz_core::live::MAX_LIVE_TASK;
+use traz_core::redact::{add_own_patterns, sanitize_text};
+use traz_core::{LiveAgent, LiveNews, LiveProcess, LiveReport, LiveStatus, TrazConfig};
+use traz_db::LiveStore;
+
+use crate::hooks::{
+    end_of_file, first_line, is_automatic, last_stopped, prompt_title, relative_in_repo,
+    split_pasted,
+};
+use crate::process::{self, Life, Process};
+use crate::setup::Tool;
+
+/// The hooks with which traz records what Claude Code does. Every other one is
+/// there only for the live agents, and needs no memory to be opened.
+const RECORDING: [&str; 5] = [
+    "context",
+    "session-init",
+    "file-edit",
+    "observation",
+    "summarize",
+];
+
+/// Whether the hook `event` is there only to say what an agent is doing.
+pub fn is_only_live(event: &str) -> bool {
+    !RECORDING.contains(&event)
+}
+
+/// What the tool wants to read from a hook that is there only for the live
+/// agents. Most take no answer as one, and Kiro would show any to its agent.
+pub fn answer(platform: &str, event: &str) -> &'static str {
+    match (Tool::from_id(platform), event) {
+        (Some(Tool::Cursor), "beforeSubmitPrompt") => r#"{"continue":true}"#,
+        // Any other word than "continue" lets the agent stop.
+        (Some(Tool::Antigravity), "Stop") => r#"{"decision":"stop"}"#,
+        (Some(Tool::Cursor | Tool::Antigravity | Tool::GeminiCli), _) => "{}",
+        _ => "",
+    }
+}
+
+/// The name of an agent, as people know it.
+pub fn agent_name(agent: &str) -> &str {
+    match Tool::from_id(agent) {
+        Some(tool) => tool.name(),
+        None => agent,
+    }
+}
+
+/// What a hook can see besides its input.
+struct Around {
+    /// The programs that it was started by, the nearest first.
+    ancestors: Vec<Process>,
+    /// The folder that it runs in.
+    dir: PathBuf,
+    /// Which command of a shell the agent was started by.
+    run: Option<String>,
+    /// Where Kiro puts the prompt.
+    prompt: Option<String>,
+    /// Finds the settings of a folder.
+    config: fn(&Path) -> TrazConfig,
+}
+
+impl Around {
+    fn now() -> Self {
+        let variable = |name| env::var(name).ok().filter(|value| !value.trim().is_empty());
+        Self {
+            ancestors: process::ancestors(),
+            dir: env::current_dir().unwrap_or_default(),
+            run: variable("TRAZ_RUN"),
+            prompt: variable("USER_PROMPT"),
+            config: TrazConfig::of_folder,
+        }
+    }
+}
+
+/// The hook of an agent, and what it had to say.
+#[derive(Debug)]
+pub struct Heard {
+    /// The file of the [`LiveStore`] that it belongs in.
+    store: PathBuf,
+    agent: String,
+    session: String,
+    project: Option<String>,
+    reports: Vec<LiveReport>,
+}
+
+/// Take in what the hook `event` of an agent was called with. `None` if it is not
+/// kept what agents do there.
+pub async fn hear(platform: &str, event: &str, input: &str) -> Result<Option<Heard>> {
+    let input = serde_json::from_str(input).unwrap_or(Value::Null);
+    let Some(heard) = heard(platform, event, &input, &Around::now()) else {
+        return Ok(None);
+    };
+    heard.keep().await?;
+    Ok(Some(heard))
+}
+
+impl Heard {
+    async fn keep(&self) -> Result<()> {
+        if self.reports.is_empty() {
+            return Ok(());
+        }
+        let store = LiveStore::open(&self.store).await?;
+        for report in &self.reports {
+            if matches!(report.news, LiveNews::Closed { .. }) {
+                let mut agent = store.find(&report.agent, &report.session).await?;
+                let is_idle = |agent: &LiveAgent| agent.status == LiveStatus::Idle;
+                if agent.as_ref().is_none_or(is_idle)
+                    && let Some(asked) = unheard_task(report)
+                {
+                    agent = store.report(&asked).await?;
+                }
+                // Codex has no hook for a task that failed, but it says so in the
+                // chat.
+                if let Some(end) = agent.as_ref().and_then(outcome) {
+                    store.report(&end).await?;
+                }
+            }
+            store.report(report).await?;
+        }
+        Ok(())
+    }
+
+    /// What this agent should know about the others that work in the same project,
+    /// in words for its context. `None` if nobody does.
+    pub async fn others_at_work(&self) -> Result<Option<String>> {
+        /// Most of them that are named.
+        const NAMED: usize = 5;
+        let Some(project) = self.project.as_ref().filter(|_| self.store.exists()) else {
+            return Ok(None);
+        };
+        let mut others = agents(&LiveStore::open(&self.store).await?).await?;
+        others.retain(|agent| {
+            let is_me = agent.agent == self.agent && agent.session == self.session;
+            agent.is_busy() && agent.project.as_ref() == Some(project) && !is_me
+        });
+        if others.is_empty() {
+            return Ok(None);
+        }
+        let now = Utc::now();
+        let mut text = "--- OTHER AGENTS AT WORK IN THIS PROJECT ---\n".to_owned();
+        for agent in others.iter().take(NAMED) {
+            text.push_str(&format!("- {}\n", describe(agent, now)));
+        }
+        if others.len() > NAMED {
+            text.push_str(&format!("- and {} more\n", others.len() - NAMED));
+        }
+        text.push_str(
+            "They can change the same files as you, and their tasks are not yours. `traz_active` \
+             shows what they do now.\n\n",
+        );
+        Ok(Some(text))
+    }
+}
+
+/// An agent in one line for other agents, with what helps them to keep out of its
+/// way: what it does, since when, where, and the files it changed.
+pub fn describe(agent: &LiveAgent, now: DateTime<Utc>) -> String {
+    /// Most files that are named, the latest first.
+    const NAMED: usize = 5;
+    let mut text = format!("{}: {}", agent_name(&agent.agent), agent.state(now));
+    if let Some(task) = &agent.task {
+        text.push_str(&format!(", \"{task}\""));
+    }
+    if let Some(detail) = &agent.detail {
+        text.push_str(&format!(" ({detail})"));
+    }
+    if let Some(branch) = &agent.branch {
+        text.push_str(&format!(", branch {branch}"));
+    }
+    if let Some(process) = agent.process_label() {
+        text.push_str(&format!(", {process}"));
+    }
+    if !agent.files.is_empty() {
+        let files: Vec<_> = agent.files.iter().rev().take(NAMED).cloned().collect();
+        text.push_str(&format!(", changed {}", files.join(", ")));
+        if agent.files.len() > NAMED {
+            text.push_str(&format!(" and {} more", agent.files.len() - NAMED));
+        }
+    }
+    text
+}
+
+/// Who a hook is from, and its news. `None` if it is not kept what agents do
+/// there.
+fn heard(platform: &str, event: &str, input: &Value, around: &Around) -> Option<Heard> {
+    let process = agent_process(&around.ancestors);
+    let agent = agent_of(platform, input, process);
+    let session = text(input, &["session_id", "sessionId"])
+        .or_else(|| text(input, &["conversation_id", "conversationId"]))
+        .map(str::to_owned)
+        .or_else(|| Some(format!("p{}:{}", process?.pid, process?.started)))?;
+
+    let dir = folder_in(input, &around.dir);
+    let place = Place::of(dir.as_deref(), around.config)?;
+    let news = news_in(event, input, around.prompt.as_deref())
+        .into_iter()
+        .filter_map(|news| place.fits(news));
+    let reports = news.map(|news| LiveReport {
+        turn: text(input, &["turn_id", "generation_id"]).map(str::to_owned),
+        process: process.cloned().map(LiveProcess::from),
+        transcript: text(input, &["transcript_path", "transcriptPath"]).map(str::to_owned),
+        run: around.run.clone(),
+        ..place.put_in(LiveReport::new(&agent, &session, news))
+    });
+    Some(Heard {
+        reports: reports.collect(),
+        project: written(&place.project),
+        store: place.store,
+        agent,
+        session,
+    })
+}
+
+fn written(path: &Option<PathBuf>) -> Option<String> {
+    path.as_ref().map(|path| path.display().to_string())
+}
+
+/// Where an agent works.
+pub(crate) struct Place {
+    /// The file of the [`LiveStore`] that the news from there belong in.
+    pub(crate) store: PathBuf,
+    /// `None` for an agent that has no folder open.
+    workspace: Option<PathBuf>,
+    /// The project with a memory that the folder is in. Elsewhere, nobody asked
+    /// traz to remember what is done.
+    project: Option<PathBuf>,
+    /// The repository that the folder is in.
+    root: Option<PathBuf>,
+    branch: Option<String>,
+}
+
+impl Place {
+    /// `None` if it is not kept what agents do there. `config` finds the settings
+    /// of a folder. What these call a secret is hidden from then on, so call this
+    /// before any words are looked at.
+    pub(crate) fn of(dir: Option<&Path>, config: fn(&Path) -> TrazConfig) -> Option<Self> {
+        let workspace = dir.map(full_path);
+        let dir = workspace.as_deref().unwrap_or(Path::new(""));
+        let config = config(dir);
+        let store = config.live_store()?;
+        if !config.secret_patterns.is_empty() {
+            add_own_patterns(&config.secret_patterns);
+        }
+        let repository = repository_of(dir);
+        let root = repository.as_ref().map(|(root, _)| root.clone());
+        let project = config
+            .project_of(root.as_deref().unwrap_or(dir))
+            .filter(|_| workspace.is_some())
+            .map(|project| full_path(&project));
+        let branch = repository
+            .filter(|_| project.is_some())
+            .and_then(|(root, git)| branch_in(&root, &git));
+        Some(Self {
+            store,
+            workspace,
+            project,
+            root,
+            branch,
+        })
+    }
+
+    /// The news as they are kept there. `None` if they are not.
+    pub(crate) fn fits(&self, news: LiveNews) -> Option<LiveNews> {
+        match &self.project {
+            Some(project) => with_short_file(news, self.root.as_ref().or(Some(project))),
+            None => without_words(news),
+        }
+    }
+
+    /// The report of an agent that works there.
+    pub(crate) fn put_in(&self, report: LiveReport) -> LiveReport {
+        LiveReport {
+            workspace: written(&self.workspace),
+            project: written(&self.project),
+            branch: self.branch.clone(),
+            ..report
+        }
+    }
+}
+
+/// The first of these fields that has text in it.
+fn text<'a>(input: &'a Value, names: &[&str]) -> Option<&'a str> {
+    let texts = names.iter().filter_map(|name| input[*name].as_str());
+    texts.map(str::trim).find(|text| !text.is_empty())
+}
+
+/// Programs that only start others.
+const LAUNCHERS: [&str; 20] = [
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ash",
+    "fish",
+    "ksh",
+    "tcsh",
+    "csh",
+    "busybox",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "conhost",
+    "openconsole",
+    "winpty",
+    "env",
+    "sudo",
+    "timeout",
+    "traz",
+];
+
+/// Who takes the programs over whose parent has ended.
+const ORPHANAGES: [&str; 6] = [
+    "init",
+    "systemd",
+    "launchd",
+    "tini",
+    "dumb-init",
+    "docker-init",
+];
+
+/// The program of the agent, among those that a hook was started by.
+fn agent_process(ancestors: &[Process]) -> Option<&Process> {
+    let is_launcher = |process: &&Process| LAUNCHERS.contains(&process.name.as_str());
+    ancestors
+        .iter()
+        .find(|process| !is_launcher(process))
+        // A hook in the background can still run when the agent has ended.
+        .filter(|process| !ORPHANAGES.contains(&process.name.as_str()))
+}
+
+/// Whose hook it is. Cursor and Copilot also run the hooks of Claude Code, so
+/// there the name in the command is not enough.
+fn agent_of(platform: &str, input: &Value, process: Option<&Process>) -> String {
+    let tool = Tool::from_id(platform);
+    let tool = match tool {
+        Some(Tool::ClaudeCode) if !input["cursor_version"].is_null() => Some(Tool::Cursor),
+        // Claude Code does not send the time.
+        Some(Tool::ClaudeCode) if !input["timestamp"].is_null() => Some(Tool::Copilot),
+        Some(Tool::ClaudeCode) if process.is_some_and(|process| process.name == "copilot") => {
+            Some(Tool::Copilot)
+        }
+        tool => tool,
+    };
+    match tool {
+        Some(tool) => tool.id().to_owned(),
+        None => platform.to_owned(),
+    }
+}
+
+/// The folder that the agent works in.
+fn folder_in(input: &Value, dir: &Path) -> Option<PathBuf> {
+    if let Some(dir) = text(input, &["cwd"]) {
+        return Some(PathBuf::from(dir));
+    }
+    for roots in ["workspace_roots", "workspacePaths"] {
+        if let Some(roots) = input[roots].as_array() {
+            // Cursor has no folder open if it is empty, and runs its hooks in its
+            // own. On Windows it writes "/c:/work".
+            let root = roots.first()?.as_str()?;
+            let drive = root.strip_prefix('/').filter(|root| {
+                cfg!(windows) && root.as_bytes().get(1) == Some(&b':') && root.len() > 2
+            });
+            return Some(PathBuf::from(drive.unwrap_or(root)));
+        }
+    }
+    Some(dir.to_path_buf())
+}
+
+/// The news in what a hook was called with. `prompt` is where Kiro puts the
+/// prompt.
+fn news_in(event: &str, input: &Value, prompt: Option<&str>) -> Vec<LiveNews> {
+    let is_in_subagent = text(input, &["agent_id", "agentId"]).is_some();
+    let news = match event.to_ascii_lowercase().as_str() {
+        // A long chat that is shortened goes on.
+        "context" | "sessionstart" if text(input, &["source"]) == Some("compact") => return vec![],
+        "context" | "sessionstart" => LiveNews::Opened,
+        "session-init"
+        | "userpromptsubmit"
+        | "userpromptsubmitted"
+        | "beforesubmitprompt"
+        | "beforeagent" => LiveNews::Asked {
+            task: text(input, &["prompt"]).or(prompt).and_then(task_in),
+        },
+        "preinvocation" => LiveNews::Works {
+            task: text(input, &["lastUserInput"]).and_then(task_in),
+        },
+        "file-edit" | "afterfileedit" => {
+            let of_tool = &input["tool_input"];
+            let file = text(of_tool, &["file_path", "notebook_path"])
+                .or_else(|| text(input, &["file_path", "file"]));
+            return Vec::from_iter(file.map(|file| LiveNews::Edited {
+                file: file.to_owned(),
+            }));
+        }
+        "permissionrequest" | "notification" => return Vec::from_iter(question_in(input)),
+        "permissionreplied" => LiveNews::GoesOn,
+        "summarize" | "stop" | "agentstop" | "afteragent" => end_in(input),
+        "stopfailure" => LiveNews::Failed {
+            why: reason_in(input),
+        },
+        // Copilot tries again by itself after the others.
+        "erroroccurred" if input["recoverable"] != Value::Bool(false) => return vec![],
+        "erroroccurred" => LiveNews::Failed {
+            why: reason_in(input),
+        },
+        "interrupt" => LiveNews::Stopped,
+        "sessionend" => {
+            let closed = LiveNews::Closed { exit_code: None };
+            // Without a person in front of it, Cursor and Copilot have no other
+            // hook for the end of the task.
+            return match text(input, &["reason"]) {
+                Some("completed" | "complete") => vec![end_in(&Value::Null), closed],
+                Some("error" | "timeout") => {
+                    let why = reason_in(input);
+                    vec![LiveNews::Failed { why }, closed]
+                }
+                _ => vec![closed],
+            };
+        }
+        _ => return vec![],
+    };
+    // What starts and ends in a subagent is only a part of the task.
+    if is_in_subagent {
+        return vec![];
+    }
+    vec![news]
+}
+
+/// What the user asked, in one line and without secrets. `None` if the agent
+/// went on by itself.
+fn task_in(prompt: &str) -> Option<String> {
+    if is_automatic(prompt) {
+        return None;
+    }
+    let (own, pasted) = split_pasted(prompt);
+    Some(prompt_title(&own, &pasted)).filter(|task| !task.is_empty())
+}
+
+/// The first line of something that an agent said, without secrets.
+fn line_of(text: &str) -> Option<String> {
+    let line = first_line(&sanitize_text(text), MAX_LIVE_TASK);
+    Some(line).filter(|line| !line.is_empty())
+}
+
+/// The kinds of notifications that ask the user something. Others say that the
+/// agent is done, or that nobody has typed anything for a while.
+pub(crate) const QUESTIONS: [&str; 4] = [
+    "permission_prompt",
+    "elicitation_dialog",
+    "elicitation_url_dialog",
+    "agent_needs_input",
+];
+
+/// What the agent asks the user, if this is why the hook was called.
+fn question_in(input: &Value) -> Option<LiveNews> {
+    let Some(message) = text(input, &["message"]) else {
+        // The hook for permissions has no words for it, but the command.
+        let command = text(&input["tool_input"], &["command"]).and_then(line_of);
+        let tool = text(input, &["tool_name"]).and_then(line_of);
+        let what = command
+            .map(|command| format!("may it run `{command}`?"))
+            .or_else(|| tool.map(|tool| format!("may it use {tool}?")));
+        return Some(LiveNews::NeedsUser { what });
+    };
+    let is_question = match text(input, &["notification_type"]) {
+        Some(kind) => QUESTIONS.contains(&kind) || kind == "ToolPermission",
+        // Claude Code did not always say what kind it is.
+        None => message.to_lowercase().contains("permission"),
+    };
+    is_question.then(|| LiveNews::NeedsUser {
+        what: line_of(message),
+    })
+}
+
+/// How a task ended, by the hook that runs whenever the agent stops.
+fn end_in(input: &Value) -> LiveNews {
+    match text(input, &["status", "terminationReason"]) {
+        Some("aborted" | "USER_CANCELED") => LiveNews::Stopped,
+        Some("error" | "ERROR") => LiveNews::Failed {
+            why: reason_in(input),
+        },
+        Some(limit) if limit.starts_with("MAX_") => LiveNews::Failed {
+            why: Some("it reached a limit before the task was done".to_owned()),
+        },
+        _ => {
+            let is_running = |task: &&Value| {
+                let status = text(task, &["status"]);
+                status.is_none_or(|status| matches!(status, "running" | "pending"))
+            };
+            let tasks = input["background_tasks"]
+                .as_array()
+                .map_or(0, |tasks| tasks.iter().filter(is_running).count());
+            let note = match tasks {
+                0 if input["fullyIdle"] == Value::Bool(false) => {
+                    "still busy in the background".into()
+                }
+                0 => return LiveNews::Finished { note: None },
+                1 => "1 task still runs in the background".to_owned(),
+                n => format!("{n} tasks still run in the background"),
+            };
+            LiveNews::Finished { note: Some(note) }
+        }
+    }
+}
+
+/// Why a task failed.
+fn reason_in(input: &Value) -> Option<String> {
+    let error = &input["error"];
+    let why = text(error, &["message"])
+        .or_else(|| text(input, &["error_message", "last_assistant_message"]))
+        .or_else(|| text(input, &["error_details", "error"]))?;
+    // Codex passes on what the server answered.
+    let answer: Option<Value> = serde_json::from_str(why).ok();
+    let inner = answer.as_ref().and_then(|answer| {
+        text(&answer["error"], &["message"]).or_else(|| text(answer, &["message"]))
+    });
+    line_of(inner.unwrap_or(why))
+}
+
+/// The news with the path that a changed file has in the repository at `root`.
+/// `None` if the file is somewhere else, such as an agent's own plan.
+fn with_short_file(news: LiveNews, root: Option<&PathBuf>) -> Option<LiveNews> {
+    let LiveNews::Edited { file } = news else {
+        return Some(news);
+    };
+    let root = root.map(|root| root.to_string_lossy().replace('\\', "/"));
+    let file = relative_in_repo(&file, root.as_deref());
+    let is_outside = Path::new(&file).is_absolute() || file.starts_with('/');
+    (!is_outside).then(|| LiveNews::Edited {
+        file: sanitize_text(&file).into_owned(),
+    })
+}
+
+/// The news without what the task is.
+fn without_words(news: LiveNews) -> Option<LiveNews> {
+    Some(match news {
+        LiveNews::Edited { .. } => return None,
+        LiveNews::Asked { .. } => LiveNews::Asked { task: None },
+        LiveNews::Works { .. } => LiveNews::Works { task: None },
+        LiveNews::NeedsUser { .. } => LiveNews::NeedsUser { what: None },
+        LiveNews::Finished { .. } => LiveNews::Finished { note: None },
+        LiveNews::Failed { .. } => LiveNews::Failed { why: None },
+        news => news,
+    })
+}
+
+/// `path` as the system writes it, so that a folder is always the same text.
+fn full_path(path: &Path) -> PathBuf {
+    let Ok(full) = fs::canonicalize(path) else {
+        return path.to_path_buf();
+    };
+    // Windows puts something in front that nobody else writes.
+    let text = full.to_str().unwrap_or_default();
+    match (text.strip_prefix(r"\\?\UNC\"), text.strip_prefix(r"\\?\")) {
+        (Some(share), _) => PathBuf::from(format!(r"\\{share}")),
+        (None, Some(path)) => PathBuf::from(path),
+        (None, None) => full,
+    }
+}
+
+/// The repository that `dir` is in, and the folder that git keeps it in. Without
+/// running git, because the agents wait for it.
+fn repository_of(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    dir.ancestors().find_map(|root| {
+        let git = root.join(".git");
+        if git.is_dir() {
+            return Some((root.to_path_buf(), git));
+        }
+        // Another worktree of a repository has a file that says where it is.
+        let file = fs::read_to_string(&git).ok()?;
+        let folder = file.strip_prefix("gitdir:")?.trim();
+        Some((root.to_path_buf(), root.join(folder)))
+    })
+}
+
+/// The branch that is checked out in the repository at `root`.
+fn branch_in(root: &Path, git: &Path) -> Option<String> {
+    let head = fs::read_to_string(git.join("HEAD")).ok()?;
+    match head.trim().strip_prefix("ref: refs/heads/")? {
+        // Then git keeps it in a format of its own.
+        ".invalid" => crate::git::branch_name_in(root),
+        branch => Some(branch.to_owned()),
+    }
+}
+
+/// The project that the folder `dir` is in, as [`LiveAgent::project`] names it.
+pub fn project_of(config: &TrazConfig, dir: &Path) -> Option<String> {
+    let dir = full_path(dir);
+    let repository = repository_of(&dir);
+    let root = repository.map_or(dir, |(root, _)| root);
+    let project = config.project_of(&root)?;
+    Some(full_path(&project).display().to_string())
+}
+
+/// How much of the end of a chat is read. The end of a turn is the last thing in
+/// it, and it can hold a long answer.
+const TAIL: u64 = 256 * 1024;
+
+/// How the task of a busy agent ended, by what its own program wrote about it. No
+/// hook says that the user stopped Claude Code before version 2.1.335, or that a
+/// task of Codex failed.
+fn outcome(agent: &LiveAgent) -> Option<LiveReport> {
+    let chat = agent.transcript.as_deref().filter(|_| agent.is_busy())?;
+    let (news, at, turn) = match Tool::from_id(&agent.agent)? {
+        Tool::ClaudeCode => (LiveNews::Stopped, last_stopped(chat, TAIL)?, None),
+        Tool::Codex => last_end_in_codex(chat)?,
+        _ => return None,
+    };
+    let is_this_one = match (&turn, &agent.turn) {
+        (Some(turn), Some(current)) => turn == current,
+        _ => agent.task_started_at < Some(at),
+    };
+    let news = match agent.project {
+        Some(_) => news,
+        None => without_words(news)?,
+    };
+    is_this_one.then(|| LiveReport {
+        at,
+        turn,
+        ..LiveReport::new(&agent.agent, &agent.session, news)
+    })
+}
+
+/// How the last turn in a chat of Codex ended, when, and which one it was.
+fn last_end_in_codex(chat: &str) -> Option<(LiveNews, DateTime<Utc>, Option<String>)> {
+    let end = end_of_file(chat, TAIL)?;
+    let words = ["\"task_complete\"", "\"turn_complete\"", "\"turn_aborted\""];
+    let mut lines = end.lines().rev();
+    let mut last = lines
+        .by_ref()
+        .filter(|line| words.iter().any(|word| line.contains(word)));
+    last.find_map(|line| {
+        let entry: Value = serde_json::from_str(line).ok()?;
+        let end = &entry["payload"];
+        let news = match end["type"]
+            .as_str()
+            .filter(|_| entry["type"] == "event_msg")?
+        {
+            "turn_aborted" => LiveNews::Stopped,
+            "task_complete" | "turn_complete" if end["error"].is_null() => {
+                LiveNews::Finished { note: None }
+            }
+            "task_complete" | "turn_complete" => LiveNews::Failed {
+                why: reason_in(end),
+            },
+            _ => return None,
+        };
+        let turn = text(end, &["turn_id"]).map(str::to_owned);
+        Some((news, entry["timestamp"].as_str()?.parse().ok()?, turn))
+    })
+}
+
+/// What Codex was asked right before its chat was `closed`. Its hooks run in the
+/// background, and end with it: `codex exec` can be over before one of them has
+/// said anything, for example if the account has reached a limit.
+fn unheard_task(closed: &LiveReport) -> Option<LiveReport> {
+    let is_codex = closed.agent == Tool::Codex.id();
+    let chat = closed.transcript.as_deref().filter(|_| is_codex)?;
+    let end = end_of_file(chat, TAIL)?;
+    let mut lines = end.lines().rev();
+    let asked = lines.find_map(|line| {
+        let entry: Value = serde_json::from_str(line).ok()?;
+        let turn = &entry["payload"];
+        let item = &turn["item"];
+        let is_prompt = turn["type"] == "item_completed" && item["type"] == "UserMessage";
+        let mut parts = item["content"].as_array().filter(|_| is_prompt)?.iter();
+        let news = LiveNews::Asked {
+            task: parts
+                .find_map(|part| text(part, &["text"]))
+                .and_then(task_in),
+        };
+        Some(LiveReport {
+            at: entry["timestamp"].as_str()?.parse().ok()?,
+            turn: text(turn, &["turn_id"]).map(str::to_owned),
+            news: match closed.project {
+                Some(_) => news,
+                None => without_words(news)?,
+            },
+            ..closed.clone()
+        })
+    })?;
+    // One that was opened again only to read it has nothing new in it.
+    let longest = TimeDelta::seconds(crate::live_hooks::TIMEOUT as i64);
+    (closed.at - asked.at < longest).then_some(asked)
+}
+
+/// How long an agent may be silent whose program cannot be looked for.
+const SILENT: TimeDelta = TimeDelta::hours(12);
+
+/// What an agent writes into its chat before the hook that asks the user has
+/// ended is not yet the answer.
+const ANSWER: TimeDelta = TimeDelta::seconds(2);
+
+/// The agents in the file `store` as [`agents`] finds them, which is
+/// [`TrazConfig::live_db`]. None if it is not there yet: looking for them does
+/// not make it.
+pub async fn known(store: Option<&Path>) -> Result<Vec<LiveAgent>> {
+    match store.filter(|store| store.exists()) {
+        Some(store) => agents(&LiveStore::open(store).await?).await,
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The command with which a chat goes on in a terminal, if its agent has one.
+pub fn resume_command(agent: &LiveAgent) -> Option<String> {
+    let resume = match Tool::from_id(&agent.agent)? {
+        Tool::ClaudeCode => "claude --resume",
+        Tool::Codex => "codex resume",
+        Tool::Antigravity => "agy --conversation",
+        Tool::OpenCode => "opencode --session",
+        _ => return None,
+    };
+    // The agent has no say in what somebody copies into a shell.
+    let id = &agent.session;
+    let is_id = id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+    (is_id && !id.starts_with('-')).then(|| format!("{resume} {id}"))
+}
+
+/// The coding agents of this computer as they are now, in the order of
+/// [`LiveAgent::order`]. Those whose program is gone are marked as stale.
+pub async fn agents(store: &LiveStore) -> Result<Vec<LiveAgent>> {
+    let now = Utc::now();
+    let mut agents = Vec::new();
+    let all = store.agents().await?;
+    let is_watched = |agent: &LiveAgent| agent.is_open() && agent.process.is_some();
+    let watched = all.iter().filter(|agent| is_watched(agent));
+    let processes: Vec<_> = watched.filter_map(|agent| agent.process.clone()).collect();
+    let mut lives = process::lives(&processes).into_iter();
+    for mut agent in all {
+        if agent.is_open() {
+            let life = match is_watched(&agent) {
+                true => lives.next().unwrap_or(Life::Unknown),
+                false => Life::Unknown,
+            };
+            let before = agent.clone();
+            let is_kept = look_after(&mut agent, life, now);
+            if agent != before || !is_kept {
+                // If it cannot be kept, somebody finds it out again.
+                let _ = store.settle(&agent, is_kept, before.updated_at).await;
+            }
+            if !is_kept {
+                continue;
+            }
+        }
+        agents.push(agent);
+    }
+    agents.sort_by_key(LiveAgent::order);
+    Ok(agents)
+}
+
+/// Bring an open chat up to date. Returns `false` if there is nothing left to
+/// say about it.
+fn look_after(agent: &mut LiveAgent, life: Life, now: DateTime<Utc>) -> bool {
+    let written = agent.transcript.as_deref().and_then(|chat| {
+        let changed = fs::metadata(chat).and_then(|file| file.modified()).ok()?;
+        Some(DateTime::<Utc>::from(changed))
+    });
+    if let Some(end) = outcome(agent) {
+        agent.hear(&end);
+    } else if agent.status == LiveStatus::Waiting
+        && let Some(at) = written.filter(|at| *at > agent.updated_at + ANSWER)
+    {
+        let goes_on = LiveReport {
+            at,
+            ..LiveReport::new(&agent.agent, &agent.session, LiveNews::GoesOn)
+        };
+        agent.hear(&goes_on);
+    }
+    let last_sign = written.map(|at| at.max(agent.updated_at));
+    let is_lost = match life {
+        Life::Running => false,
+        Life::Gone => true,
+        Life::Unknown => now - last_sign.unwrap_or(agent.updated_at) > SILENT,
+    };
+    !is_lost || agent.lost(now, last_sign)
+}
+
+/// Whether this program was started by the agent: `traz mcp` asks for it.
+pub fn is_mine(agent: &LiveAgent, ancestors: &[Process]) -> bool {
+    agent.process.as_ref().is_some_and(|process| {
+        ancestors
+            .iter()
+            .any(|mine| mine.pid == process.pid && mine.started == process.started)
+    })
+}
+
+#[cfg(test)]
+mod tests;

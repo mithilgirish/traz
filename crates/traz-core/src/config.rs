@@ -43,6 +43,11 @@ pub struct TrazConfig {
     /// no, and then nothing reports them as missing.
     #[serde(default = "default_git_hooks")]
     pub git_hooks: bool,
+    /// Whether to keep what the coding agents are doing right now (see
+    /// [`crate::live`]). The settings of the shared memory turn it off for the
+    /// whole computer, those of a project for that project.
+    #[serde(default = "default_live_agents")]
+    pub live_agents: bool,
     /// The name of this project's Cuby, if somebody gave it one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cuby_name: Option<String>,
@@ -54,6 +59,13 @@ pub struct TrazConfig {
     /// `config.toml`, because that file gets lost together with the memory.
     #[serde(skip)]
     pub safety_dir: Option<PathBuf>,
+    /// Where the coding agents of all projects are kept while they work:
+    /// `$TRAZ_LIVE_DB`, if that is a full path, or a file in the user's data
+    /// folder. A process number means something on this computer only, so it has
+    /// no place in the memory of a project, which can be backed up, moved and
+    /// shared.
+    #[serde(skip)]
+    pub live_db: Option<PathBuf>,
 }
 
 /// Port of the REST API when neither `api_port` nor `$TRAZ_PORT` is set.
@@ -86,6 +98,10 @@ fn default_safety_copies() -> usize {
 }
 
 fn default_git_hooks() -> bool {
+    true
+}
+
+fn default_live_agents() -> bool {
     true
 }
 
@@ -152,29 +168,45 @@ impl TrazConfig {
     /// 2. Project-local `.traz/traz.db` (searches parent directories)
     /// 3. Global `~/.local/share/traz/traz.db` (XDG data dir)
     pub fn resolve() -> Self {
+        let dir = std::env::current_dir().unwrap_or_default();
+        Self::load_or_default(Self::memory_of(&dir))
+    }
+
+    /// The configuration that [`Self::resolve`] finds in `dir`, but without a word
+    /// about an invalid file: hooks ask for it, and `traz tui` while it is open.
+    pub fn of_folder(dir: &Path) -> Self {
+        let db_path = Self::memory_of(dir);
+        Self::load(db_path.clone())
+            .unwrap_or_else(|_| Self::default_with_paths(db_path.clone()).in_environment(db_path))
+    }
+
+    /// The database that traz uses in `dir`.
+    fn memory_of(dir: &Path) -> PathBuf {
         // 1. Check for environment override
         if let Ok(custom) = std::env::var("TRAZ_DB") {
-            return Self::load_or_default(PathBuf::from(custom));
+            return PathBuf::from(custom);
         }
 
         // 2. Search upwards for .traz/traz.db (Project Local)
-        if let Ok(cwd) = std::env::current_dir() {
-            let mut current = cwd.as_path();
-            loop {
-                let local_traz = current.join(".traz");
-                if local_traz.is_dir() {
-                    return Self::load_or_default(local_traz.join("traz.db"));
-                }
-                match current.parent() {
-                    Some(parent) => current = parent,
-                    None => break,
-                }
-            }
+        let projects = dir.ancestors().map(|dir| dir.join(".traz"));
+        if let Some(local_traz) = projects.into_iter().find(|traz| traz.is_dir()) {
+            return local_traz.join("traz.db");
         }
 
         // 3. Fallback to Global
         let dir = shared_dir().unwrap_or_else(|| PathBuf::from("traz"));
-        Self::load_or_default(dir.join("traz.db"))
+        dir.join("traz.db")
+    }
+
+    /// The project that `dir` is in, if this is its memory: the folder with
+    /// `.traz` in it. `None` for the shared memory. A memory that `$TRAZ_DB`
+    /// names is that of `dir` itself, wherever it is.
+    pub fn project_of(&self, dir: &Path) -> Option<PathBuf> {
+        let folder = self.db_path.parent()?;
+        if folder.file_name().is_some_and(|name| name == ".traz") {
+            return folder.parent().map(Path::to_path_buf);
+        }
+        std::env::var_os("TRAZ_DB").map(|_| dir.to_path_buf())
     }
 
     /// The configuration of the database at `db_path`, with the defaults if its
@@ -230,6 +262,10 @@ impl TrazConfig {
             Some(dir) if dir.is_absolute() => Some(dir),
             _ => shared_dir().map(|dir| dir.join("safety")),
         };
+        config.live_db = match std::env::var_os("TRAZ_LIVE_DB").map(PathBuf::from) {
+            Some(file) if file.is_absolute() => Some(file),
+            _ => shared_dir().map(|dir| dir.join("live.db")),
+        };
 
         // Environment port override
         if let Ok(port_str) = std::env::var("TRAZ_PORT")
@@ -260,10 +296,42 @@ impl TrazConfig {
             save_prompts: None,
             secret_patterns: Vec::new(),
             git_hooks: true,
+            live_agents: true,
             cuby_name: None,
             cuby_color: None,
             safety_dir: None,
+            live_db: None,
         }
+    }
+
+    /// The settings of the whole computer: those beside [`Self::live_db`], which
+    /// are those of the shared memory.
+    fn of_the_computer(&self) -> Option<anyhow::Result<Self>> {
+        let live_db = self.live_db.as_ref()?;
+        Some(Self::load(live_db.with_file_name("traz.db")))
+    }
+
+    /// Whether to keep what the coding agents are doing on this computer.
+    pub fn keeps_live_agents(&self) -> bool {
+        // An invalid file is no answer, as everywhere else.
+        self.of_the_computer()
+            .is_none_or(|config| config.map_or(true, |config| config.live_agents))
+    }
+
+    /// Where to keep what the coding agents are doing, or `None` if it is not
+    /// kept: it is turned off in this project or for the whole computer.
+    pub fn live_store(&self) -> Option<PathBuf> {
+        let on = self.live_agents && self.keeps_live_agents();
+        self.live_db.clone().filter(|_| on)
+    }
+
+    /// Turn keeping what the coding agents are doing on or off for the whole
+    /// computer, in the settings of the shared memory. A project can turn it
+    /// off for itself, in its own.
+    pub fn set_live_agents(&self, on: bool) -> anyhow::Result<()> {
+        self.of_the_computer()
+            .context("There is no folder for the settings of traz")??
+            .set("live_agents", on)
     }
 
     /// Whether prompts are saved. Only an explicit yes counts.
@@ -488,6 +556,87 @@ mod tests {
         fs::write(&file, "git_hooks = false\n").unwrap();
         assert!(!load().unwrap().git_hooks);
         let _ = fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn the_memory_of_a_folder_is_the_nearest_one() {
+        let _environment = environment();
+        let (_, project) = get_unique_temp_db_path("of_folder");
+        let inside = project.join("src").join("deep");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(project.join(".traz")).unwrap();
+        fs::write(
+            project.join(".traz").join("config.toml"),
+            "api_port = 4321\n",
+        )
+        .unwrap();
+        for dir in [&project, &inside] {
+            let config = TrazConfig::of_folder(dir);
+            assert_eq!(config.db_path, project.join(".traz").join("traz.db"));
+            assert_eq!(config.api_port, 4321);
+            assert_eq!(config.project_of(dir), Some(project.clone()));
+        }
+        // An invalid file counts as none.
+        fs::write(
+            project.join(".traz").join("config.toml"),
+            "api_port = 1.5\n",
+        )
+        .unwrap();
+        assert_eq!(TrazConfig::of_folder(&inside).api_port, DEFAULT_API_PORT);
+
+        // The memory that is there for every other folder belongs to no project,
+        // and one that is named belongs to wherever it is used.
+        let shared = TrazConfig::load(project.join("shared").join("traz.db")).unwrap();
+        assert_eq!(shared.project_of(&inside), None);
+        unsafe { env::set_var("TRAZ_DB", project.join("mine.db")) };
+        let named = TrazConfig::of_folder(&inside);
+        let of_named = named.project_of(&inside);
+        unsafe { env::remove_var("TRAZ_DB") };
+        assert_eq!(named.db_path, project.join("mine.db"));
+        assert_eq!(of_named, Some(inside));
+        let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn agents_are_kept_unless_a_project_or_the_computer_says_no() {
+        let _environment = environment();
+        let (db_path, project) = get_unique_temp_db_path("live_project");
+        let (_, computer) = get_unique_temp_db_path("live_computer");
+        let live_db = computer.join("live.db");
+        let load = |variable: &Path| {
+            unsafe { env::set_var("TRAZ_LIVE_DB", variable) };
+            let config = TrazConfig::load_or_default(db_path.clone());
+            unsafe { env::remove_var("TRAZ_LIVE_DB") };
+            config
+        };
+        let on = Some(live_db.clone());
+        assert_eq!(load(&live_db).live_store(), on);
+        for other in ["", "live.db", "../live.db"] {
+            let used = load(Path::new(other)).live_db;
+            assert!(used.is_none_or(|file| file.is_absolute() && file != live_db));
+        }
+
+        load(&live_db).set_live_agents(false).unwrap();
+        assert_eq!(load(&live_db).live_store(), None);
+        assert!(!load(&live_db).keeps_live_agents());
+        let own = project.join("config.toml");
+        assert!(!own.exists(), "it is a setting of the computer");
+        load(&live_db).set_live_agents(true).unwrap();
+        assert_eq!(load(&live_db).live_store(), on);
+
+        fs::write(&own, "live_agents = false\n").unwrap();
+        assert_eq!(load(&live_db).live_store(), None);
+        assert!(load(&live_db).keeps_live_agents(), "elsewhere");
+
+        // A mistake in a file is no reason to turn it off, or to write into it.
+        fs::remove_file(&own).unwrap();
+        fs::write(computer.join("config.toml"), "live_agents = 1\n").unwrap();
+        assert_eq!(load(&live_db).live_store(), on);
+        let error = load(&live_db).set_live_agents(false).unwrap_err();
+        assert!(error.to_string().contains("is invalid"), "{error}");
+        for dir in [project, computer] {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

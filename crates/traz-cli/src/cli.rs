@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use traz_core::note::{NOTE_PERSON, parse_note_id};
 use traz_core::prompt::parse_prompt_id;
+use traz_integrations::shell::Shell;
 
 /// How many prompts `traz prompts` lists.
 pub const LISTED_PROMPTS: usize = 20;
@@ -24,6 +25,7 @@ pub const LISTED_PROMPTS: usize = 20;
                   traz show 42\n  \
                   traz note \"Try the new cache\"\n  \
                   traz notes\n  \
+                  traz agents\n  \
                   traz capture\n  \
                   traz setup claude\n  \
                   traz doctor\n  \
@@ -467,6 +469,19 @@ pub enum Commands {
         command: Option<PromptsCommand>,
     },
 
+    /// See what the coding agents on this computer are doing
+    ///
+    /// Shows every chat with Claude Code, Codex, Cursor and others: whether it
+    /// is running, waiting for you, completed, failed or stale, and its task,
+    /// folder and process. `traz setup` adds the hooks for this.
+    ///
+    /// Without a command, it opens the agents page of the terminal UI. Where
+    /// the output is not a terminal, it lists them instead.
+    Agents {
+        #[command(subcommand)]
+        command: Option<AgentsCommand>,
+    },
+
     /// Show full details of a specific event, an internal note or a saved prompt
     Show {
         /// Event ID, such as 42, an internal note's, such as n3, or a prompt's,
@@ -574,6 +589,16 @@ pub enum Commands {
 
         /// Lifecycle hook event type (e.g., session-init, context, observation, file-edit, summarize)
         event: String,
+    },
+
+    /// Print the code with which a shell tells traz about coding agents
+    ///
+    /// It is for the file that the shell reads when it starts: `traz setup
+    /// shell` shows the line for each shell.
+    ShellHook {
+        /// zsh, bash, fish or powershell
+        #[arg(value_parser = shell)]
+        shell: Shell,
     },
 
     /// Generate embeddings for events that are missing them (e.g., from before semantic search was enabled)
@@ -776,6 +801,39 @@ pub enum PromptsCommand {
         #[arg(short, long)]
         yes: bool,
     },
+}
+
+/// What to do with the coding agents.
+#[derive(Subcommand, Debug)]
+pub enum AgentsCommand {
+    /// List the open chats, and those that were closed in the last 24 hours
+    List {
+        /// Those that were closed earlier, too (traz keeps them for a week)
+        #[arg(long)]
+        all: bool,
+
+        /// Output as raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove the agents whose task is over: completed, failed, stopped or stale
+    ///
+    /// One whose chat is still open comes back with its next task.
+    Clear,
+
+    /// Keep what the coding agents are doing (this is on from the start)
+    On,
+
+    /// Do not keep it any more, in any project, and forget what is there
+    Off,
+}
+
+fn shell(name: &str) -> Result<Shell, String> {
+    Shell::from_name(name).ok_or_else(|| {
+        let names = Shell::ALL.map(Shell::name).join(", ");
+        format!("traz has a hook for {names}")
+    })
 }
 
 /// What `traz show` is to show.

@@ -1680,7 +1680,7 @@ pub(crate) mod tests {
         home.add(("codex", "bug_fix", "b", 0)).await;
         home.notice().await;
         assert!(home.room.flights.is_empty());
-        home.keys("\t\t").await;
+        home.keys("\t\t\t").await;
         assert_eq!(home.mode, AppMode::Cuby);
         assert_eq!(home.room.count(Thing::Fireflies), 1);
         assert_eq!(home.says(), "Got it! One more bug fixed.");
@@ -1715,7 +1715,7 @@ pub(crate) mod tests {
         assert!(home.says().starts_with("Done!"), "{}", home.says());
         home.keys("\t").await;
         home.room.seen = Some(Utc::now() - AWAY);
-        home.keys("\t\t").await;
+        home.keys("\t\t\t").await;
         assert_eq!(home.says(), "While you were away, Cursor fixed 2 bugs.");
         // A file that is no visit is like none.
         leave(&mut home);
@@ -2058,7 +2058,7 @@ pub(crate) mod tests {
             assert_eq!(home.mode, page, "{keys:?}");
         }
         home.press(KeyCode::BackTab).await;
-        assert_eq!(home.mode, AppMode::Notes);
+        assert_eq!(home.mode, AppMode::Agents);
         home.press(KeyCode::Tab).await;
         home.keys("?").await;
         assert!(home.show_help);
@@ -2088,10 +2088,10 @@ pub(crate) mod tests {
         home.keys(" \u{1b}").await;
         assert!(!home.settings.cuby);
         assert_eq!(home.mode, AppMode::List);
-        home.keys("\t").await;
-        assert_eq!(home.mode, AppMode::Notes);
-        home.keys("\t").await;
-        assert_eq!(home.mode, AppMode::List);
+        for page in [AppMode::Notes, AppMode::Agents, AppMode::List] {
+            home.keys("\t").await;
+            assert_eq!(home.mode, page);
+        }
         // Unless you ask for it.
         home.app.home = AppMode::Cuby;
         assert!(home.pages().contains(&AppMode::Cuby));
