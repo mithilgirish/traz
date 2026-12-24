@@ -146,7 +146,7 @@ From v0.1.2, traz knows which coding agents are at work, so that two of them don
 - **Claude Code** gets this with each prompt while others are at work.
 - **You** see it with `traz agents`, for all your projects, and which one waits for you.
 
-An agent that works in another worktree of the same repository counts to the same project, and is listed with its own branch.
+An agent that works in another worktree of the same repository counts to the same project, also if that worktree is outside of the project's folder, and is listed with its own branch.
 
 ---
 

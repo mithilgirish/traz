@@ -91,7 +91,8 @@ fn shell_instructions() -> String {
          `traz agents` shows what your coding agents are doing. Claude Code, Codex and\n\
          others say so themselves. For those that cannot (aider, goose, Amp, Gemini\n\
          CLI and more), your shell can tell traz when a command starts one, and how\n\
-         it ended. Add the line of your shell to its file, and open a new terminal:\n"
+         it ended. Add the line of your shell at the end of its file, and open a new\n\
+         terminal:\n"
         .to_owned();
     for shell in crate::shell::Shell::ALL {
         text.push_str(&format!(

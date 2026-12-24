@@ -1132,17 +1132,17 @@ mod tests {
         let late = f.root.join("late.txt");
         let (windows, unix) = (
             format!(
-                "cmd /d /c \"ping -n 4 127.0.0.1 >nul & echo late >{}\"",
+                "cmd /d /c \"ping -n 7 127.0.0.1 >nul & echo late >{}\"",
                 late.display()
             ),
-            format!("sh -c 'sleep 3; echo late >\"{}\"'; true", late.display()),
+            format!("sh -c 'sleep 6; echo late >\"{}\"'; true", late.display()),
         );
         f.install("copilot", &windows, &unix);
         let start = Instant::now();
         assert_eq!(setup(&f.env, Tool::Copilot)[0].outcome, Outcome::Done);
         assert!(start.elapsed() >= PATIENCE, "it was not even started");
         assert!(
-            start.elapsed() < Duration::from_millis(2500),
+            start.elapsed() < Duration::from_millis(5500),
             "waited for it"
         );
         let path = f.env.home.join(".copilot/mcp-config.json");
@@ -1150,7 +1150,7 @@ mod tests {
             servers_in(&path),
             json!({ "traz": entry_of(Tool::Copilot) })
         );
-        std::thread::sleep(Duration::from_millis(4500).saturating_sub(start.elapsed()));
+        std::thread::sleep(Duration::from_millis(7500).saturating_sub(start.elapsed()));
         assert!(!late.exists(), "what it had started went on");
     }
 

@@ -49,12 +49,12 @@ async fn run_agents(command: Option<AgentsCommand>) -> Result<()> {
         all: false,
         json: false,
     };
-    let config = TrazConfig::resolve();
+    let mut config = TrazConfig::resolve();
     match command.unwrap_or(list) {
         AgentsCommand::List { all, json } => print_list(&config, all, json).await,
         AgentsCommand::Clear => clear(&config).await,
-        AgentsCommand::On => turn_on(&config),
-        AgentsCommand::Off => turn_off(&config).await,
+        AgentsCommand::On => turn_on(&mut config),
+        AgentsCommand::Off => turn_off(&mut config).await,
     }
 }
 
@@ -236,7 +236,7 @@ async fn clear(config: &TrazConfig) -> Result<()> {
     Ok(())
 }
 
-fn turn_on(config: &TrazConfig) -> Result<()> {
+fn turn_on(config: &mut TrazConfig) -> Result<()> {
     config.set_live_agents(true)?;
     if config.live_agents {
         print_success("traz keeps what your coding agents are doing. `traz agents` shows it.");
@@ -248,7 +248,7 @@ fn turn_on(config: &TrazConfig) -> Result<()> {
     Ok(())
 }
 
-async fn turn_off(config: &TrazConfig) -> Result<()> {
+async fn turn_off(config: &mut TrazConfig) -> Result<()> {
     config.set_live_agents(false)?;
     if let Some(store) = config.live_db.as_ref().filter(|store| store.exists()) {
         LiveStore::open(store).await?.forget_all().await?;
@@ -420,6 +420,7 @@ mod tests {
         let env = Env {
             home: dir.path().to_path_buf(),
             project: dir.path().join("project"),
+            folder: dir.path().join("project"),
             traz_bin: "traz".into(),
             find_command: |_| None,
             folder_variable: |_| None,

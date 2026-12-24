@@ -148,6 +148,7 @@ fn a_shell_reports_where_an_agent_starts() {
     fn config(dir: &Path) -> TrazConfig {
         TrazConfig {
             live_db: Some(PathBuf::from("live.db")),
+            shared_dir: None,
             live_agents: !dir.ends_with("silent"),
             ..TrazConfig::of_folder(dir)
         }
@@ -208,6 +209,9 @@ fn every_shell_has_a_name_and_a_line() {
         assert!(!script.contains("__TRAZ__") && !script.contains("__AGENTS__"));
         assert!(script.contains("traz agents") && !script.contains('\r'));
     }
+    let script = Shell::PowerShell.script(Path::new("/it's/für 🦀/traz"));
+    let path = "('/it''s/f' + [char]0xfc + 'r ' + [char]0xd83e + '' + [char]0xdd80 + '/traz')";
+    assert!(script.is_ascii() && script.contains(path), "{script}");
     assert_eq!(Shell::from_name(" Pwsh"), Some(Shell::PowerShell));
     assert_eq!(Shell::from_name("cmd"), None);
 }
@@ -238,7 +242,7 @@ impl Fake {
     fn dir(&self) -> PathBuf {
         self.0
             .path()
-            .join("it's a \"folder\"".replace('"', if cfg!(windows) { "" } else { "\"" }))
+            .join("it's a \"folder\" für €".replace('"', if cfg!(windows) { "" } else { "\"" }))
     }
 
     fn program(&self, name: &str, sh: &str, cmd: &str) {
@@ -403,6 +407,88 @@ fn bash_tells_about_agents() {
 }
 
 #[test]
+fn bash_says_when_its_history_does_not_have_the_command() {
+    let Some(bash) = bash() else { return };
+    let version = "echo $((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))";
+    let version = Command::new(&bash).args(["-c", version]).output().unwrap();
+    let version = String::from_utf8(version.stdout).unwrap();
+    if version.trim().parse::<u32>().unwrap() < 404 {
+        return;
+    }
+    let fake = Fake::new();
+    // The usual setting of Ubuntu.
+    let own = "HISTCONTROL=ignoreboth";
+    let agent = "codex exec \"Fix it\"; sleep 1.1";
+    let commands = format!("history -c\n{agent}\n sleep 1.1\n{agent}\nls\ncodex");
+    let args = ["--noprofile", "--norc", "-i"];
+    fake.type_into(&bash, &args, Shell::Bash, own, &commands);
+    let calls = fake.calls(8);
+    let starts = calls.iter().filter(|call| call["CALL"].ends_with("start"));
+    let starts: Vec<(&str, &str)> = starts
+        .map(|call| {
+            let again = call.get("TRAZ_AGAIN").map_or("", String::as_str);
+            (call["TRAZ_COMMAND"].as_str(), again)
+        })
+        .collect();
+    let expected = [(agent, ""), (agent, "1"), (agent, "1"), ("codex", "")];
+    assert_eq!(starts, expected);
+}
+
+#[test]
+fn a_shell_that_runs_something_else_has_not_started_the_agent_again() {
+    for (running, can_be) in [
+        (&["codex"][..], true),
+        (&["traz", "node"], true),
+        (&["tee", "bash"], true),
+        (&["python3.12"], true),
+        (&["MainThread"], true),
+        (&["ssh"], false),
+        (&["vim", "traz"], false),
+        // On Windows, there can be one in between that has ended.
+        (&["traz"], true),
+        (&[], true),
+    ] {
+        let names: Vec<String> = running.iter().map(|name| name.to_lowercase()).collect();
+        let names = names.iter().map(String::as_str);
+        assert_eq!(can_be_an_agent(names), can_be, "{running:?}");
+    }
+}
+
+/// The program that runs the tests plays the hook, in a folder that it deletes.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_can_end_in_a_folder_that_is_gone() {
+    const NAME: &str = "shell::tests::an_agent_can_end_in_a_folder_that_is_gone";
+    if env::var_os("TRAZ_TEST_GONE").is_some() {
+        fs::remove_dir(env::current_dir().unwrap()).unwrap();
+        assert!(env::current_dir().is_err());
+        return hear("end").await.unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("live.db");
+    let gone = dir.path().join("gone");
+    fs::create_dir(&gone).unwrap();
+    let store = LiveStore::open(&file).await.unwrap();
+    let report = LiveReport {
+        at: Utc::now() - chrono::TimeDelta::minutes(5),
+        ..LiveReport::from_shell("aider", "7-1", LiveNews::Asked { task: None })
+    };
+    store.report(&report).await.unwrap();
+    let hook = Command::new(env::current_exe().unwrap())
+        .args([NAME, "--exact"])
+        .env("TRAZ_TEST_GONE", "1")
+        .env("TRAZ_LIVE_DB", &file)
+        .env("TRAZ_RUN", "7-1")
+        .env("TRAZ_EXIT", "0")
+        .current_dir(&gone)
+        .output()
+        .unwrap();
+    assert!(hook.status.success() && !gone.exists(), "{hook:?}");
+    let agents = store.agents().await.unwrap();
+    assert_eq!(agents[0].exit_code, Some(0), "{agents:?}");
+}
+
+#[test]
 fn bash_uses_bash_preexec_where_it_is() {
     let Some(bash) = bash() else { return };
     let fake = Fake::new();
@@ -474,8 +560,9 @@ fn zsh_and_fish_tell_about_agents() {
     }
 }
 
-#[test]
-fn powershell_tells_about_agents() {
+/// What the PowerShells of this computer print when they run `script`, in the
+/// folder of a [`Fake`] with its hook in `hook.ps1`.
+fn in_powershell(script: &str, check: impl Fn(&Fake, &str)) {
     let mut names = vec!["pwsh"];
     if cfg!(windows) {
         names.push("powershell");
@@ -490,23 +577,6 @@ fn powershell_tells_about_agents() {
             .dir()
             .join(if cfg!(windows) { "traz.cmd" } else { "traz" });
         fs::write(&hook, Shell::PowerShell.script(&traz)).unwrap();
-        // The console calls these two around every command.
-        let script = r#"
-            $global:typed = 'Get-Date', 'codex exec "Fix it"', 'cd . && codex', '', 'bad'
-            function global:PSConsoleHostReadLine { $global:typed[$global:n] }
-            function global:prompt { "own $? $LASTEXITCODE" }
-            . ./hook.ps1
-            . ./hook.ps1
-            foreach ($global:n in 0..4) {
-                $line = PSConsoleHostReadLine
-                "typed $line"
-                if ($line -match 'codex') { ./codex; prompt; Start-Sleep 1 }
-                elseif ($line -eq 'bad') { Get-Item ./nothing -ErrorAction SilentlyContinue; prompt }
-                else { $null = 1; prompt }
-                "none $env:TRAZ_RUN."
-            }
-            "pid $PID"
-        "#;
         fs::write(fake.dir().join("test.ps1"), script).unwrap();
         let output = Command::new(&shell)
             .args([
@@ -522,14 +592,57 @@ fn powershell_tells_about_agents() {
             .unwrap();
         let said = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
         assert!(output.stderr.is_empty(), "{name}: {output:?}");
-        assert_eq!(said.matches("none .").count(), 5, "{name}: {said}");
-        assert_eq!(said.matches("own False 3").count(), 3, "{name}: {said}");
-        assert_eq!(
-            said.matches("typed codex exec \"Fix it\"").count(),
-            1,
-            "{said}"
-        );
-        let pid = said.lines().find_map(|line| line.strip_prefix("pid "));
-        says_what_codex_does(&fake, &said, pid.unwrap());
+        check(&fake, &said);
     }
+}
+
+#[test]
+fn powershell_tells_about_agents() {
+    // The console calls these two around every command.
+    let script = r#"
+        $global:typed = 'Get-Date', 'codex exec "Fix it"', 'cd . && codex', '', 'bad'
+        function global:PSConsoleHostReadLine { $global:typed[$global:n] }
+        function global:prompt { "own $? $LASTEXITCODE" }
+        . ./hook.ps1
+        . ./hook.ps1
+        foreach ($global:n in 0..4) {
+            $line = PSConsoleHostReadLine
+            "typed $line"
+            if ($line -match 'codex') { ./codex; prompt; Start-Sleep 1 }
+            elseif ($line -eq 'bad') { Get-Item ./nothing -ErrorAction SilentlyContinue; prompt }
+            else { $null = 1; prompt }
+            "none $env:TRAZ_RUN."
+        }
+        "pid $PID"
+    "#;
+    in_powershell(script, |fake, said| {
+        assert_eq!(said.matches("none .").count(), 5, "{said}");
+        assert_eq!(said.matches("own False 3").count(), 3, "{said}");
+        let typed = said.matches("typed codex exec \"Fix it\"").count();
+        assert_eq!(typed, 1, "{said}");
+        let pid = said.lines().find_map(|line| line.strip_prefix("pid "));
+        says_what_codex_does(fake, said, pid.unwrap());
+    });
+}
+
+#[test]
+fn powershell_tells_about_agents_under_a_prompt_that_came_later() {
+    let script = r#"
+        $global:typed = 'codex exec "Fix it"', 'cd . && codex', 'Get-Date'
+        function global:PSConsoleHostReadLine { $global:typed[$global:n] }
+        . ./hook.ps1
+        function global:prompt { 'later' }
+        foreach ($global:n in 0..2) {
+            $line = PSConsoleHostReadLine
+            if ($line -match 'codex') { ./codex; Start-Sleep 1 }
+            prompt
+        }
+        "none $env:TRAZ_RUN."
+        "pid $PID"
+    "#;
+    in_powershell(script, |fake, said| {
+        assert!(said.contains("none .") && said.contains("later"), "{said}");
+        let pid = said.lines().find_map(|line| line.strip_prefix("pid "));
+        says_what_codex_does(fake, said, pid.unwrap());
+    });
 }

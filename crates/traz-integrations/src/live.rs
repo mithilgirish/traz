@@ -256,12 +256,15 @@ impl Place {
     pub(crate) fn of(dir: Option<&Path>, config: fn(&Path) -> TrazConfig) -> Option<Self> {
         let workspace = dir.map(full_path);
         let dir = workspace.as_deref().unwrap_or(Path::new(""));
-        let config = config(dir);
+        let repository = repository_of(dir);
+        let config = match repository.as_ref().and_then(|(_, git)| main_worktree(git)) {
+            Some(main) => of_worktree(config(dir), dir, || config(&main)),
+            None => config(dir),
+        };
         let store = config.live_store()?;
         if !config.secret_patterns.is_empty() {
             add_own_patterns(&config.secret_patterns);
         }
-        let repository = repository_of(dir);
         let root = repository.as_ref().map(|(root, _)| root.clone());
         let project = config
             .project_of(root.as_deref().unwrap_or(dir))
@@ -305,7 +308,7 @@ fn text<'a>(input: &'a Value, names: &[&str]) -> Option<&'a str> {
 }
 
 /// Programs that only start others.
-const LAUNCHERS: [&str; 20] = [
+pub(crate) const LAUNCHERS: [&str; 20] = [
     "sh",
     "bash",
     "zsh",
@@ -329,14 +332,27 @@ const LAUNCHERS: [&str; 20] = [
 ];
 
 /// Who takes the programs over whose parent has ended.
-const ORPHANAGES: [&str; 6] = [
+const ORPHANAGES: [&str; 7] = [
     "init",
     "systemd",
     "launchd",
     "tini",
     "dumb-init",
     "docker-init",
+    // Of WSL, like `init(Ubuntu)` and `Relay(123)`.
+    "sessionleader",
 ];
+
+/// Whether `process` can have taken over a hook whose agent has ended.
+fn is_orphanage(process: &Process) -> bool {
+    let name = process.name.as_str();
+    // In a container, the first program is anything, such as `sleep`. An agent can
+    // be the first one, too.
+    (process.pid == 1 && !crate::shell::is_agent(name))
+        || ORPHANAGES.contains(&name)
+        || name.starts_with("init(")
+        || name.starts_with("relay(")
+}
 
 /// The program of the agent, among those that a hook was started by.
 fn agent_process(ancestors: &[Process]) -> Option<&Process> {
@@ -345,7 +361,7 @@ fn agent_process(ancestors: &[Process]) -> Option<&Process> {
         .iter()
         .find(|process| !is_launcher(process))
         // A hook in the background can still run when the agent has ended.
-        .filter(|process| !ORPHANAGES.contains(&process.name.as_str()))
+        .filter(|process| !is_orphanage(process))
 }
 
 /// Whose hook it is. Cursor and Copilot also run the hooks of Claude Code, so
@@ -621,6 +637,27 @@ fn repository_of(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     })
 }
 
+/// The folder of the first worktree of a repository, for another one, which git
+/// keeps in the folder `git`.
+fn main_worktree(git: &Path) -> Option<PathBuf> {
+    // Submodules do not have this file.
+    let common = fs::read_to_string(git.join("commondir")).ok()?;
+    let common = full_path(&git.join(common.trim()));
+    let is_inside = common.file_name().is_some_and(|name| name == ".git");
+    common.parent().filter(|_| is_inside).map(Path::to_path_buf)
+}
+
+/// The settings for the worktree `dir`: `own`, or those of the first worktree if
+/// only that is in a project with a memory. Git does not copy the memory.
+fn of_worktree(own: TrazConfig, dir: &Path, main: impl FnOnce() -> TrazConfig) -> TrazConfig {
+    if own.project_of(dir).is_some() {
+        return own;
+    }
+    let main = main();
+    let is_project = main.project_of(dir).is_some();
+    if is_project { main } else { own }
+}
+
 /// The branch that is checked out in the repository at `root`.
 fn branch_in(root: &Path, git: &Path) -> Option<String> {
     let head = fs::read_to_string(git.join("HEAD")).ok()?;
@@ -635,8 +672,11 @@ fn branch_in(root: &Path, git: &Path) -> Option<String> {
 pub fn project_of(config: &TrazConfig, dir: &Path) -> Option<String> {
     let dir = full_path(dir);
     let repository = repository_of(&dir);
+    let main = repository.as_ref().and_then(|(_, git)| main_worktree(git));
     let root = repository.map_or(dir, |(root, _)| root);
-    let project = config.project_of(&root)?;
+    let project = config
+        .project_of(&root)
+        .or_else(|| TrazConfig::of_folder(&main?).project_of(&root))?;
     Some(full_path(&project).display().to_string())
 }
 

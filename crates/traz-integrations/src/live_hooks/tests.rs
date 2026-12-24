@@ -16,6 +16,7 @@ impl Home {
         Env {
             home: self.0.path().join("home"),
             project: self.0.path().join("project"),
+            folder: self.0.path().join("project"),
             traz_bin: PathBuf::from(traz_bin),
             find_command: |_| None,
             folder_variable: |_| None,

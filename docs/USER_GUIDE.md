@@ -591,7 +591,7 @@ traz finds out about a crash with every tool. Claude Code and Antigravity also w
 
 ### Agents without hooks
 
-Your shell can tell traz when a command starts an agent, and how it ended. `traz setup shell` shows the line that your shell needs:
+Your shell can tell traz when a command starts an agent, and how it ended. `traz setup shell` shows the line that your shell needs. Put it at the end of the file, because what comes after it can replace the prompt that traz uses:
 
 | Shell | Its file | The line |
 |---|---|---|

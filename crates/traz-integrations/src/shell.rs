@@ -7,6 +7,7 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use chrono::Utc;
@@ -16,7 +17,7 @@ use traz_core::{LiveNews, LiveProcess, LiveReport, TrazConfig};
 use traz_db::LiveStore;
 
 use crate::hooks::first_line;
-use crate::live::Place;
+use crate::live::{LAUNCHERS, Place};
 use crate::process;
 
 /// The coding agents that a command can start, by the name that `traz setup` has
@@ -308,11 +309,20 @@ pub async fn hear(event: &str) -> Result<()> {
     let Some(run) = variable("TRAZ_RUN") else {
         return Ok(());
     };
-    let dir = env::current_dir()?;
+    // The agent can have deleted the folder, and has ended all the same.
+    let dir = env::current_dir().unwrap_or_default();
     match event {
         "start" => {
             let command = variable("TRAZ_COMMAND").unwrap_or_default();
             let shell = variable("TRAZ_SHELL_PID").and_then(|pid| process::find(pid.parse().ok()?));
+            if let Some(shell) = shell.as_ref().filter(|_| variable("TRAZ_AGAIN").is_some()) {
+                // By then, the store knows about a command that ended at once.
+                std::thread::sleep(Duration::from_secs(1));
+                let started = process::children(shell.pid);
+                if !can_be_an_agent(started.iter().map(|child| child.name.as_str())) {
+                    return Ok(());
+                }
+            }
             let shell = shell.map(LiveProcess::from);
             let started = start(&run, &command, &dir, shell, TrazConfig::of_folder);
             if let Some((store, report)) = started {
@@ -331,6 +341,28 @@ pub async fn hear(event: &str) -> Result<()> {
         _ => bail!("a shell says only \"start\" and \"end\""),
     }
     Ok(())
+}
+
+/// Whether `running`, the programs that a shell has started, are or could start an
+/// agent. If there is none, nobody knows: a shell on Windows can have others in
+/// between.
+fn can_be_an_agent<'a>(running: impl Iterator<Item = &'a str>) -> bool {
+    let mut running = running.filter(|name| *name != "traz").peekable();
+    running.peek().is_none()
+        || running.any(|name| {
+            // `python3.12`
+            let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+            // Node calls itself like this on Linux.
+            name == "mainthread"
+                || is_agent(name)
+                || STARTERS.contains(&name)
+                || LAUNCHERS.contains(&name)
+        })
+}
+
+/// Whether a program of this name is a coding agent.
+pub(crate) fn is_agent(program: &str) -> bool {
+    AGENTS.iter().any(|(_, names)| names.contains(&program))
 }
 
 /// What there is to say about a command that a shell runs in `dir`, and the store
@@ -355,6 +387,22 @@ fn start(
         ..place.put_in(LiveReport::from_shell(started.agent, run, news))
     };
     Some((place.store, report))
+}
+
+/// `text`, which has its quotes doubled, as a text in PowerShell. That reads what a
+/// program prints in an old code page, which has other letters or none for `ü`.
+fn in_ascii(text: &str) -> String {
+    let mut parts = String::from("('");
+    for c in text.chars() {
+        if c.is_ascii() {
+            parts.push(c);
+            continue;
+        }
+        for unit in c.encode_utf16(&mut [0; 2]) {
+            parts.push_str(&format!("' + [char]0x{unit:x} + '"));
+        }
+    }
+    parts + "')"
 }
 
 /// A shell that traz has a script for.
@@ -415,13 +463,13 @@ impl Shell {
             _ => (self.posix_script(), bin),
         };
         let bin = match self {
-            Shell::PowerShell => bin,
-            Shell::Fish => bin.replace('\\', r"\\").replace('\'', r"\'"),
-            Shell::Zsh | Shell::Bash => bin.replace('\'', r"'\''"),
+            Shell::PowerShell => in_ascii(&bin),
+            Shell::Fish => format!("'{}'", bin.replace('\\', r"\\").replace('\'', r"\'")),
+            Shell::Zsh | Shell::Bash => format!("'{}'", bin.replace('\'', r"'\''")),
         };
         script
             .replace("\r\n", "\n")
-            .replace("__TRAZ__", &format!("'{bin}'"))
+            .replace("__TRAZ__", &bin)
             .replace("__AGENTS__", &self.agents())
     }
 

@@ -79,6 +79,7 @@ fn around(dir: &Path) -> Around {
         // The settings of the computer that runs the tests have no say.
         config: |dir| TrazConfig {
             live_db: Some(dir.join("computer").join("live.db")),
+            shared_dir: Some(dir.join("computer")),
             ..TrazConfig::of_folder(dir)
         },
     }
@@ -892,7 +893,7 @@ fn the_program_of_the_agent_is_the_nearest_that_is_no_shell() {
     let chain = |names: &[&str]| -> Vec<Process> {
         let programs = names.iter().enumerate();
         programs
-            .map(|(n, name)| program(n as u32 + 1, name))
+            .map(|(n, name)| program(n as u32 + 2, name))
             .collect()
     };
     for (names, found) in [
@@ -906,6 +907,9 @@ fn the_program_of_the_agent_is_the_nearest_that_is_no_shell() {
         ),
         // The agent has ended before its hook.
         (&["sh", "systemd", "systemd"], None),
+        (&["sh", "init(ubuntu)", "init"], None),
+        (&["sh", "relay(12)", "sessionleader", "init"], None),
+        (&["sh", "sessionleader", "init"], None),
         (&["bash"], None),
         (&[], None),
     ] {
@@ -916,6 +920,13 @@ fn the_program_of_the_agent_is_the_nearest_that_is_no_shell() {
             found,
             "{names:?}"
         );
+    }
+
+    // The first program of a container takes the hook over, whatever it is, unless
+    // it is the agent.
+    for (first, is_agent) in [("sleep", false), ("node", false), ("claude", true)] {
+        let chain = [program(7, "sh"), program(1, first)];
+        assert_eq!(agent_process(&chain).is_some(), is_agent, "{first}");
     }
 
     // Without an id of the chat, the program stands for it.
@@ -969,6 +980,57 @@ fn an_agent_in_another_worktree_is_on_its_branch() {
 }
 
 #[test]
+fn a_worktree_beside_the_project_belongs_to_it() {
+    let project = Project::new();
+    git(
+        &project.dir(),
+        &["commit", "-q", "--allow-empty", "-m", "start"],
+    );
+    let elsewhere = tempfile::tempdir().unwrap();
+    let tree = full_path(elsewhere.path()).join("pay");
+    let path = tree.to_str().unwrap();
+    git(
+        &project.dir(),
+        &["worktree", "add", "-q", path, "-b", "feat/pay"],
+    );
+    let inside = tree.join("src");
+    fs::create_dir(&inside).unwrap();
+    // Here, `$TRAZ_DB` or a folder around it can have a say.
+    if TrazConfig::of_folder(&tree).project_of(&tree).is_some() {
+        return;
+    }
+    let start = claude(
+        "UserPromptSubmit",
+        json!({ "cwd": inside, "prompt": "Pay" }),
+    );
+    let reports = |start: &Value| project.reports("claude", "session-init", start.clone());
+    let report = &reports(&start)[0];
+    assert_eq!(report.project, project.name());
+    assert_eq!(report.branch.as_deref(), Some("feat/pay"));
+    assert_eq!(report.workspace.as_deref(), inside.to_str());
+    assert_eq!(report.news, asked("Pay"));
+    let config = TrazConfig::of_folder(&inside);
+    assert_eq!(project_of(&config, &inside), project.name());
+
+    // The project has a say there, too.
+    let settings = project.dir().join(".traz").join("config.toml");
+    fs::write(&settings, "live_agents = false\n").unwrap();
+    assert_eq!(reports(&start), []);
+    fs::remove_file(settings).unwrap();
+
+    // A memory of its own comes first.
+    fs::create_dir(tree.join(".traz")).unwrap();
+    assert_eq!(reports(&start)[0].project.as_deref(), Some(path));
+    let config = TrazConfig::of_folder(&inside);
+    assert_eq!(project_of(&config, &inside).as_deref(), Some(path));
+
+    // Without a memory in the first one, it belongs to nothing.
+    fs::remove_dir(tree.join(".traz")).unwrap();
+    fs::remove_dir(project.dir().join(".traz")).unwrap();
+    assert_eq!(reports(&start)[0].project, None);
+}
+
+#[test]
 fn a_repository_can_keep_its_branches_in_a_table() {
     let dir = tempfile::tempdir().unwrap();
     let mut init = Command::new("git");
@@ -1017,6 +1079,7 @@ fn cursor_without_a_folder_works_nowhere() {
     let config = |dir: &Path| TrazConfig {
         db_path: Path::new("/work/shop/.traz/traz.db").to_path_buf(),
         live_db: Some("live.db".into()),
+        shared_dir: None,
         ..TrazConfig::of_folder(dir)
     };
     let around = Around { config, ..around };

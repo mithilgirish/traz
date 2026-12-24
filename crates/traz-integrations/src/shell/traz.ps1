@@ -21,9 +21,17 @@ if (-not $global:TrazShell -and (Test-Path -LiteralPath __TRAZ__) -and (Test-Pat
                 [System.Diagnostics.Process]::Start($start).Dispose()
             } catch {}
         }
+        End = {
+            param($code)
+            & $global:TrazShell.Tell end @{ TRAZ_RUN = $global:TrazShell.Run; TRAZ_EXIT = $code }
+            $global:TrazShell.Run = $null
+            $env:TRAZ_RUN = $global:TrazShell.Outer
+        }
     }
 
     function global:PSConsoleHostReadLine {
+        # Something that came later can have replaced the prompt below.
+        if ($global:TrazShell.Run) { & $global:TrazShell.End $global:LASTEXITCODE }
         $line = & $global:TrazShell.ReadLine
         if ($line -match $global:TrazShell.Agents) {
             $global:TrazShell.Run = $env:TRAZ_RUN = "$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())-$PID"
@@ -37,9 +45,7 @@ if (-not $global:TrazShell -and (Test-Path -LiteralPath __TRAZ__) -and (Test-Pat
         if ($global:TrazShell.Run) {
             # A command of PowerShell itself has no exit code.
             $exit = if ($worked) { 0 } elseif ($code) { $code } else { 1 }
-            & $global:TrazShell.Tell end @{ TRAZ_RUN = $global:TrazShell.Run; TRAZ_EXIT = $exit }
-            $global:TrazShell.Run = $null
-            $env:TRAZ_RUN = $global:TrazShell.Outer
+            & $global:TrazShell.End $exit
         }
         # The prompt can want to show how the command ended.
         $global:LASTEXITCODE = $code

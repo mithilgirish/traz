@@ -31,6 +31,7 @@ mod tests {
                 cuby_color: None,
                 safety_dir: None,
                 live_db: None,
+                shared_dir: None,
             },
             write_lock: tokio::sync::Mutex::new(()),
             pending_backup: std::sync::Mutex::new(None),

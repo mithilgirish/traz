@@ -66,6 +66,10 @@ pub struct TrazConfig {
     /// shared.
     #[serde(skip)]
     pub live_db: Option<PathBuf>,
+    /// The folder of the shared memory. Its settings are those of the whole
+    /// computer, wherever [`Self::live_db`] is.
+    #[serde(skip)]
+    pub shared_dir: Option<PathBuf>,
 }
 
 /// Port of the REST API when neither `api_port` nor `$TRAZ_PORT` is set.
@@ -266,6 +270,7 @@ impl TrazConfig {
             Some(file) if file.is_absolute() => Some(file),
             _ => shared_dir().map(|dir| dir.join("live.db")),
         };
+        config.shared_dir = shared_dir();
 
         // Environment port override
         if let Ok(port_str) = std::env::var("TRAZ_PORT")
@@ -301,14 +306,14 @@ impl TrazConfig {
             cuby_color: None,
             safety_dir: None,
             live_db: None,
+            shared_dir: None,
         }
     }
 
-    /// The settings of the whole computer: those beside [`Self::live_db`], which
-    /// are those of the shared memory.
+    /// The settings of the whole computer.
     fn of_the_computer(&self) -> Option<anyhow::Result<Self>> {
-        let live_db = self.live_db.as_ref()?;
-        Some(Self::load(live_db.with_file_name("traz.db")))
+        let shared = self.shared_dir.as_ref()?;
+        Some(Self::load(shared.join("traz.db")))
     }
 
     /// Whether to keep what the coding agents are doing on this computer.
@@ -328,10 +333,16 @@ impl TrazConfig {
     /// Turn keeping what the coding agents are doing on or off for the whole
     /// computer, in the settings of the shared memory. A project can turn it
     /// off for itself, in its own.
-    pub fn set_live_agents(&self, on: bool) -> anyhow::Result<()> {
-        self.of_the_computer()
-            .context("There is no folder for the settings of traz")??
-            .set("live_agents", on)
+    pub fn set_live_agents(&mut self, on: bool) -> anyhow::Result<()> {
+        let computer = self
+            .of_the_computer()
+            .context("There is no folder for the settings of traz")??;
+        computer.set("live_agents", on)?;
+        if computer.file() == self.file() {
+            // Outside of a project, they are the settings here as well.
+            self.live_agents = on;
+        }
+        Ok(())
     }
 
     /// Whether prompts are saved. Only an explicit yes counts.
@@ -605,8 +616,11 @@ mod tests {
         let live_db = computer.join("live.db");
         let load = |variable: &Path| {
             unsafe { env::set_var("TRAZ_LIVE_DB", variable) };
-            let config = TrazConfig::load_or_default(db_path.clone());
+            let mut config = TrazConfig::load_or_default(db_path.clone());
             unsafe { env::remove_var("TRAZ_LIVE_DB") };
+            assert_eq!(config.shared_dir, shared_dir());
+            // The settings of the computer that runs the tests have no say.
+            config.shared_dir = Some(computer.clone());
             config
         };
         let on = Some(live_db.clone());
@@ -621,8 +635,20 @@ mod tests {
         assert!(!load(&live_db).keeps_live_agents());
         let own = project.join("config.toml");
         assert!(!own.exists(), "it is a setting of the computer");
+        // It counts wherever the file with the agents is.
+        assert_eq!(load(&project.join("live.db")).live_store(), None);
         load(&live_db).set_live_agents(true).unwrap();
         assert_eq!(load(&live_db).live_store(), on);
+
+        // In a folder without a memory of its own, it counts at once.
+        let mut shared = TrazConfig {
+            db_path: computer.join("traz.db"),
+            ..load(&live_db)
+        };
+        for on in [false, true] {
+            shared.set_live_agents(on).unwrap();
+            assert_eq!((shared.live_agents, shared.keeps_live_agents()), (on, on));
+        }
 
         fs::write(&own, "live_agents = false\n").unwrap();
         assert_eq!(load(&live_db).live_store(), None);

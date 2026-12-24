@@ -81,8 +81,23 @@ fn is_traz_handler(handler: &Value) -> bool {
         .is_some_and(|c| c.contains(" hook claude "))
 }
 
+/// Drop traz's handlers from the groups of an event, and any group left empty by
+/// that.
+fn drop_ours(groups: &mut Vec<Value>) {
+    for group in groups.iter_mut() {
+        if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+            handlers.retain(|h| !is_traz_handler(h));
+        }
+    }
+    groups.retain(|g| {
+        g.get("hooks")
+            .and_then(Value::as_array)
+            .is_none_or(|h| !h.is_empty())
+    });
+}
+
 /// Which hooks [`install_claude_hooks`] adds to those that record the work. The
-/// ones that are there already stay in any case.
+/// ones that are there already stay, unless this version does not know them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Live {
     No,
@@ -140,14 +155,22 @@ pub fn install_claude_hooks(project_dir: &Path, traz_bin: &Path, live: Live) -> 
             handlers.any(is_traz_handler)
         })
     };
-    let live: Vec<_> = LIVE_HOOKS
-        .iter()
-        .map(|(event, _)| *event)
-        .filter(|event| live.events().any(|known| known == *event) || has_ours(event))
-        .collect();
+    let is_known = |event: &&str| live.events().any(|known| known == *event);
+    let all = LIVE_HOOKS.iter().map(|(event, _)| *event);
+    let (kept, too_new): (Vec<_>, Vec<_>) = all
+        .filter(|event| is_known(event) || has_ours(event))
+        .partition(|event| is_known(event) || !matches!(live, Live::For(Some(_))));
+    for event in too_new {
+        if let Some(groups) = hooks.get_mut(event).and_then(Value::as_array_mut) {
+            drop_ours(groups);
+            if groups.is_empty() {
+                hooks.remove(event);
+            }
+        }
+    }
     // The other notifications say that it waits for the next prompt.
     let questions = crate::live::QUESTIONS.join("|");
-    let live = live.into_iter().map(|event| {
+    let live = kept.into_iter().map(|event| {
         let matcher = (event == "Notification").then_some(questions.as_str());
         (event, matcher, event, crate::live_hooks::TIMEOUT)
     });
@@ -157,17 +180,7 @@ pub fn install_claude_hooks(project_dir: &Path, traz_bin: &Path, live: Live) -> 
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .with_context(|| format!("hooks.{event} in {} is not a list", path.display()))?;
-        // Drop traz's earlier handlers, and any group left empty by that.
-        for group in groups.iter_mut() {
-            if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
-                handlers.retain(|h| !is_traz_handler(h));
-            }
-        }
-        groups.retain(|g| {
-            g.get("hooks")
-                .and_then(Value::as_array)
-                .is_none_or(|h| !h.is_empty())
-        });
+        drop_ours(groups);
 
         let mut group = Map::new();
         if let Some(matcher) = matcher {
@@ -309,6 +322,26 @@ mod tests {
                 .replace("/opt/traz", "/new/traz");
             assert_eq!(hooks_in(&d).to_string(), moved);
         }
+    }
+
+    #[test]
+    fn an_older_version_gets_rid_of_the_live_hooks_that_it_does_not_know() {
+        let d = dir();
+        install_claude_hooks(&d.0, Path::new("traz"), Live::For(Some([2, 1, 357]))).unwrap();
+        let text = std::fs::read_to_string(settings_path(&d.0)).unwrap();
+        let mut settings: Value = serde_json::from_str(&text).unwrap();
+        let own = json!({ "hooks": [{ "type": "command", "command": "say bye" }] });
+        let ends = settings["hooks"]["SessionEnd"].as_array_mut().unwrap();
+        ends.push(own.clone());
+        std::fs::write(settings_path(&d.0), settings.to_string()).unwrap();
+
+        // One of them is the user's own, and stays.
+        install_claude_hooks(&d.0, Path::new("traz"), Live::For(Some([1, 0, 84]))).unwrap();
+        let hooks = hooks_in(&d);
+        assert_eq!(hooks["SessionEnd"], json!([own]));
+        assert_eq!(hooks.get("StopFailure"), None);
+        assert!(hooks["Notification"][0]["hooks"].is_array());
+        assert!(installed_claude_hooks(&d.0).iter().all(|(_, on)| *on));
     }
 
     #[test]
