@@ -148,6 +148,12 @@ What they match is hidden like any other secret, and `traz scrub` removes it fro
 curl -H "Authorization: Bearer $(cat .traz/api-token)" http://127.0.0.1:4000/events
 ```
 
+From v0.1.2, `/events`, `/search` and `/context` all take `tool`, `agent_id`, `event_type`, `since` and `until`, and return only the events that match. `/search` also needs `search`, the words to look for:
+
+```bash
+curl -H "Authorization: Bearer $(cat .traz/api-token)" "http://127.0.0.1:4000/context?tool=claude-code&agent_id=planner"
+```
+
 `DELETE /events/<id>` deletes one event, after a backup, and answers 404 if there is no such event. No other route deletes anything, so the API has no bulk delete to preview or confirm.
 
 ---
@@ -159,6 +165,7 @@ curl -H "Authorization: Bearer $(cat .traz/api-token)" http://127.0.0.1:4000/eve
 ```bash
 traz recent                 # the latest 10 events, newest first
 traz recent --tool cursor   # only events from one tool
+traz recent --agent-id planner  # from v0.1.2: only events from one subagent
 traz recent --type bug_fix  # only one kind of event
 traz recent --limit 30
 
@@ -205,7 +212,7 @@ traz log "Login loop fixed" --type bug_fix --diff   # attaches your uncommitted 
 
 For a rough note, an idea or a to-do that isn't part of the project's history, write an [internal note](#internal-notes) instead (from v0.1.2).
 
-`traz add` takes every field (`--tool`, `--event-type`, `--title`, `--summary`, `--files`, `--tags`, `--session`, `--metadata`, `--diff`) for scripts. From v0.1.2, `--supersedes <ID>` says which earlier event the new one replaces, and `traz show` names it for both.
+`traz add` takes every field (`--tool`, `--event-type`, `--title`, `--summary`, `--files`, `--tags`, `--session`, `--metadata`, `--diff`) for scripts. From v0.1.2, `--agent-id <ID>` says which subagent of the tool did the work, and `traz recent`, `context`, `search` and `recap` take `--tool` and `--agent-id` to show only one agent's events. `--supersedes <ID>` says which earlier event the new one replaces, and `traz show` names it for both.
 
 `traz capture` records the latest git commit; the git hooks from `traz init` run it for you. `traz capture --range main~30..main` and `--commit <rev>` record commits the hooks did not see.
 

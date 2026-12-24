@@ -353,7 +353,10 @@ fn bench_search(c: &mut Criterion) {
                         OutputFormat::Dense,
                         Some(2_000),
                         true,
-                        Some(vec![BENCH_BRANCH, "main"]),
+                        &SearchFilters {
+                            branch_names: Some(vec![BENCH_BRANCH, "main"]),
+                            ..Default::default()
+                        },
                     )
                     .await
                     .unwrap()

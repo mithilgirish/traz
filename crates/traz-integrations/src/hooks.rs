@@ -245,7 +245,7 @@ pub async fn handle_hook_with(
                             "- **[{}] {}** ({}): {}\n",
                             event.event_type,
                             event.title,
-                            event.tool,
+                            event.owner(),
                             event.summary.as_deref().unwrap_or_default()
                         ));
                     }
@@ -308,7 +308,10 @@ pub async fn handle_hook_with(
                     traz_core::OutputFormat::Markdown,
                     None,
                     false,
-                    branch_filter,
+                    &traz_db::SearchFilters {
+                        branch_names: branch_filter,
+                        ..Default::default()
+                    },
                 )
                 .await
             {

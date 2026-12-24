@@ -136,6 +136,11 @@ impl Event {
         self
     }
 
+    /// Who wrote this event.
+    pub fn owner(&self) -> EventOwner {
+        EventOwner::new(self.tool.as_str()).with_agent(self.agent_id.clone())
+    }
+
     /// Builder-style setter for metadata.
     pub fn with_metadata(mut self, metadata: serde_json::Value) -> Self {
         self.metadata = Some(metadata);

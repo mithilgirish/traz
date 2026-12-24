@@ -351,7 +351,7 @@ mod tests {
             event_types: vec!["bugfix", "bug_fix"],
             since: Some(chrono::Utc::now() - chrono::Duration::days(1)),
             branch_names: Some(vec!["main", "dev"]),
-            tag: None,
+            ..Default::default()
         };
         // Without words to search for, the newest events that pass the filters.
         for query in ["auth", ""] {
@@ -429,6 +429,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_memory_of_one_agent_can_be_read_alone() {
+        let db = test_db().await;
+        let start = chrono::Utc::now() - chrono::Duration::hours(10);
+        for (hour, tool, agent, title) in [
+            (0, "claude-code", None, "Parser by the main agent"),
+            (1, "claude-code", Some("planner"), "Parser by its planner"),
+            (
+                2,
+                "claude-code",
+                Some("planner-2"),
+                "Parser by its second planner",
+            ),
+            (3, "cursor", Some("planner"), "Parser by another planner"),
+        ] {
+            let mut event = sample_event(tool, "feature", title);
+            event.agent_id = agent.map(str::to_owned);
+            event.timestamp = start + chrono::Duration::hours(hour);
+            event.branch_name = Some("main".to_owned());
+            db.insert_event(&event).await.unwrap();
+        }
+        let all = [
+            "Parser by another planner",
+            "Parser by its second planner",
+            "Parser by its planner",
+            "Parser by the main agent",
+        ];
+
+        for (tools, agents, whose, wanted) in [
+            (vec![], vec![], None, all.to_vec()),
+            (
+                vec![],
+                vec!["planner"],
+                Some("agent planner"),
+                vec![all[0], all[2]],
+            ),
+            (
+                vec!["claude-code"],
+                vec!["planner"],
+                Some("claude-code/planner"),
+                vec![all[2]],
+            ),
+            (
+                vec!["claude-code"],
+                vec![],
+                Some("claude-code"),
+                all[1..].to_vec(),
+            ),
+            (vec![], vec!["plan"], Some("agent plan"), vec![]),
+        ] {
+            let filters = crate::SearchFilters {
+                tools,
+                agents,
+                branch_names: Some(vec!["main"]),
+                ..Default::default()
+            };
+            assert_eq!(filters.whose().as_deref(), whose);
+
+            let recent = db.get_filtered_events(10, &filters).await.unwrap();
+            let titles: Vec<&str> = recent.iter().map(|event| event.title.as_str()).collect();
+            assert_eq!(titles, wanted);
+
+            let found = db.hybrid_search("parser", &filters, 10).await.unwrap();
+            assert_eq!(found.len(), wanted.len());
+            assert!(
+                found
+                    .iter()
+                    .all(|(event, _)| wanted.contains(&event.title.as_str()))
+            );
+
+            for query in [None, Some("parser")] {
+                for (format, only) in [
+                    (traz_core::OutputFormat::Markdown, "**Only:** "),
+                    (traz_core::OutputFormat::Dense, "only|"),
+                ] {
+                    let context = db
+                        .get_context_optimized(query, 10, format, None, false, &filters)
+                        .await
+                        .unwrap();
+                    for title in all {
+                        assert_eq!(
+                            context.contains(title),
+                            wanted.contains(&title),
+                            "{context}"
+                        );
+                    }
+                    let only = whose.map(|whose| format!("{only}{whose}\n"));
+                    assert!(only.iter().all(|only| context.contains(only)), "{context}");
+                    let has_hint = context.contains("Events on other branches are not shown");
+                    assert_eq!(has_hint, wanted.is_empty(), "{context}");
+                    // Who else is in the memory is clutter then.
+                    let has_statistics =
+                        context.contains("tools|") || context.contains("## Tools Used");
+                    assert_eq!(has_statistics, whose.is_none(), "{context}");
+                }
+            }
+        }
+
+        let agents = |tools: &[&str]| {
+            let tools: Vec<String> = tools.iter().map(|tool| tool.to_string()).collect();
+            let db = &db;
+            async move { db.count_by_agent(&tools).await.unwrap() }
+        };
+        let named = |name: &str, events: i64| (name.to_owned(), events);
+        assert_eq!(
+            agents(&[]).await,
+            [named("planner", 2), named("planner-2", 1)]
+        );
+        assert_eq!(agents(&["cursor"]).await, [named("planner", 1)]);
+        assert!(agents(&["git"]).await.is_empty());
+
+        let between = crate::SearchFilters {
+            since: Some(start + chrono::Duration::minutes(30)),
+            until: Some(start + chrono::Duration::minutes(150)),
+            ..Default::default()
+        };
+        assert_eq!(db.get_filtered_events(10, &between).await.unwrap().len(), 2);
+        assert_eq!(
+            db.hybrid_search("parser", &between, 10)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_blank_name_filters_nothing() {
+        let whose = |tool, agent| crate::SearchFilters::written_by(tool, agent).whose();
+        assert_eq!(whose(None, None), None);
+        for blank in ["", " ", "\n"] {
+            let filters = crate::SearchFilters::written_by(Some(blank), Some(blank));
+            assert!(filters.tools.is_empty() && filters.agents.is_empty());
+            assert_eq!(whose(Some("cursor"), Some(blank)).unwrap(), "cursor");
+            assert_eq!(whose(Some(blank), Some("a")).unwrap(), "agent a");
+        }
+        assert_eq!(whose(Some("cursor"), Some("a\nb")).unwrap(), "cursor/a b");
+        let filters = crate::SearchFilters {
+            agents: vec!["planner", " planner "],
+            ..Default::default()
+        };
+        assert_eq!(filters.whose().unwrap(), "agent planner");
+    }
+
+    #[tokio::test]
     async fn test_filtered_events() {
         let db = test_db().await;
         db.insert_event(&sample_event("cursor", "feature", "A"))
@@ -441,29 +585,29 @@ mod tests {
             .await
             .unwrap();
 
+        let filters = |tools: &[&'static str], types: &[&'static str]| crate::SearchFilters {
+            tools: tools.to_vec(),
+            event_types: types.to_vec(),
+            ..Default::default()
+        };
+
         // Filter by tool
         let results = db
-            .get_filtered_events(10, Some("cursor".into()), None, None, None)
+            .get_filtered_events(10, &filters(&["cursor"], &[]))
             .await
             .unwrap();
         assert_eq!(results.len(), 2);
 
         // Filter by type
         let results = db
-            .get_filtered_events(10, None, Some("bug_fix".into()), None, None)
+            .get_filtered_events(10, &filters(&[], &["bug_fix"]))
             .await
             .unwrap();
         assert_eq!(results.len(), 2);
 
         // Filter by tool AND type
         let results = db
-            .get_filtered_events(
-                10,
-                Some("cursor".into()),
-                Some("bug_fix".into()),
-                None,
-                None,
-            )
+            .get_filtered_events(10, &filters(&["cursor"], &["bug_fix"]))
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -840,6 +984,8 @@ mod tests {
             .await
             .unwrap();
 
+        let everything = crate::SearchFilters::default();
+
         // 1. Markdown Format - Unlimited budget
         let markdown_ctx = db
             .get_context_optimized(
@@ -848,7 +994,7 @@ mod tests {
                 traz_core::OutputFormat::Markdown,
                 None,
                 false,
-                None,
+                &everything,
             )
             .await
             .unwrap();
@@ -859,7 +1005,14 @@ mod tests {
 
         // 2. Dense Format - Unlimited budget
         let dense_ctx = db
-            .get_context_optimized(None, 10, traz_core::OutputFormat::Dense, None, false, None)
+            .get_context_optimized(
+                None,
+                10,
+                traz_core::OutputFormat::Dense,
+                None,
+                false,
+                &everything,
+            )
             .await
             .unwrap();
         assert!(dense_ctx.contains("traz|events:3"));
@@ -874,7 +1027,7 @@ mod tests {
                 traz_core::OutputFormat::Markdown,
                 Some(20),
                 false,
-                None,
+                &everything,
             )
             .await
             .unwrap();

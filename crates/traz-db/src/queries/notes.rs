@@ -836,7 +836,7 @@ mod tests {
                 traz_core::OutputFormat::Markdown,
                 None,
                 false,
-                None,
+                &crate::SearchFilters::default(),
             )
             .await
             .unwrap();

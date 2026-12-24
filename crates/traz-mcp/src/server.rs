@@ -274,7 +274,9 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
                     "limit": { "type": "integer", "minimum": 1, "description": "Number of events to retrieve (default 10, max 100)" },
                     "format": { "type": "string", "enum": FORMATS, "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (AI-optimized, ~50-70% fewer tokens), or 'toon' (TOON encoding, maximally token-efficient)" },
                     "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional token budget. Output is truncated to fit within this many tokens." },
-                    "deduplicate": { "type": "boolean", "description": "Merge near-duplicate events to save tokens (default false)" }
+                    "deduplicate": { "type": "boolean", "description": "Merge near-duplicate events to save tokens (default false)" },
+                    "tool": search::of_tool(),
+                    "agent_id": search::of_agent()
                 }
             }
         }),
@@ -309,7 +311,9 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
                     "limit": { "type": "integer", "minimum": 1, "description": "Number of recent events to include (default 10)" },
                     "format": { "type": "string", "enum": FORMATS, "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (AI-optimized, ~50-70% fewer tokens), or 'toon' (TOON encoding, maximally token-efficient)" },
                     "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional token budget. Output is automatically truncated to fit, using progressive detail reduction." },
-                    "deduplicate": { "type": "boolean", "description": "Merge near-duplicate events to save tokens (default false). Uses Jaccard similarity on titles." }
+                    "deduplicate": { "type": "boolean", "description": "Merge near-duplicate events to save tokens (default false). Uses Jaccard similarity on titles." },
+                    "tool": search::of_tool(),
+                    "agent_id": search::of_agent()
                 }
             }
         }),
@@ -373,6 +377,8 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
                 "type": "object",
                 "properties": {
                     "hours": { "type": "integer", "minimum": 1, "description": "Number of hours to look back (default 24, max 168=1week)" },
+                    "tool": search::of_tool(),
+                    "agent_id": search::of_agent(),
                     "format": { "type": "string", "enum": FORMATS, "description": "Output format: 'markdown' (default, human-readable prose), 'dense' (AI-optimized, ~50-70% fewer tokens), or 'toon' (TOON encoding, maximally token-efficient)" }
                 }
             }
@@ -638,12 +644,29 @@ fn tags(args: &Arguments) -> Vec<String> {
     tags
 }
 
+/// Whose events a call asks for, or the reply if there are none of theirs.
+async fn writer(db: &Db, args: &Arguments) -> Result<search::Writer, Value> {
+    match search::Writer::wanted(db, args).await {
+        Ok(writer) => writer.map_err(|nobody| tool_ok(&nobody)),
+        Err(e) => Err(tool_err(&e.to_string())),
+    }
+}
+
 async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) -> Value {
     match name {
         "traz_recent" => {
             let limit = args.number("limit").unwrap_or(10).clamp(1, 100) as u32;
-            match db.get_recent_events(limit).await {
+            let writer = match writer(db, args).await {
+                Ok(writer) => writer,
+                Err(reply) => return reply,
+            };
+            let filters = writer.filters();
+            match db.get_filtered_events(limit, &filters).await {
                 Ok(events) => {
+                    let header = match filters.whose() {
+                        Some(whose) => format!("Recent Events (only {whose})"),
+                        None => "Recent Events".to_owned(),
+                    };
                     let mut budget = match max_tokens(args) {
                         Some(n) => traz_core::TokenBudget::new(n),
                         None => traz_core::TokenBudget::unlimited(),
@@ -653,7 +676,7 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
                         output_format(args),
                         &mut budget,
                         args.flag("deduplicate").unwrap_or(false),
-                        Some("Recent Events"),
+                        Some(&header),
                     );
                     tool_ok(&output)
                 }
@@ -730,6 +753,10 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
         },
         "traz_context" => {
             let limit = args.number("limit").unwrap_or(10).clamp(1, 100) as u32;
+            let writer = match writer(db, args).await {
+                Ok(writer) => writer,
+                Err(reply) => return reply,
+            };
             // Outside a git repo, events are stored with a NULL branch, so don't
             // filter by branch at all (filtering to "main" would hide them).
             let branch_names: Vec<String> =
@@ -754,7 +781,10 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
                     output_format(args),
                     max_tokens(args),
                     args.flag("deduplicate").unwrap_or(false),
-                    branch_filter,
+                    &traz_db::SearchFilters {
+                        branch_names: branch_filter,
+                        ..writer.filters()
+                    },
                 )
                 .await
             {
@@ -982,17 +1012,29 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
             let since = chrono::Utc::now()
                 - chrono::Duration::try_hours(hours).unwrap_or(chrono::Duration::zero());
 
-            match db
-                .get_filtered_events(100, None, None, Some(since), None)
-                .await
-            {
-                Ok(events) if events.is_empty() => tool_ok(&format!(
-                    "No events in the last {} hours. You're starting fresh!",
-                    hours
-                )),
+            let writer = match writer(db, args).await {
+                Ok(writer) => writer,
+                Err(reply) => return reply,
+            };
+            let filters = traz_db::SearchFilters {
+                since: Some(since),
+                ..writer.filters()
+            };
+            match db.get_filtered_events(100, &filters).await {
+                Ok(events) if events.is_empty() => tool_ok(&match filters.whose() {
+                    Some(whose) => format!("No events of {whose} in the last {hours} hours."),
+                    None => {
+                        format!("No events in the last {hours} hours. You're starting fresh!")
+                    }
+                }),
                 Ok(events) => {
-                    let mut output =
-                        format!("Recap — Last {} hours ({} events)\n", hours, events.len());
+                    let whose = filters
+                        .whose()
+                        .map_or(String::new(), |whose| format!(", only {whose}"));
+                    let mut output = format!(
+                        "Recap — Last {hours} hours ({} events{whose})\n",
+                        events.len()
+                    );
                     output.push_str("─────────────────────────────────────\n");
                     match output_format(args) {
                         format @ (traz_core::OutputFormat::Dense
@@ -1012,7 +1054,7 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
                                 output.push_str(&format!(
                                     "• {} [{}·{}]{}\n",
                                     e.title,
-                                    e.tool,
+                                    e.owner(),
                                     e.event_type,
                                     e.summary
                                         .as_deref()
@@ -3009,6 +3051,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_memory_of_one_agent_can_be_read_alone() {
+        let (db, test_dir) = setup_test_env("one_agent").await;
+        let session = McpSession::new(false, None);
+        let ask = |tool: &'static str, filter: Value| {
+            let (db, session) = (&db, &session);
+            async move {
+                let mut arguments = filter;
+                if tool == "traz_search" {
+                    arguments["query"] = json!("parser");
+                }
+                let res = handle_tool_call(db, &call(tool, arguments), session).await;
+                assert!(!is_error(&res), "{res}");
+                text(&res).to_owned()
+            }
+        };
+        let readers = ["traz_recent", "traz_context", "traz_search", "traz_recap"];
+        for reader in readers {
+            // An empty memory has no names to choose from.
+            let answer = ask(reader, json!({ "tool": "cursor" })).await;
+            assert!(!answer.contains("Its tools"), "{reader}: {answer}");
+            assert_eq!(
+                ask(reader, json!({ "agent_id": "planner" })).await,
+                "This memory has no events from the agent \"planner\". Its events have no \
+                 agent_id."
+            );
+        }
+
+        let titles = [
+            ("claude-code", None, "Parser of the main agent"),
+            ("claude-code", Some("planner"), "Parser of its planner"),
+            ("cursor", Some("planner"), "Parser of another planner"),
+        ];
+        for (tool, agent, title) in titles {
+            let [tool, kind, title] = [tool, "feature", title].map(String::from);
+            let mut event = Event::new(tool, kind, title, None, None, None)
+                .with_branch(Some("main".to_owned()));
+            event.agent_id = agent.map(str::to_owned);
+            db.insert_event(&event).await.unwrap();
+        }
+        for reader in readers {
+            for (filter, wanted) in [
+                (json!({}), vec![0, 1, 2]),
+                (json!({ "agent_id": "", "tool": " " }), vec![0, 1, 2]),
+                (json!({ "agent_id": " planner " }), vec![1, 2]),
+                (json!({ "tool": "Claude Code" }), vec![0, 1]),
+                (
+                    json!({ "tool": "claude-code", "agent_id": "planner" }),
+                    vec![1],
+                ),
+            ] {
+                for format in FORMATS {
+                    let mut filter = filter.clone();
+                    filter["format"] = json!(format);
+                    let answer = ask(reader, filter).await;
+                    for (index, (_, _, title)) in titles.iter().enumerate() {
+                        let is_shown = answer.contains(title);
+                        assert_eq!(is_shown, wanted.contains(&index), "{reader}: {answer}");
+                    }
+                }
+            }
+            assert_eq!(
+                ask(reader, json!({ "agent_id": "Planner" })).await,
+                "This memory has no events from the agent \"Planner\". Its agents: planner (2)."
+            );
+            assert_eq!(
+                ask(reader, json!({ "agent_id": "reviewer", "tool": "cursor" })).await,
+                "This memory has no events from the agent \"reviewer\" of the tool \"cursor\". \
+                 That tool's agents: planner (1)."
+            );
+            assert_eq!(
+                ask(reader, json!({ "tool": "codex" })).await,
+                "This memory has no events from the tool \"codex\". Its tools: claude-code (2), \
+                 cursor (1). Leave out `tool` for the events of all of them."
+            );
+        }
+
+        // An ID that somebody saved with blanks, and one that is long.
+        let long = format!(
+            "reviewer-{}",
+            "3f2b8c1e-7d44-4b9a-9c1e-5a6b7c8d9e0f".repeat(2)
+        );
+        for (agent, title) in [
+            (" tester\n1 ", "Lexer of the tester"),
+            (long.as_str(), "Lexer of the reviewer"),
+        ] {
+            let arguments = json!({ "type": "test", "title": title, "agent_id": agent });
+            let res = handle_tool_call(&db, &call("traz_add", arguments), &session).await;
+            assert!(!is_error(&res), "{res}");
+        }
+        let answer = ask("traz_recent", json!({ "agent_id": "nobody" })).await;
+        for (agent, title) in [
+            ("tester 1", "Lexer of the tester"),
+            (long.as_str(), "Lexer of the reviewer"),
+        ] {
+            // What the answer names can be asked for.
+            assert!(answer.contains(&format!("{agent} (1)")), "{answer}");
+            for agent in [agent.to_owned(), format!(" {agent}\n")] {
+                let found = ask("traz_recent", json!({ "agent_id": agent })).await;
+                assert!(found.contains(title), "{found}");
+                assert_eq!(found.matches("Lexer").count(), 1, "{found}");
+            }
+        }
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
     async fn a_search_filter_without_events_names_the_ones_there_are() {
         let (db, test_dir) = setup_test_env("search_filters").await;
         let ask = async |filter: Value| {
@@ -3054,7 +3203,7 @@ mod tests {
         assert_eq!(
             ask(json!({ "tool": "cursor" })).await,
             "This memory has no events from the tool \"cursor\". Its tools: claude-code (2), \
-             git (2)."
+             git (2). Leave out `tool` for the events of all of them."
         );
         assert_eq!(
             ask(json!({ "type": "commit", "tool": "claude-code" })).await,

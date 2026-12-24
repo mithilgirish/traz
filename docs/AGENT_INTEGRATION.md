@@ -155,6 +155,7 @@ An agent that works in another worktree of the same repository counts to the sam
 An agent that runs subagents can keep their work apart and tidy it up afterwards:
 
 - Pass `agent_id` to `traz_add` and `traz_checkpoint` so each subagent's events are its own.
+- From v0.1.2, pass `agent_id` to `traz_recent`, `traz_context`, `traz_search` or `traz_recap` to read only one subagent's events (see [The memory of one agent](./MCP_INTEGRATION.md#the-memory-of-one-agent)).
 - `traz_rollback` with `agent_id` forgets one subagent's work since its own last checkpoint, leaving the main agent and other tools alone.
 - `traz_rollup` folds a finished subagent's events into one summary.
 - From v0.1.2, `dry_run: true` makes either of them only list what it would delete, and deleting more than 20 events needs `confirm: true` (see [Dry runs and confirmation](./MCP_INTEGRATION.md#dry-runs-and-confirmation)).

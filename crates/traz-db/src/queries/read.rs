@@ -8,11 +8,45 @@ use traz_core::Event;
 pub struct SearchFilters<'a> {
     /// Events from any of these tools. Empty means every tool.
     pub tools: Vec<&'a str>,
+    /// Events of any of these subagents, by `agent_id`. Empty means every event,
+    /// also those of a tool's main agent, which have none.
+    pub agents: Vec<&'a str>,
     /// Events of any of these types. Empty means every type.
     pub event_types: Vec<&'a str>,
     pub tag: Option<&'a str>,
     pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
     pub branch_names: Option<Vec<&'a str>>,
+}
+
+impl<'a> SearchFilters<'a> {
+    /// The events that `tool` wrote, or only its subagent `agent_id`. A blank
+    /// name counts as not given.
+    pub fn written_by(tool: Option<&'a str>, agent_id: Option<&'a str>) -> Self {
+        let given = |name: &&str| !name.trim().is_empty();
+        Self {
+            tools: tool.into_iter().filter(given).collect(),
+            agents: agent_id.into_iter().filter(given).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Whose events pass, as `claude-code/planner`, `claude-code` or
+    /// `agent planner`. `None` if everyone's do.
+    pub fn whose(&self) -> Option<String> {
+        let [tools, agents] = [&self.tools, &self.agents].map(|names| {
+            let names = names.iter().map(|name| traz_core::note::one_line(name));
+            let mut names: Vec<String> = names.collect();
+            names.dedup();
+            names.join(" or ")
+        });
+        match (tools.is_empty(), agents.is_empty()) {
+            (true, true) => None,
+            (true, false) => Some(format!("agent {agents}")),
+            (false, true) => Some(tools),
+            (false, false) => Some(format!("{tools}/{agents}")),
+        }
+    }
 }
 
 /// What it takes to count an event, which is much less than the whole of it.
@@ -249,58 +283,13 @@ impl Db {
         collect_events(rows).await
     }
 
-    /// Filtered query with optional tool, type, and date predicates.
+    /// The `limit` most recent events that pass `filters`, newest first.
     pub async fn get_filtered_events(
         &self,
         limit: u32,
-        tool: Option<String>,
-        event_type: Option<String>,
-        since: Option<DateTime<Utc>>,
-        until: Option<DateTime<Utc>>,
+        filters: &SearchFilters<'_>,
     ) -> Result<Vec<Event>> {
-        let limit = limit.min(MAX_RESULTS);
-        let mut sql = String::from(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes FROM events",
-        );
-        let mut conditions: Vec<String> = Vec::new();
-
-        if tool.is_some() {
-            conditions.push("tool = ?".into());
-        }
-        if event_type.is_some() {
-            conditions.push("type = ?".into());
-        }
-        if since.is_some() {
-            conditions.push("datetime(timestamp) >= datetime(?)".into());
-        }
-        if until.is_some() {
-            conditions.push("datetime(timestamp) <= datetime(?)".into());
-        }
-
-        if !conditions.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&conditions.join(" AND "));
-        }
-        sql.push_str(" ORDER BY timestamp DESC LIMIT ?");
-
-        let mut params: Vec<libsql::Value> = Vec::new();
-        if let Some(ref t) = tool {
-            params.push(libsql::Value::from(t.clone()));
-        }
-        if let Some(ref e) = event_type {
-            params.push(libsql::Value::from(e.clone()));
-        }
-        if let Some(ref s) = since {
-            params.push(libsql::Value::from(s.to_rfc3339()));
-        }
-        if let Some(ref u) = until {
-            params.push(libsql::Value::from(u.to_rfc3339()));
-        }
-        params.push(libsql::Value::from(limit));
-
-        let stmt = self.conn.prepare(&sql).await?;
-        let rows = stmt.query(params).await?;
-        collect_events(rows).await
+        self.search_events("", filters, limit).await
     }
 
     /// Return events ordered chronologically (oldest first).
@@ -434,7 +423,7 @@ impl Db {
             traz_core::OutputFormat::Markdown,
             None,
             false,
-            None,
+            &SearchFilters::default(),
         )
         .await
     }
@@ -445,6 +434,8 @@ impl Db {
     /// - `format`: Markdown (human-readable) or Dense (AI-optimized, ~50-70% fewer tokens)
     /// - `max_tokens`: Optional token budget — output is truncated to fit
     /// - `deduplicate`: Merge near-duplicate events to save tokens
+    /// - `filters`: Only these events. If they are of one tool or agent, the
+    ///   summary says so, and leaves out the statistics of all tools.
     pub async fn get_context_optimized(
         &self,
         query: Option<&str>,
@@ -452,10 +443,15 @@ impl Db {
         format: traz_core::OutputFormat,
         max_tokens: Option<usize>,
         deduplicate: bool,
-        branch_names: Option<Vec<&str>>,
+        filters: &SearchFilters<'_>,
     ) -> Result<String> {
         let total = self.count_events().await?;
-        let stats = self.get_stats().await?;
+        let whose = filters.whose();
+        let is_of_one = whose.is_some();
+        let stats = match whose {
+            Some(_) => Vec::new(),
+            None => self.get_stats().await?,
+        };
 
         let mut budget = match max_tokens {
             Some(n) => traz_core::TokenBudget::new(n),
@@ -467,10 +463,14 @@ impl Db {
         // ── Header ──────────────────────────────────────────────
         let header = match format {
             traz_core::OutputFormat::Markdown => {
-                format!("# traz — Engineering Context Summary\n\n**Total events:** {total}\n\n")
+                let whose = whose.map_or(String::new(), |whose| format!("**Only:** {whose}\n"));
+                format!(
+                    "# traz — Engineering Context Summary\n\n**Total events:** {total}\n{whose}\n"
+                )
             }
             traz_core::OutputFormat::Dense | traz_core::OutputFormat::Toon => {
-                format!("traz|events:{total}\n")
+                let whose = whose.map_or(String::new(), |whose| format!("only|{whose}\n"));
+                format!("traz|events:{total}\n{whose}")
             }
         };
         if budget.would_fit(&header) {
@@ -506,32 +506,10 @@ impl Db {
         // ── Fetch events ────────────────────────────────────────
         let is_rag = query.is_some();
         let events = if let Some(q) = query {
-            let filters = SearchFilters {
-                branch_names: branch_names.clone(),
-                ..Default::default()
-            };
-            let search_results = self.hybrid_search(q, &filters, limit).await?;
+            let search_results = self.hybrid_search(q, filters, limit).await?;
             search_results.into_iter().map(|(e, _)| e).collect()
         } else {
-            if let Some(ref branches) = branch_names {
-                if branches.len() == 1 {
-                    self.get_recent_events_for_branch(limit, branches[0])
-                        .await?
-                } else {
-                    // Fetch full limit per branch and merge
-                    let mut merged = Vec::new();
-                    for b in branches {
-                        let mut evs = self.get_recent_events_for_branch(limit, b).await?;
-                        merged.append(&mut evs);
-                    }
-                    // Re-sort by timestamp descending and cap
-                    merged.sort_by_key(|b| std::cmp::Reverse(b.timestamp));
-                    merged.truncate(limit as usize);
-                    merged
-                }
-            } else {
-                self.get_recent_events(limit).await?
-            }
+            self.get_filtered_events(limit, filters).await?
         };
 
         // ── Build context with optimizations ────────────────────
@@ -544,6 +522,7 @@ impl Db {
             Some(format!("## Recent Activity (last {})", events.len()))
         };
 
+        let is_empty = events.is_empty();
         let optimized = traz_core::build_optimized_context(
             events,
             format,
@@ -553,6 +532,14 @@ impl Db {
         );
 
         ctx.push_str(&optimized);
+        if is_empty && is_of_one && filters.branch_names.is_some() {
+            // They can have worked in another worktree.
+            let hint = "Events on other branches are not shown here.\n";
+            if budget.would_fit(hint) {
+                budget.consume(hint);
+                ctx.push_str(hint);
+            }
+        }
 
         // ── Budget usage footer (dense/toon only) ────────────────
         if matches!(
@@ -814,6 +801,7 @@ fn append_filter_predicates(
     let branches = filters.branch_names.as_deref().unwrap_or_default();
     for (column, names) in [
         ("tool", filters.tools.as_slice()),
+        ("agent_id", &filters.agents),
         ("type", &filters.event_types),
         ("branch_name", branches),
     ] {
@@ -851,12 +839,12 @@ fn append_filter_predicates(
         *param_idx += 2;
     }
 
-    if let Some(since) = filters.since {
+    for (time, compared) in [(filters.since, ">="), (filters.until, "<=")] {
+        let Some(time) = time else { continue };
         sql.push_str(&format!(
-            " AND datetime({}timestamp) >= datetime(?{})",
-            pfx, param_idx
+            " AND datetime({pfx}timestamp) {compared} datetime(?{param_idx})"
         ));
-        params.push(libsql::Value::from(since.to_rfc3339()));
+        params.push(libsql::Value::from(time.to_rfc3339()));
         *param_idx += 1;
     }
 }

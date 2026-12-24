@@ -28,6 +28,25 @@ impl Db {
         Ok(types)
     }
 
+    /// The IDs of the subagents that wrote events, with their number of events,
+    /// the most frequent first. `tools` keeps those of these tools, or of every
+    /// tool if it is empty.
+    pub async fn count_by_agent(&self, tools: &[String]) -> Result<Vec<(String, i64)>> {
+        let mut sql = "SELECT agent_id, COUNT(*) FROM events WHERE TRIM(agent_id) <> ''".to_owned();
+        if !tools.is_empty() {
+            let places = vec!["?"; tools.len()].join(",");
+            sql.push_str(&format!(" AND tool IN ({places})"));
+        }
+        sql.push_str(" GROUP BY agent_id ORDER BY COUNT(*) DESC, agent_id");
+        let tools: Vec<libsql::Value> = tools.iter().cloned().map(Into::into).collect();
+        let mut rows = self.conn.query(&sql, tools).await?;
+        let mut agents = Vec::new();
+        while let Some(row) = rows.next().await? {
+            agents.push((row.get(0)?, row.get(1)?));
+        }
+        Ok(agents)
+    }
+
     /// Return the total number of events.
     pub async fn count_events(&self) -> Result<i64> {
         let mut rows = self.conn.query("SELECT COUNT(*) FROM events", ()).await?;
