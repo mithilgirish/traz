@@ -351,7 +351,7 @@ mod tests {
             event_types: vec!["bugfix", "bug_fix"],
             since: Some(chrono::Utc::now() - chrono::Duration::days(1)),
             branch_names: Some(vec!["main", "dev"]),
-            tag: None,
+            ..Default::default()
         };
         // Without words to search for, the newest events that pass the filters.
         for query in ["auth", ""] {
