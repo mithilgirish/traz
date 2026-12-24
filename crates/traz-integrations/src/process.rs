@@ -564,9 +564,10 @@ pub(crate) mod tests {
             ["cat", "cmd", "findstr", "more"].contains(&&*of_me.name),
             "{of_me:?}"
         );
-        // `ps` knows only the second.
-        let second = chrono::TimeDelta::seconds(1);
-        let is_right = before - second <= of_me.since && of_me.since <= after + second / 10;
+        // `ps` knows only the second. On Linux, it counts from the start of the
+        // computer, and knows only the second of that, too.
+        let blur = chrono::TimeDelta::seconds(2);
+        let is_right = before - blur <= of_me.since && of_me.since <= after + blur;
         assert!(is_right, "{before} {of_me:?} {after}");
         assert!(!children(child.id()).iter().any(|c| c.pid == child.id()));
 
