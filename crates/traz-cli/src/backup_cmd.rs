@@ -5,6 +5,7 @@ use traz_db::{Backup, BackupKind, Db};
 
 use crate::confirm::Confirmation;
 use crate::display::{print_empty, print_info, print_success, print_warning};
+use crate::scrub_cmd::renew_vectors;
 
 /// `traz backup [--list]`.
 pub async fn run_backup(db: &Db, list: bool) -> Result<()> {
@@ -120,6 +121,14 @@ pub async fn run_restore(db: &Db, name: &str, confirmation: Confirmation<'_>) ->
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string())
     ));
+    if outcome.cleaned > 0 {
+        print_info(&format!(
+            "The backup held secrets in {} event(s), note(s) or prompt(s). They were replaced with \
+             [REDACTED].",
+            outcome.cleaned
+        ));
+    }
+    renew_vectors(db, &outcome.without_vectors).await;
     let brought_in = [
         (
             outcome.restored_notes,

@@ -56,6 +56,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, Utc};
+use traz_core::redact::REDACTED;
 
 use crate::database::Db;
 use crate::queries::dag::{count, finish};
@@ -205,6 +206,12 @@ pub struct RestoreOutcome {
     /// The backup of the memory as it was just before the restore, unless
     /// automatic backups are turned off.
     pub safety_backup: Option<Backup>,
+    /// How many things in the backup held secrets. They came without them.
+    pub cleaned: usize,
+    /// The events without a secret that they had, now or before an earlier
+    /// `traz scrub`, and so without the vector for semantic search that was made
+    /// from it. See [`Db::embed_events`].
+    pub without_vectors: Vec<i64>,
 }
 
 /// Why a backup could not be made, found or restored.
@@ -368,7 +375,7 @@ impl Db {
         let staged = self.stage(source)?;
         self.attach(&staged.path, source).await?;
         let result = async {
-            check_source(&self.conn, source).await?;
+            check_source(&self.conn, SOURCE, source).await?;
             let mut rows = self
                 .conn
                 .query(
@@ -408,13 +415,22 @@ impl Db {
     /// The current memory is backed up first (unless automatic backups are
     /// off), and everything happens in one transaction: if anything fails,
     /// the database is unchanged. The backup file itself is not modified.
+    /// Secrets in it are left out, so that it does not bring back what
+    /// `traz scrub` removed here.
     pub async fn restore_backup(&self, source: &Path) -> Result<RestoreOutcome> {
         let _write_guard = self.write_lock.lock().await;
         let staged = self.stage(source)?;
+        // If that fails, the check below says why. Should it find nothing wrong,
+        // the memory is worth more than this: the secrets are hidden when they
+        // are shown, and `traz doctor` tells about them.
+        let cleaned = crate::scrub::clean_scratch(&staged.path)
+            .await
+            .inspect_err(|e| tracing::warn!("Could not remove secrets from the backup: {e:#}"))
+            .unwrap_or_default();
         // ATTACH is not allowed inside a transaction, so it comes first.
         self.attach(&staged.path, source).await?;
         let result = async {
-            check_source(&self.conn, source).await?;
+            check_source(&self.conn, SOURCE, source).await?;
             let tx = self
                 .conn
                 .transaction_with_behavior(libsql::TransactionBehavior::Immediate)
@@ -425,6 +441,7 @@ impl Db {
         }
         .await;
         self.detach().await;
+        let result = result.map(|outcome| RestoreOutcome { cleaned, ..outcome });
         result.with_context(|| {
             format!(
                 "Restoring {} failed; the current memory was not changed",
@@ -481,6 +498,16 @@ impl Db {
             .await?
         };
 
+        let lost = "SELECT id FROM main.events \
+                    WHERE (instr(title, ?1) > 0 OR instr(summary, ?1) > 0) \
+                      AND id NOT IN (SELECT event_id FROM main.event_embeddings) ORDER BY id";
+        let mut rows = tx.query(lost, [REDACTED]).await?;
+        let mut without_vectors = Vec::new();
+        while let Some(row) = rows.next().await? {
+            without_vectors.push(row.get(0)?);
+        }
+        drop(rows);
+
         // A backup from before the `is_checkpoint` column (v0.1.0) marks
         // checkpoints by type only.
         if !event_columns.iter().any(|c| c == "is_checkpoint") {
@@ -515,17 +542,12 @@ impl Db {
             renumbered_prompts: prompts.renumbered,
             replaced_events,
             safety_backup,
+            cleaned: 0,
+            without_vectors,
         })
     }
 
-    /// Copy `source` to a scratch file next to the backups, so checking and
-    /// attaching it never writes to the backup itself (opening a WAL database
-    /// creates files beside it).
-    ///
-    /// traz's own backups are single files. A source that is another live
-    /// database in WAL mode may hold its latest changes in a `-wal` file
-    /// beside it, so that is copied too and SQLite applies it when the copy
-    /// is opened; without it those changes would be silently missing.
+    /// Copy `source` to a scratch file next to the backups.
     fn stage(&self, source: &Path) -> Result<Staged> {
         let dir = self.backup_dir().ok_or(BackupError::InMemory)?;
         if !source.is_file() {
@@ -542,21 +564,7 @@ impl Db {
             .into());
         }
         create_private_dir(&dir)?;
-        let staged = Staged {
-            path: dir.join(format!(
-                "{STAGING_PREFIX}{}-{}{EXTENSION}",
-                std::process::id(),
-                Utc::now().format(STAMP_FORMAT)
-            )),
-        };
-        std::fs::copy(source, &staged.path)
-            .with_context(|| format!("Failed to read the backup {}", source.display()))?;
-        let wal = sidecar(source, "-wal");
-        if wal.is_file() {
-            std::fs::copy(&wal, sidecar(&staged.path, "-wal"))
-                .with_context(|| format!("Failed to read {}", wal.display()))?;
-        }
-        Ok(staged)
+        Staged::copy_of(source, &dir)
     }
 
     /// Attach the scratch copy at `staged` of the backup at `source`.
@@ -592,7 +600,7 @@ impl Db {
         reason: Option<&str>,
     ) -> Result<Backup> {
         create_private_dir(dir)?;
-        sweep_stale(dir);
+        remove_unfinished(dir);
         let (final_path, partial_path) = unique_paths(dir, kind, reason)?;
 
         // A second connection: VACUUM cannot run inside the caller's
@@ -618,18 +626,7 @@ impl Db {
             return Err(anyhow::Error::new(e).context("VACUUM INTO failed"));
         }
 
-        let finalize = || -> Result<()> {
-            // Windows only flushes through a handle opened for writing.
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&partial_path)?
-                .sync_all()?;
-            std::fs::rename(&partial_path, &final_path)?;
-            set_private_file(&final_path);
-            sync_dir(dir);
-            Ok(())
-        };
-        if let Err(e) = finalize() {
+        if let Err(e) = put_in_place(&partial_path, &final_path) {
             let _ = std::fs::remove_file(&partial_path);
             return Err(e.context("Failed to finish writing the backup"));
         }
@@ -639,9 +636,57 @@ impl Db {
     }
 }
 
-/// A scratch copy of a backup, removed when dropped.
-struct Staged {
-    path: PathBuf,
+/// Give the complete file `partial` its name in the same folder. If another file
+/// has that name, `partial` replaces it.
+pub(crate) fn put_in_place(partial: &Path, path: &Path) -> Result<()> {
+    // Windows only flushes through a handle opened for writing.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(partial)?
+        .sync_all()?;
+    std::fs::rename(partial, path)?;
+    set_private_file(path);
+    sync_dir(path.parent().unwrap_or(Path::new(".")));
+    Ok(())
+}
+
+/// A scratch file next to the backups, removed when dropped.
+pub(crate) struct Staged {
+    pub(crate) path: PathBuf,
+}
+
+impl Staged {
+    /// A copy of the backup `source` in `dir`, so that reading it never writes to
+    /// the backup itself (opening a WAL database creates files beside it).
+    ///
+    /// traz's own backups are single files. A source that is another live
+    /// database in WAL mode may hold its latest changes in a `-wal` file
+    /// beside it, so that is copied too and SQLite applies it when the copy
+    /// is opened; without it those changes would be silently missing.
+    pub(crate) fn copy_of(source: &Path, dir: &Path) -> Result<Self> {
+        let staged = Self {
+            path: dir.join(format!(
+                "{STAGING_PREFIX}{}-{}{EXTENSION}",
+                std::process::id(),
+                Utc::now().format(STAMP_FORMAT)
+            )),
+        };
+        std::fs::copy(source, &staged.path)
+            .with_context(|| format!("Failed to read the backup {}", source.display()))?;
+        let wal = sidecar(source, "-wal");
+        if wal.is_file() {
+            std::fs::copy(&wal, sidecar(&staged.path, "-wal"))
+                .with_context(|| format!("Failed to read {}", wal.display()))?;
+        }
+        Ok(staged)
+    }
+
+    /// The name for the new version of `backup` until it is complete.
+    pub(crate) fn next_version_of(backup: &Path) -> Self {
+        Self {
+            path: sidecar(backup, PARTIAL_SUFFIX),
+        }
+    }
 }
 
 impl Drop for Staged {
@@ -657,16 +702,21 @@ impl Drop for Staged {
     }
 }
 
-/// Fail unless the attached backup passes SQLite's integrity check and has
-/// an `events` table with the columns every traz version wrote.
-async fn check_source(conn: &libsql::Connection, source: &Path) -> Result<()> {
+/// Fail unless the backup, open as `schema`, passes SQLite's integrity check and
+/// has an `events` table with the columns every traz version wrote. `source` is
+/// where it is from.
+pub(crate) async fn check_source(
+    conn: &libsql::Connection,
+    schema: &str,
+    source: &Path,
+) -> Result<()> {
     let invalid = |reason: String| BackupError::Invalid {
         path: source.to_path_buf(),
         reason,
     };
     let check = async {
         let mut rows = conn
-            .query(&format!("PRAGMA {SOURCE}.quick_check"), ())
+            .query(&format!("PRAGMA {schema}.quick_check"), ())
             .await?;
         let first: Option<String> = match rows.next().await? {
             Some(row) => row.get::<Option<String>>(0)?,
@@ -688,7 +738,7 @@ async fn check_source(conn: &libsql::Connection, source: &Path) -> Result<()> {
         Err(e) => return Err(invalid(e.to_string()).into()),
     }
 
-    let columns = table_columns(conn, SOURCE, "events").await?;
+    let columns = table_columns(conn, schema, "events").await?;
     if columns.is_empty() {
         return Err(invalid("it has no events table".into()).into());
     }
@@ -714,7 +764,7 @@ async fn shared_columns(conn: &libsql::Connection, table: &str) -> Result<Vec<St
         .collect())
 }
 
-async fn table_columns(
+pub(crate) async fn table_columns(
     conn: &libsql::Connection,
     schema: &str,
     table: &str,
@@ -729,7 +779,11 @@ async fn table_columns(
     Ok(columns)
 }
 
-async fn table_exists(conn: &libsql::Connection, schema: &str, table: &str) -> Result<bool> {
+pub(crate) async fn table_exists(
+    conn: &libsql::Connection,
+    schema: &str,
+    table: &str,
+) -> Result<bool> {
     Ok(!table_columns(conn, schema, table).await?.is_empty())
 }
 
@@ -775,28 +829,33 @@ fn prune(dir: &Path, keep: usize, protect: Option<&Path>) -> Result<()> {
 const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Remove `.partial` and restore scratch files that an interrupted backup or
-/// restore left behind. Recent ones may belong to one still running.
-fn sweep_stale(dir: &Path) {
+/// restore left behind. Recent ones may belong to one still running, so they
+/// stay. These are returned.
+pub(crate) fn remove_unfinished(dir: &Path) -> Vec<PathBuf> {
+    let mut stay = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return stay;
     };
     for entry in entries.filter_map(|e| e.ok()) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let leftover = name.ends_with(PARTIAL_SUFFIX) || name.starts_with(STAGING_PREFIX);
+        if !leftover || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
         let abandoned = entry
             .metadata()
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > STALE_AFTER);
-        if leftover
-            && abandoned
-            && entry.file_type().is_ok_and(|t| t.is_file())
-            && let Err(e) = std::fs::remove_file(entry.path())
-        {
+        if !abandoned {
+            stay.push(entry.path());
+        } else if let Err(e) = std::fs::remove_file(entry.path()) {
             tracing::warn!("Could not remove leftover {}: {e}", entry.path().display());
+            stay.push(entry.path());
         }
     }
+    stay
 }
 
 /// Make a rename in `dir` durable on Unix, where it lives in the directory
@@ -878,7 +937,7 @@ fn is_in_memory(path: &Path) -> bool {
     s == ":memory:" || s.starts_with("file::memory:")
 }
 
-fn path_str(path: &Path) -> Result<&str> {
+pub(crate) fn path_str(path: &Path) -> Result<&str> {
     path.to_str()
         .with_context(|| format!("Path is not valid UTF-8: {}", path.display()))
 }

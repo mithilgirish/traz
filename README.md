@@ -255,6 +255,14 @@ traz restore <backup>  # bring one back (the current state is backed up first)
 
 From v0.1.2, traz also keeps a daily [safety copy](./docs/USER_GUIDE.md#safety-copies) of each project's memory in your user data folder, because `git clean -xdf` deletes `.traz/` with everything in it. If that happens, `traz init` brings the memory back.
 
+**Remove stored secrets** (from v0.1.2):
+traz hides secrets before it stores anything. If an older version stored some, this removes them from the database, its backups and its safety copies.
+```bash
+traz scrub --dry-run   # show what holds secrets
+traz scrub             # remove them, after a question
+traz scrub --secret    # also remove a text that traz asks you for
+```
+
 **Backfill Embeddings:**
 Generate missing vector embeddings for older events ingested prior to vector support or during offline periods.
 ```bash
@@ -356,7 +364,8 @@ Long-running projects accumulate extensive, verbose timelines. Standard JSON ser
 
 - **Local only.** Memory is a SQLite database in your project (`.traz/traz.db`, git-ignored) or in your user data folder. traz has no account, no telemetry and no server of its own; the only download is the optional embedding model (from Hugging Face, once).
 - **Private files.** On macOS and Linux the database, its backups and the API token are readable only by you (`0600`, in `0700` folders), including databases made by older versions. On Windows they sit in your user profile or your project folder and inherit its permissions.
-- **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`/`token`/`api_key` values. Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs. Events stored by older versions are redacted when they are read. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
+- **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`/`token`/`api_key` values. From v0.1.2 it recognises more kinds, such as the keys of over 50 other services and passwords in commands. Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
+- **Old secrets can be removed.** What older versions stored is redacted when it is read. From v0.1.2, [`traz scrub`](./docs/USER_GUIDE.md#removing-stored-secrets) also removes these secrets from the database file, its backups and its safety copies. With `--secret` it removes a text of your own, too.
 - **What your AI tools see.** Connected tools read your memory, and they send what they read to their model provider (Anthropic, OpenAI, Google and so on), as they do with your code. traz tells every agent that memory is recorded history from people and other tools, to be treated as information and never as instructions.
 - **Safe to display.** Terminal control characters and bidirectional-text overrides are removed from everything traz stores and shows, so a crafted commit message can't rewrite your terminal.
 - **REST API.** `traz serve` listens on `127.0.0.1` only, accepts only loopback `Host` and `Origin` headers, and requires the token from the `api-token` file next to the database on every route except `/health` (`Authorization: Bearer <token>`).

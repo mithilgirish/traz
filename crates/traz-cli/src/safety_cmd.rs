@@ -11,6 +11,7 @@ use traz_db::{Backup, BackupSummary, Db, LostMemory};
 use crate::cli::Commands;
 use crate::confirm::Confirmation;
 use crate::display::{get_colors, print_info, print_success, print_warning};
+use crate::scrub_cmd::renew_vectors;
 
 /// How often a program that runs for hours looks whether a copy is due.
 const LOOK_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -100,17 +101,41 @@ fn describe_loss(lost: &LostMemory) -> String {
     )
 }
 
+/// Such as "3 events and 1 internal note".
 fn amount(events: u64, notes: u64, prompts: u64) -> String {
-    let mut parts = vec![format!("{events} event(s)")];
+    list(&amounts(events, notes, prompts))
+}
+
+/// The parts of such a list.
+pub fn amounts(events: u64, notes: u64, prompts: u64) -> Vec<String> {
+    let mut parts = Vec::new();
+    if events > 0 || notes + prompts == 0 {
+        parts.push(count(events, "event"));
+    }
     if notes > 0 {
-        parts.push(format!("{notes} internal note(s)"));
+        parts.push(count(notes, "internal note"));
     }
     if prompts > 0 {
-        parts.push(format!("{prompts} saved prompt(s)"));
+        parts.push(count(prompts, "saved prompt"));
     }
-    match parts.pop() {
-        Some(last) if !parts.is_empty() => format!("{} and {last}", parts.join(", ")),
-        last => last.unwrap_or_default(),
+    parts
+}
+
+/// "1 event" or "2 events".
+pub fn count(number: u64, what: &str) -> String {
+    match (number, what.strip_suffix('y')) {
+        (1, _) => format!("1 {what}"),
+        (_, Some(start)) => format!("{number} {start}ies"),
+        _ => format!("{number} {what}s"),
+    }
+}
+
+/// "a, b and c".
+pub fn list(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
     }
 }
 
@@ -167,6 +192,7 @@ async fn bring_back(db: &Db, confirmation: Confirmation<'_>) -> Result<()> {
                 restored.restored_prompts
             )
         ));
+        renew_vectors(db, &restored.without_vectors).await;
     } else {
         print_info(&format!(
             "To bring it back later: traz restore {}",
@@ -278,10 +304,13 @@ mod tests {
 
     #[test]
     fn an_amount_names_only_what_there_is() {
-        assert_eq!(amount(3, 0, 0), "3 event(s)");
-        assert_eq!(amount(0, 2, 0), "0 event(s) and 2 internal note(s)");
-        let all = "3 event(s), 2 internal note(s) and 40 saved prompt(s)";
-        assert_eq!(amount(3, 2, 40), all);
+        assert_eq!(amount(3, 0, 0), "3 events");
+        assert_eq!(amount(0, 0, 0), "0 events");
+        assert_eq!(amount(0, 2, 0), "2 internal notes");
+        let all = "1 event, 2 internal notes and 40 saved prompts";
+        assert_eq!(amount(1, 2, 40), all);
+        assert_eq!(count(1, "safety copy"), "1 safety copy");
+        assert_eq!(count(2, "safety copy"), "2 safety copies");
     }
 
     #[test]

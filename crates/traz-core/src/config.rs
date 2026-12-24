@@ -35,6 +35,10 @@ pub struct TrazConfig {
     /// yet, so nothing is saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_prompts: Option<bool>,
+    /// Regular expressions for secrets that only the user knows how to recognise.
+    /// What they match is hidden like any other secret.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_patterns: Vec<String>,
     /// Whether this project wants the git hooks. `traz init --no-hooks` says
     /// no, and then nothing reports them as missing.
     #[serde(default = "default_git_hooks")]
@@ -176,14 +180,30 @@ impl TrazConfig {
     /// The configuration of the database at `db_path`, with the defaults if its
     /// file is invalid.
     fn load_or_default(db_path: PathBuf) -> Self {
-        Self::load(db_path.clone()).unwrap_or_else(|e| {
+        // Said once: the config is resolved more than once per command.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        let config = Self::load(db_path.clone()).unwrap_or_else(|e| {
             // Falling back silently would also reset every valid setting
-            // (embeddings, port, backups) without a word. Said once: the config
-            // is resolved more than once per command.
-            static WARNED: std::sync::Once = std::sync::Once::new();
+            // (embeddings, port, backups) without a word.
             WARNED.call_once(|| eprintln!("warning: using the defaults, because {e}"));
             Self::default_with_paths(db_path.clone()).in_environment(db_path)
-        })
+        });
+        let wrong = config.wrong_patterns();
+        if !wrong.is_empty() {
+            WARNED.call_once(|| {
+                for e in wrong {
+                    eprintln!("warning: traz does not use {e}");
+                }
+            });
+        }
+        config
+    }
+
+    /// Those of the `secret_patterns` that cannot be used.
+    pub fn wrong_patterns(&self) -> Vec<crate::redact::InvalidPattern> {
+        let patterns = self.secret_patterns.iter();
+        let checked = patterns.map(|pattern| crate::redact::check_pattern(pattern));
+        checked.filter_map(Result::err).collect()
     }
 
     /// The configuration of the database at `db_path`. An invalid file is an
@@ -238,6 +258,7 @@ impl TrazConfig {
             confirm_above: DEFAULT_CONFIRM_ABOVE,
             safety_copies: DEFAULT_SAFETY_COPIES,
             save_prompts: None,
+            secret_patterns: Vec::new(),
             git_hooks: true,
             cuby_name: None,
             cuby_color: None,
@@ -521,6 +542,35 @@ mod tests {
             assert!(error.to_string().contains("not changed"), "{error}");
             assert_eq!(fs::read_to_string(&file).unwrap(), invalid);
         }
+        let _ = fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn own_patterns_for_secrets_are_read_and_kept() {
+        let _environment = environment();
+        let (db_path, test_dir) = get_unique_temp_db_path("patterns");
+        let file = test_dir.join("config.toml");
+        let config = TrazConfig::load(db_path.clone()).unwrap();
+        assert_eq!(config.secret_patterns, [""; 0]);
+        config.save().unwrap();
+        assert!(
+            !fs::read_to_string(&file)
+                .unwrap()
+                .contains("secret_patterns")
+        );
+
+        let line = "# Badges\nsecret_patterns = ['ACME-[0-9]{8}', '[', 'x*']\n";
+        fs::write(&file, line).unwrap();
+        let mut config = TrazConfig::load(db_path.clone()).unwrap();
+        assert_eq!(config.secret_patterns, ["ACME-[0-9]{8}", "[", "x*"]);
+        let wrong = config.wrong_patterns();
+        let wrong: Vec<_> = wrong.iter().map(|e| &*e.pattern).collect();
+        assert_eq!(wrong, ["[", "x*"]);
+        // Another setting that traz changes leaves them alone.
+        config.set_save_prompts(true).unwrap();
+        assert!(fs::read_to_string(&file).unwrap().contains(line));
+        let again = TrazConfig::load(db_path).unwrap();
+        assert_eq!(again.secret_patterns, config.secret_patterns);
         let _ = fs::remove_dir_all(test_dir);
     }
 

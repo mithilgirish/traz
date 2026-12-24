@@ -194,7 +194,7 @@ pub fn strip_tags(line: &str) -> String {
 
 /// The first line of `text` with a letter or a digit, on one line and without
 /// the marks of a heading or a list. Of a slash command, its name.
-fn first_words(text: &str) -> String {
+pub fn first_words(text: &str) -> String {
     let line = text
         .lines()
         .map(|line| match line.trim_start().starts_with('<') {

@@ -276,11 +276,17 @@ impl Db {
             }
         }
 
+        self.embed_events(&missing_ids).await
+    }
+
+    /// Make the vectors for semantic search of the events `ids`, which have none.
+    /// Returns how many were made.
+    pub async fn embed_events(&self, ids: &[i64]) -> Result<usize> {
         let mut count = 0;
         let model_version = "all-MiniLM-L6-v2";
         let chunk_size = 100;
 
-        for chunk in missing_ids.chunks(chunk_size) {
+        for chunk in ids.chunks(chunk_size) {
             let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             let sql = format!(
                 "SELECT id, title, summary FROM events WHERE id IN ({})",
@@ -304,6 +310,7 @@ impl Db {
             let mut embeddings_batch = Vec::new();
             for (id, title, summary) in batch {
                 let text = format!("{} {}", title, summary.as_deref().unwrap_or_default());
+                let text = traz_core::redact::sanitize_text(&text).into_owned();
                 match tokio::task::spawn_blocking(move || traz_embeddings::embed_text(&text))
                     .await
                     .unwrap_or_else(|e| Err(anyhow::anyhow!("Task failed: {}", e)))
