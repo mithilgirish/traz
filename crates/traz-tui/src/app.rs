@@ -74,6 +74,8 @@ pub enum AppMode {
     Settings,
     /// The notes page. What its keys do is in [`crate::notes::Focus`].
     Notes,
+    /// The page with the coding agents.
+    Agents,
     /// Cuby's room.
     Cuby,
 }
@@ -124,6 +126,8 @@ pub struct App {
     pub watch: Watch,
     /// The internal notes and their page.
     pub notes: crate::notes::NotesPage,
+    /// The coding agents and their page.
+    pub agents: crate::agents::AgentsPage,
     /// The page traz was started on, one of [`App::pages`].
     pub home: AppMode,
     /// Cuby's room.
@@ -175,6 +179,7 @@ impl App {
             new_arrivals: None,
             watch: Watch::default(),
             notes: Default::default(),
+            agents: Default::default(),
             home: AppMode::List,
             room: Room::default(),
             only: None,
@@ -183,10 +188,14 @@ impl App {
         }
     }
 
-    /// The pages in the order of their tabs. Without Cuby there is no room,
+    /// The pages in the order of their tabs. Without Cuby there is no room, and
+    /// if it is not kept what the agents are doing, there is no page for that,
     /// unless traz was started there.
     pub fn pages(&self) -> Vec<AppMode> {
         let mut pages = vec![AppMode::List, AppMode::Notes];
+        if !self.agents.is_off || self.home == AppMode::Agents {
+            pages.push(AppMode::Agents);
+        }
         if self.settings.cuby || self.home == AppMode::Cuby {
             pages.push(AppMode::Cuby);
         }
@@ -208,6 +217,7 @@ impl App {
         self.show_all();
         match page {
             AppMode::Notes => crate::notes::open(self).await,
+            AppMode::Agents => crate::agents::open(self).await,
             page => self.mode = page,
         }
     }
@@ -586,7 +596,13 @@ mod tests {
     async fn the_pages_are_in_the_order_of_their_tabs() {
         let (db, test_dir) = setup_test_db("pages").await;
         let mut app = App::new(db, vec![], 0, test_dir.join("theme.json"));
-        let order = [AppMode::List, AppMode::Notes, AppMode::Cuby, AppMode::List];
+        let order = [
+            AppMode::List,
+            AppMode::Notes,
+            AppMode::Agents,
+            AppMode::Cuby,
+            AppMode::List,
+        ];
         for two in order.windows(2) {
             app.mode = two[0].clone();
             assert_eq!(app.next_page(1), two[1]);
@@ -616,6 +632,13 @@ mod tests {
         app.turn_page(1).await;
         assert!(!app.leave_page());
         assert_eq!(app.mode, AppMode::List);
+
+        // If the agents are not kept, there is no page for them, unless
+        // somebody asks for it.
+        app.agents.is_off = true;
+        assert_eq!(app.pages(), [AppMode::List, AppMode::Notes, AppMode::Cuby]);
+        app.home = AppMode::Agents;
+        assert!(app.pages().contains(&AppMode::Agents));
 
         // Close the database first: Windows cannot delete an open file.
         drop(app);

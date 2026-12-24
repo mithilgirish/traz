@@ -21,7 +21,11 @@ const LOOK_EVERY: Duration = Duration::from_secs(30 * 60);
 pub fn runs_for_hours(command: &Commands) -> bool {
     matches!(
         command,
-        Commands::Mcp | Commands::Serve { .. } | Commands::Tui | Commands::Notes { command: None }
+        Commands::Mcp
+            | Commands::Serve { .. }
+            | Commands::Tui
+            | Commands::Notes { command: None }
+            | Commands::Agents { command: None }
     )
 }
 

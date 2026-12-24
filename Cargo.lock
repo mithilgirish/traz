@@ -4656,6 +4656,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
+ "libsql",
  "serde",
  "serde_json",
  "tempfile",
@@ -4663,6 +4664,7 @@ dependencies = [
  "traz-core",
  "traz-db",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

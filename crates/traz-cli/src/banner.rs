@@ -126,6 +126,11 @@ pub fn print_interactive_help() {
         println!("  {g}prompts{r}                           {s} List your saved prompts");
 
         println!("  {line}");
+        println!("  {y}Coding agents{r}");
+        println!("  {g}agents{r}                            {s} See what they are doing");
+        println!("  {g}agents{r} {d}list, clear, on, off{r}     {s} List or clear them");
+
+        println!("  {line}");
         println!("  {y}System{r}");
         println!("  {g}setup{r} {d}<tool>{r}                     {s} Show integration setup steps");
         println!("  {g}doctor{r}                            {s} Troubleshoot installation");

@@ -11,6 +11,7 @@ pub fn active_sync_prompt() -> &'static str {
     - At session start or when asked about project history/context: call `traz_recent` (limit 10).\n\
     - Before fixing a bug or investigating an issue: call `traz_search` with relevant keywords.\n\
     - Before touching core/architectural code: call `traz_context` for a project overview.\n\
+    - Before changing files that another agent may be working on: call `traz_active`, if you have it.\n\
     \n\
     ### WRITE (Do this after significant work)\n\
     - After completing a feature, bug fix, refactor, or key decision: call `traz_add` ONCE with:\n\
@@ -29,7 +30,7 @@ pub fn active_sync_prompt() -> &'static str {
     - Do NOT start on a note by yourself. When you did one for the user, tick it off with `done: true`.\n\
     \n\
     ### Available MCP Tools\n\
-    `traz_recent` · `traz_search` · `traz_add` · `traz_context` · `traz_recap` · `traz_checkpoint` · `traz_show` · `traz_diff` · `traz_stats` · `traz_notes` · `traz_save_note`"
+    `traz_recent` · `traz_search` · `traz_add` · `traz_context` · `traz_recap` · `traz_checkpoint` · `traz_show` · `traz_diff` · `traz_stats` · `traz_notes` · `traz_save_note` · `traz_active`"
 }
 
 /// Returns the content of the traz skill file for AI agents.
@@ -81,6 +82,31 @@ pub fn opencode_mcp_config() -> serde_json::Value {
             }
         }
     })
+}
+
+/// `traz setup shell`: how a shell tells traz about coding agents.
+fn shell_instructions() -> String {
+    let mut text = "Shell Hook\n\
+         ──────────\n\
+         `traz agents` shows what your coding agents are doing. Claude Code, Codex and\n\
+         others say so themselves. For those that cannot (aider, goose, Amp, Gemini\n\
+         CLI and more), your shell can tell traz when a command starts one, and how\n\
+         it ended. Add the line of your shell at the end of its file, and open a new\n\
+         terminal:\n"
+        .to_owned();
+    for shell in crate::shell::Shell::ALL {
+        text.push_str(&format!(
+            "\n  {:<11} {}\n              {}\n",
+            shell.name(),
+            shell.file(),
+            shell.line()
+        ));
+    }
+    text.push_str(
+        "\nThe shell never waits for traz, and no other command is looked at. Remove the\n\
+         line to undo it. macOS has a bash that is too old for this; its zsh works.",
+    );
+    text
 }
 
 /// Print setup instructions for a specific tool.
@@ -151,67 +177,7 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
             ))
         }
 
-        "shell" => {
-            let zsh_script_name = "traz-shell-hook.zsh";
-            let bash_script_name = "traz-shell-hook.bash";
-
-            let mut zsh_path = None;
-            let mut bash_path = None;
-
-            if let Ok(exe_path) = std::env::current_exe()
-                && let Some(exe_dir) = exe_path.parent()
-            {
-                // Try exe_dir/scripts/
-                let d1 = exe_dir.join("scripts");
-                if d1.join(zsh_script_name).exists() {
-                    zsh_path = Some(d1.join(zsh_script_name));
-                    bash_path = Some(d1.join(bash_script_name));
-                }
-
-                // Try exe_dir/../scripts/
-                if zsh_path.is_none()
-                    && let Some(parent) = exe_dir.parent()
-                {
-                    let d2 = parent.join("scripts");
-                    if d2.join(zsh_script_name).exists() {
-                        zsh_path = Some(d2.join(zsh_script_name));
-                        bash_path = Some(d2.join(bash_script_name));
-                    }
-
-                    // Try exe_dir/../../scripts/
-                    if zsh_path.is_none()
-                        && let Some(grandparent) = parent.parent()
-                    {
-                        let d3 = grandparent.join("scripts");
-                        if d3.join(zsh_script_name).exists() {
-                            zsh_path = Some(d3.join(zsh_script_name));
-                            bash_path = Some(d3.join(bash_script_name));
-                        }
-                    }
-                }
-            }
-
-            let zsh_str = match zsh_path {
-                Some(p) => p.to_string_lossy().into_owned(),
-                None => "$(traz --print-share-dir)/scripts/traz-shell-hook.zsh".to_string(),
-            };
-
-            let bash_str = match bash_path {
-                Some(p) => p.to_string_lossy().into_owned(),
-                None => "$(traz --print-share-dir)/scripts/traz-shell-hook.bash".to_string(),
-            };
-
-            Ok(format!(
-                "Shell Failure Tracker Integration\n\
-                 ───────────────────────────────\n\
-                 Add the following lines to your shell configuration files to enable the failure tracker:\n\n\
-                 # Add to ~/.zshrc:\n\
-                 source {}\n\n\
-                 # Add to ~/.bashrc:\n\
-                 source {}\n",
-                zsh_str, bash_str
-            ))
-        }
+        "shell" => Ok(shell_instructions()),
 
         "codex" | "openai-codex" => Ok("OpenAI Codex CLI Integration\n\
              ─────────────────────────────\n\
@@ -285,6 +251,18 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_setup_of_the_shell_has_a_line_for_each_one() {
+        let text = setup_instructions("shell").unwrap();
+        for shell in crate::shell::Shell::ALL {
+            let (name, file, line) = (shell.name(), shell.file(), shell.line());
+            let place = format!("  {name:<11} {file}\n              {line}\n");
+            assert!(text.contains(&place), "{place} in {text}");
+            assert!(line.contains(&format!("shell-hook {name}")), "{line}");
+        }
+        assert!(text.lines().all(|line| line.chars().count() <= 100));
+    }
 
     #[test]
     fn test_opencode_mcp_config() {
@@ -383,5 +361,6 @@ mod tests {
         assert!(prompt.contains("Traz — Developer Memory Layer"));
         assert!(prompt.contains("traz_recent"));
         assert!(prompt.contains("traz_add"));
+        assert!(prompt.contains("call `traz_active`"));
     }
 }

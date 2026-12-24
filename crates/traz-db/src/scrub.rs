@@ -13,6 +13,8 @@
 //!   checked, and only then takes the place of the old file, so an error leaves
 //!   it as it was.
 //!
+//! What the coding agents do has a file of its own: see [`crate::LiveStore::scrub`].
+//!
 //! A row without secrets is not changed, and one with secrets gets the text that
 //! traz showed all along.
 //!
@@ -467,17 +469,24 @@ async fn clean_database(conn: &Connection, exact: &ExactTexts) -> Result<Scrubbe
 async fn compact(conn: &Connection) -> Result<()> {
     let written = conn.execute("VACUUM", ()).await;
     // Worth it in any case: `secure_delete` has overwritten what changed today.
+    let emptied = empty_wal(conn).await;
+    written?;
+    emptied
+}
+
+/// Empty the `-wal` file beside the one of `conn`. It has the latest changes, and
+/// what was there before them.
+pub(crate) async fn empty_wal(conn: &Connection) -> Result<()> {
     let mut rows = conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await?;
     let blocked = match rows.next().await? {
         Some(row) => row.get::<i64>(0)? != 0,
         None => false,
     };
-    written?;
     anyhow::ensure!(!blocked, "another program is reading it");
     Ok(())
 }
 
-async fn set_pragma(conn: &Connection, pragma: &str) -> Result<()> {
+pub(crate) async fn set_pragma(conn: &Connection, pragma: &str) -> Result<()> {
     let mut rows = conn.query(&format!("PRAGMA {pragma}"), ()).await?;
     while rows.next().await?.is_some() {}
     Ok(())

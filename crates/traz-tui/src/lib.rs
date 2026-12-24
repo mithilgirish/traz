@@ -7,6 +7,8 @@ use crossterm::event::Event;
 use traz_core::{Note, TuiSettings};
 use traz_db::SavedNote;
 
+pub mod agents;
+mod agents_view;
 pub mod app;
 pub mod cuby;
 pub mod diff;
@@ -89,6 +91,14 @@ pub async fn run_notes(db_path: PathBuf) -> Result<()> {
     run_app(&mut app).await
 }
 
+/// Run the TUI on the page with the coding agents.
+pub async fn run_agents(db_path: PathBuf) -> Result<()> {
+    let mut app = load_app(&db_path).await?;
+    app.home = AppMode::Agents;
+    app.mode = AppMode::Agents;
+    run_app(&mut app).await
+}
+
 /// Run the TUI on the page with Cuby's room.
 pub async fn run_cuby(db_path: PathBuf) -> Result<()> {
     let mut app = load_app(&db_path).await?;
@@ -111,7 +121,10 @@ pub async fn edit_note(db_path: PathBuf, note: Option<Note>) -> Result<Option<Sa
 async fn load_app(db_path: &Path) -> Result<App> {
     let project = db_path.parent().unwrap_or(Path::new("."));
     let shared = TuiSettings::dir().unwrap_or_else(|| project.to_path_buf());
-    load_app_with(db_path, &shared).await
+    let mut app = load_app_with(db_path, &shared).await?;
+    // Not for the tests: the agents are those of the whole computer.
+    agents::meet(&mut app);
+    Ok(app)
 }
 
 /// The same, with the settings that are saved in the folder `shared`.
@@ -173,6 +186,7 @@ async fn event_loop(
         notes::autosave(app).await;
         cuby::watch(app).await;
         room::live(app).await;
+        agents::look(app).await;
 
         terminal.draw(|f| draw(f, app))?;
 

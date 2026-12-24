@@ -1,59 +1,77 @@
-//! Adding traz to the JSON file in which an AI tool lists its MCP servers,
-//! and leaving everything else in that file as it is.
+//! Adding traz to the JSON files in which an AI tool lists its MCP servers or
+//! its hooks, and leaving everything else in them as it is.
 
 use crate::setup::Outcome;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::path::Path;
 
-/// Set `config[section]["traz"]` in the JSON file at `path` to `ours`. What
-/// the user added to traz's entry stays, such as an `env` or the tools that an
-/// agent may use. A file that would lose its comments, or that is not valid
-/// JSON, is left alone, and the answer says what to add to it.
-pub(crate) fn put_entry(path: &Path, section: &str, ours: Value) -> Outcome {
+/// Do `change` to the JSON object in the file at `path`, which need not be there
+/// yet. A file that would lose its comments, or that is not valid JSON, is left
+/// alone, and the answer says to add `snippet` to it. So is one that `change`
+/// finds something wrong with.
+pub(crate) fn edit(
+    path: &Path,
+    snippet: &Value,
+    change: impl FnOnce(&mut Map<String, Value>) -> Result<(), String>,
+) -> Outcome {
     let text = match crate::git::read_existing(path) {
         Ok(text) => text,
         Err(e) => return Outcome::Failed(format!("{e:#}")),
     };
-    let snippet =
-        serde_json::to_string_pretty(&json!({ section: { "traz": &ours } })).unwrap_or_default();
-    let (mut config, is_plain) = match parse(&text) {
+    let file = path.display();
+    let by_hand = || {
+        let snippet = serde_json::to_string_pretty(snippet).unwrap_or_default();
+        format!("Add this to it:\n{snippet}")
+    };
+    let (before, is_plain) = match parse(&text) {
         Ok(parsed) => parsed,
         Err(e) => {
             return Outcome::Manual(format!(
-                "{} is not valid JSON ({e}), so traz did not change it. Add this to it:\n{snippet}",
-                path.display(),
+                "{file} is not valid JSON ({e}), so traz did not change it. {}",
+                by_hand()
             ));
         }
     };
+    let mut config = before.clone();
     let Some(root) = config.as_object_mut() else {
-        return Outcome::Manual(format!("{} does not hold a JSON object", path.display()));
+        return Outcome::Manual(format!("{file} does not hold a JSON object"));
     };
-    let servers = root.entry(section).or_insert_with(|| json!({}));
-    let Some(servers) = servers.as_object_mut() else {
+    if let Err(why) = change(root) {
+        return Outcome::Manual(format!("traz did not change {file}: {why}"));
+    }
+    if config == before {
+        return Outcome::Unchanged;
+    }
+    if !is_plain {
         return Outcome::Manual(format!(
-            "\"{section}\" in {} is not an object",
-            path.display()
+            "{file} has comments, so traz did not rewrite it. {}",
+            by_hand()
         ));
-    };
+    }
+    let text = serde_json::to_string_pretty(&config).unwrap_or_default() + "\n";
+    match crate::git::write_atomic(path, &text) {
+        Ok(()) => Outcome::Done,
+        Err(e) => Outcome::Failed(format!("{e:#}")),
+    }
+}
 
-    let entry = repaired(servers.get("traz"), &ours);
-    let is_off = entry.get("disabled") == Some(&Value::Bool(true));
-    let outcome = if servers.get("traz") == Some(&entry) {
-        Outcome::Unchanged
-    } else if !is_plain {
-        return Outcome::Manual(format!(
-            "{} has comments, so traz did not rewrite it. Add this to it:\n{snippet}",
-            path.display(),
-        ));
-    } else {
+/// Set `config[section]["traz"]` in the JSON file at `path` to `ours`, as
+/// [`edit`] does. What the user added to traz's entry stays, such as an `env` or
+/// the tools that an agent may use.
+pub(crate) fn put_entry(path: &Path, section: &str, ours: Value) -> Outcome {
+    let mut is_off = false;
+    let snippet = json!({ section: { "traz": &ours } });
+    let outcome = edit(path, &snippet, |root| {
+        let servers = root.entry(section).or_insert_with(|| json!({}));
+        let servers = servers
+            .as_object_mut()
+            .ok_or_else(|| format!("\"{section}\" is not an object"))?;
+        let entry = repaired(servers.get("traz"), &ours);
+        is_off = entry.get("disabled") == Some(&Value::Bool(true));
         servers.insert("traz".into(), entry);
-        let text = serde_json::to_string_pretty(&config).unwrap_or_default() + "\n";
-        match crate::git::write_atomic(path, &text) {
-            Ok(()) => Outcome::Done,
-            Err(e) => return Outcome::Failed(format!("{e:#}")),
-        }
-    };
-    if is_off {
+        Ok(())
+    });
+    if is_off && matches!(outcome, Outcome::Done | Outcome::Unchanged) {
         // Somebody chose that, so traz does not turn it on again.
         return Outcome::Manual(format!(
             "traz is switched off in {} (\"disabled\": true). Switch it on in the tool to use it.",

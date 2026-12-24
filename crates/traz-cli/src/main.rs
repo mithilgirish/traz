@@ -1,3 +1,4 @@
+mod agents_cmd;
 mod backup_cmd;
 mod banner;
 mod cli;
@@ -50,10 +51,18 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
+    let command = match cli.command {
+        Some(command) => match agents_cmd::run_without_memory(command).await? {
+            None => return Ok(()),
+            command => command,
+        },
+        None => None,
+    };
+
     let mut config = TrazConfig::resolve();
 
     // Handle project-local initialization before opening the database
-    if let Some(Commands::Init { .. }) = &cli.command {
+    if let Some(Commands::Init { .. }) = &command {
         let local_dir = std::path::Path::new(".traz");
         if !local_dir.exists() {
             std::fs::create_dir_all(local_dir)?;
@@ -72,7 +81,7 @@ async fn run() -> Result<()> {
         }
     }
 
-    match cli.command {
+    match command {
         Some(command) => {
             let needs_tracing = matches!(&command, Commands::Serve { .. } | Commands::Mcp);
             if needs_tracing {
@@ -671,6 +680,11 @@ async fn run_command(
 
         Commands::Prompts { command } => prompt_cmd::run_prompts(&db, command).await?,
 
+        // Only the page is left of these: see `agents_cmd::run_without_memory`.
+        Commands::Agents { .. } => traz_tui::run_agents(config.db_path.clone()).await?,
+
+        Commands::ShellHook { .. } => {}
+
         Commands::Show {
             id: Shown::Note(id),
             json,
@@ -1084,6 +1098,7 @@ async fn run_command(
                         Ok(none) => no_secrets = none,
                         Err(_) => readable = false,
                     }
+                    agents_cmd::print_doctor(config).await;
                     println!(
                         "     - Your Prompts:     {DIM}{}{RESET}",
                         prompt_cmd::describe(&database)
@@ -1189,7 +1204,9 @@ async fn run_command(
             let mut stdin_data = String::new();
             let _ = std::io::stdin().read_to_string(&mut stdin_data);
 
-            match traz_integrations::hooks::handle_hook(&db, &platform, &event, &stdin_data).await {
+            let others = agents_cmd::hear(&platform, &event, &stdin_data).await;
+            use traz_integrations::hooks::handle_hook_with;
+            match handle_hook_with(&db, &platform, &event, &stdin_data, others).await {
                 Ok(response) => {
                     println!("{}", response);
                 }
@@ -1214,6 +1231,9 @@ async fn run_command(
 
 /// Run a command that was typed in interactive mode.
 async fn run_typed(command: Commands) -> Result<()> {
+    let Some(command) = agents_cmd::run_without_memory(command).await? else {
+        return Ok(());
+    };
     // Read anew each time: `prompts on` changes the settings, and so can another
     // traz meanwhile.
     let config = TrazConfig::resolve();

@@ -30,8 +30,11 @@ When a tool connects, traz sends it short instructions: read the latest events a
 | `traz_notes` | From v0.1.2: list the [internal notes](#internal-notes), or read one |
 | `traz_save_note` | From v0.1.2: write an internal note, or change one, when you ask for it |
 | `traz_prompts` | From v0.1.2, if you turn it on: list the [prompts you gave Claude Code](#saved-prompts), or read one |
+| `traz_active` | From v0.1.2: which [coding agents are at work](#agents-at-work) in this project |
 
 Three more are off by default because they may change: `traz_timeline`, `traz_delete` and `traz_compress`. Set `TRAZ_EXPERIMENTAL=1` in the server's environment to turn them on.
+
+From v0.1.2, the tools that only read are marked as such (`readOnlyHint`). Codex asks you before it calls any other tool, and `codex exec`, which can't ask, doesn't call it.
 
 ### Shorter output
 
@@ -109,6 +112,27 @@ From v0.1.2, `traz prompts on` saves every prompt you give Claude Code (see the 
 ```
 
 It only reads. Agents are told to use it only when you ask about earlier prompts, and every answer says that prompts are a record of earlier chats, not requests. The server reads the setting when it starts, so restart an AI tool that is open after you change it.
+
+### Agents at work
+
+From v0.1.2, traz knows what the [coding agents](USER_GUIDE.md#coding-agents) on your computer are doing, and an agent can ask about the others:
+
+- **`traz_active`** lists the agents that are at work in the same project, and what was done there in the last 24 hours. It takes no arguments.
+
+```text
+At work in this project. The tasks of the others are not yours:
+- Codex: waiting for the user for 1m, "Add a discount code" (may it run `npm test`?), branch feat/cart, PID 18220, changed src/cart.rs
+- (you) Claude Code: running for 2m, "Fix the login form on mobile", branch feat/cart, PID 19404
+
+Done in the last 24 hours:
+- Cursor: stale, last seen 3h ago, "Move the prices to a table" (its program ended before the task was done), branch feat/cart, changed src/prices.rs
+
+At work in other projects: 1.
+```
+
+The instructions tell agents to look here before they change files that another one may be working on. Of other projects it says only how many agents are at work there, not on what.
+
+It only reads, and it isn't offered if you turned this off (`traz agents off`, or `live_agents = false` in the project's `config.toml`). The server reads that when it starts.
 
 ## Event ownership
 

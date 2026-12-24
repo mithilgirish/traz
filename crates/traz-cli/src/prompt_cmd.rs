@@ -382,8 +382,8 @@ mod tests {
         let never = |_: &str| -> bool { panic!("must not ask") };
         offer(&db, dir.path(), Confirmation::Ask(&never)).unwrap();
 
-        let traz = Path::new("traz");
-        traz_integrations::claude_settings::install_claude_hooks(dir.path(), traz).unwrap();
+        use traz_integrations::claude_settings::{Live, install_claude_hooks};
+        install_claude_hooks(dir.path(), Path::new("traz"), Live::No).unwrap();
         for silent in [Confirmation::Given, Confirmation::Unavailable] {
             offer(&db, dir.path(), silent).unwrap();
         }

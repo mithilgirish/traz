@@ -192,6 +192,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         AppMode::Detail(id) => draw_detail_view(f, app, id, &theme, main_area),
         AppMode::Diff(id) => draw_diff_view(f, app, id, &theme, main_area),
         AppMode::Notes => crate::notes_view::draw(f, app, &theme, main_area),
+        AppMode::Agents => crate::agents_view::draw(f, app, &theme, main_area),
         AppMode::Cuby => crate::room_view::draw(f, app, &theme, main_area),
         _ => crate::timeline::draw_list(f, app, &theme, main_area),
     }
@@ -224,6 +225,7 @@ pub(crate) fn page_below(app: &App) -> AppMode {
 fn page_name(page: &AppMode) -> &'static str {
     match page {
         AppMode::Notes => "Notes",
+        AppMode::Agents => "Agents",
         AppMode::Cuby => "Cuby",
         _ => "Timeline",
     }
@@ -247,11 +249,15 @@ fn draw_header(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         false => app.pages(),
     };
     let tab = |page: &AppMode, space: &str| {
-        let count = app.notes.open_count();
-        let name = match page {
+        let count = match page {
+            AppMode::Notes => app.notes.open_count(),
+            AppMode::Agents => app.agents.active_count(),
+            _ => 0,
+        };
+        let name = match page_name(page) {
             _ if app.notes.single => "Internal note".into(),
-            AppMode::Notes if count > 0 => format!("Notes {count}"),
-            page => page_name(page).into(),
+            name if count > 0 => format!("{name} {count}"),
+            name => name.into(),
         };
         let mut style = match *page == open {
             true => Style::default()
@@ -263,6 +269,9 @@ fn draw_header(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         if *page == AppMode::Notes && app.notes.any_fresh() {
             // An agent wrote one a moment ago.
             style = style.patch(good);
+        } else if *page == AppMode::Agents && app.agents.is_any_waiting() {
+            // An agent cannot go on without the user.
+            style = style.patch(good.fg(theme.yellow));
         }
         Span::styled(format!("{space}{name}{space}"), style)
     };
@@ -289,27 +298,28 @@ fn draw_header(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         .iter()
         .map(|form| 2 + columns(form))
         .collect();
-    // What is wrong matters more than the other pages.
-    let least = match (sentence.is_good, forms.last()) {
-        (false, Some(shortest)) => *shortest,
+    // What is wrong matters more than the other pages. The last form has only
+    // the command that helps.
+    let least = match (sentence.is_good, forms.get(1)) {
+        (false, Some(says_it)) => *says_it,
         _ => 0,
     };
-    let mut left = match width {
-        90.. => left(&pages, "  "),
-        _ if size(&left(&pages, " ")) + least <= width => left(&pages, " "),
-        _ => left(std::slice::from_ref(&open), " "),
-    };
+    let fits = |left: &Vec<Span>| size(left) + least <= width;
+    let mut left = Some(left(&pages, "  "))
+        .filter(|left| width >= 90 && fits(left))
+        .or_else(|| Some(left(&pages, " ")).filter(fits))
+        .unwrap_or_else(|| left(std::slice::from_ref(&open), " "));
 
     let is_room = open == AppMode::Cuby;
     let facts = match open {
-        AppMode::Notes => String::new(),
+        AppMode::Notes | AppMode::Agents => String::new(),
         AppMode::Cuby => crate::room::project_and_day(app),
         _ => event_count_label(app, app.total_count),
     };
     let facts = Some(format!("  {facts}")).filter(|facts| facts.len() > 2);
     // Where Tab is a key for something else, it is no hint.
     let turns = match app.mode {
-        AppMode::List => true,
+        AppMode::List | AppMode::Agents => true,
         AppMode::Notes => !app.notes.single && !crate::notes::is_typing(app),
         AppMode::Cuby => !crate::room::is_typing(app),
         _ => false,
@@ -813,7 +823,7 @@ const CONFIRM_MAX_WIDTH: u16 = 72;
 
 /// Word-wrap `text` to `width` columns, breaking words longer than a line.
 /// The popup wraps its own text so it can size itself to fit exactly.
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_text(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut rows = Vec::new();
     let mut row = String::new();
@@ -1245,6 +1255,35 @@ const NOTES_HELP_ALL: (&str, &[(&str, &str)]) = (
     ],
 );
 
+/// The keys of the page with the coding agents.
+const AGENTS_HELP: Keys = &[
+    (
+        "The selected agent",
+        &[
+            ("Enter", "Inspect it: its folder, files and more"),
+            ("d", "Take it off the list"),
+        ],
+    ),
+    (
+        "All agents",
+        &[
+            ("← →", "All, active or finished ones"),
+            ("p", "Only this project, or all of them"),
+            ("c", "Clear the finished and stale ones"),
+        ],
+    ),
+    (
+        "Other",
+        &[
+            ("n", "Internal notes"),
+            ("Tab", "The next page"),
+            ("s ,", "Settings"),
+            ("?", "Show or hide this list"),
+            ("q", "Quit"),
+        ],
+    ),
+];
+
 /// The keys of Cuby's room.
 const ROOM_HELP: Keys = &[
     (
@@ -1305,6 +1344,7 @@ const HELP: Keys = &[
         "Other",
         &[
             ("n", "Internal notes"),
+            ("a", "Coding agents"),
             ("Tab", "The next page"),
             ("s ,", "Settings"),
             ("?", "Show or hide this list"),
@@ -1323,6 +1363,7 @@ fn draw_help(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 
     let help = match (&app.mode, app.notes.view) {
         (AppMode::Cuby, _) => ROOM_HELP,
+        (AppMode::Agents, _) => AGENTS_HELP,
         (AppMode::Notes, NoteState::Deleted) => DELETED_NOTES_HELP,
         (AppMode::Notes, NoteState::Open | NoteState::Done) => NOTES_HELP,
         _ => HELP,
@@ -1364,7 +1405,7 @@ fn draw_help(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             Span::styled(format!("Cuby: {}", mood.meaning()), text),
         ]));
     }
-    if !matches!(app.mode, AppMode::Notes | AppMode::Cuby) {
+    if !matches!(app.mode, AppMode::Notes | AppMode::Agents | AppMode::Cuby) {
         lines.push(Line::raw(""));
         lines.extend(note.map(|l| Line::styled(format!(" {l}"), note_style)));
     }
@@ -1429,6 +1470,8 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             Focus::Read => ("  READ  ", theme.pink),
             Focus::Write => (" WRITE  ", theme.green),
         },
+        AppMode::Agents if app.agents.inspects => ("INSPECT ", theme.pink),
+        AppMode::Agents => (" AGENTS ", theme.blue),
         AppMode::Cuby => (cuby.as_str(), app.room.pet.color_on(theme.bg_dark)),
     };
 
@@ -1503,6 +1546,11 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 let at = app.notes.position().map_or(0, |i| i + 1);
                 format!("  [{at:02}/{count:02}]  ")
             }
+            (AppMode::Agents, _) => {
+                let count = app.agents.listed(app.agents.view).len();
+                let at = app.agents.position().map_or(0, |i| i + 1);
+                format!("  [{at:02}/{count:02}]  ")
+            }
             (AppMode::Cuby, _) => "  ".to_string(),
             // Where it is in the timeline says nothing there.
             (AppMode::Detail(_) | AppMode::Diff(_), _) if app.opened_from == AppMode::Cuby => {
@@ -1535,6 +1583,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
             AppMode::Search => "",
             AppMode::Settings => "j/k Navigate  •  Space Toggle  •  Esc Close",
             AppMode::Notes => notes_hints(app),
+            AppMode::Agents => crate::agents::hints(app),
             AppMode::Cuby => crate::room::hints(app),
         };
         let used: usize = left_spans.iter().map(|s| columns(&s.content)).sum();
@@ -1687,7 +1736,8 @@ mod tests {
 
         let (_dir, mut app) = app_with(&[("cli", "note", "x", None, 0)]).await;
         let (line, tab) = header(&mut app, 100);
-        assert!(line.contains("  Timeline    Notes    Cuby  "), "{line}");
+        let tabs = "  Timeline    Notes    Agents    Cuby  ";
+        assert!(line.contains(tabs), "{line}");
         assert!(
             line.contains("1 event") && line.ends_with("Tab Notes"),
             "{line}"
@@ -1701,11 +1751,15 @@ mod tests {
         press(&mut app, KeyCode::Tab).await;
         let (line, tab) = header(&mut app, 100);
         assert_eq!(tab, "Notes 1");
-        assert!(line.ends_with("Tab Cuby"), "{line}");
+        assert!(line.ends_with("Tab Agents"), "{line}");
         // Where Tab is a key of the editor, it is not offered as a way out.
         press(&mut app, KeyCode::Char('n')).await;
-        assert!(!header(&mut app, 100).0.contains("Tab Cuby"));
+        assert!(!header(&mut app, 100).0.contains("Tab Agents"));
         press(&mut app, KeyCode::Esc).await;
+        press(&mut app, KeyCode::Tab).await;
+        let (line, tab) = header(&mut app, 100);
+        assert_eq!(tab, "Agents");
+        assert!(line.ends_with("Tab Cuby"), "{line}");
 
         // Cuby's page has the project and its day on the right.
         press(&mut app, KeyCode::Tab).await;
@@ -1721,7 +1775,8 @@ mod tests {
 
         // In a small window the space goes first, and then the other pages.
         let (line, _) = header(&mut app, 60);
-        assert!(line.contains(" Timeline  Notes 1  Cuby "), "{line}");
+        let tabs = " Timeline  Notes 1  Agents  Cuby ";
+        assert!(line.contains(tabs), "{line}");
         let (line, tab) = header(&mut app, 36);
         assert_eq!(tab, "Cuby");
         assert!(!line.contains("Notes"), "{line}");
@@ -1729,12 +1784,12 @@ mod tests {
         press(&mut app, KeyCode::Tab).await;
         assert_eq!(header(&mut app, 36).1, "Timeline");
 
-        // Without Cuby there are two.
+        // Without Cuby there are three.
         app.settings.cuby = false;
-        press(&mut app, KeyCode::Tab).await;
+        press(&mut app, KeyCode::BackTab).await;
         let (line, tab) = header(&mut app, 100);
         assert!(!line.contains("Cuby") && line.ends_with("Tab Timeline"));
-        assert_eq!(tab, "Notes 1");
+        assert_eq!(tab, "Agents");
     }
 
     /// Cuby's eyes and the colour of the logo.
@@ -1807,21 +1862,29 @@ mod tests {
 
         app.new_arrivals = Some(News::new(&[&app.events[0]]));
         let id = app.events[0].id.unwrap();
-        let wide = header(&mut app, 104);
+        let wide = header(&mut app, 116);
         assert!(wide.contains(&format!("5 events  “Got it! Claude Code saved #{id}.”")));
         assert!(wide.ends_with("Tab Notes"), "{wide}");
         // In a narrow window, the number of events stays.
-        let narrow = header(&mut app, 76);
+        let narrow = header(&mut app, 80);
         assert!(narrow.ends_with(&format!("5 events  “Claude Code saved #{id}.”")));
 
         app.watch.stopped = Some(Stopped::Commits);
-        let wide = header(&mut app, 104);
+        let wide = header(&mut app, 116);
         assert!(wide.contains("5 events  “I can't see your commits. Run traz init”"));
-        // What is wrong is said in full before anything else.
+        // What is wrong is said before anything else, and the other tabs go.
         let narrow = header(&mut app, 80);
-        assert!(narrow.ends_with("“I can't see your commits. Run traz init”"));
+        let says = "5 events  “I can't see your commits. Run traz init”";
+        assert!(narrow.ends_with(says), "{narrow}");
+        assert!(narrow.contains(" Timeline ") && !narrow.contains(" Notes "));
+        let less_narrow = header(&mut app, 86);
+        assert!(less_narrow.ends_with("“I can't see commits. Run traz init”"));
+        assert!(less_narrow.contains(" Cuby "), "{less_narrow}");
+        for width in 67..120 {
+            assert!(header(&mut app, width).contains("“I can't see "), "{width}");
+        }
         crate::notes::open(&mut app).await;
-        assert!(header(&mut app, 80).ends_with("Run traz init”"));
+        assert!(header(&mut app, 80).contains("  “I can't see your commits. Run traz init”"));
         app.mode = AppMode::List;
 
         let complaints = [

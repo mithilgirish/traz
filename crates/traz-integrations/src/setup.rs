@@ -1,16 +1,21 @@
 //! One-step setup for AI coding tools: find the ones installed, connect
 //! each to traz's MCP server, add the project rules that tell its agent to
-//! use traz, and (for Claude Code) install the hooks that record its work.
+//! use traz, and install the hooks that say what it is doing (and for Claude
+//! Code those that record its work).
 //!
 //! Every step is idempotent: running it again repairs what is missing or out
 //! of date (for example after traz moved) and leaves the rest alone.
 
+use crate::claude_settings::{Live, version_in};
 use crate::settings_file::{is_plain_json, put_entry, traz_entry};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use traz_core::TrazConfig;
 
 /// An AI coding tool traz can set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +153,8 @@ pub struct Env {
     pub find_command: fn(&str) -> Option<PathBuf>,
     /// Reads an environment variable that names a folder.
     pub folder_variable: fn(&str) -> Option<PathBuf>,
+    /// Whether the tools should say what they are doing (`traz agents`).
+    pub wants_live: bool,
 }
 
 /// Where Warp keeps its data on macOS, Windows and Linux. (`warp-cli` on the
@@ -166,6 +173,7 @@ impl Env {
         Ok(Self {
             home: home_dir().context("Could not find your home directory")?,
             folder: std::env::current_dir().unwrap_or_else(|_| project.clone()),
+            wants_live: TrazConfig::of_folder(&project).live_store().is_some(),
             project,
             traz_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("traz")),
             find_command: find_on_path,
@@ -195,13 +203,18 @@ impl Env {
         (self.find_command)(command).is_some()
     }
 
+    /// The settings folder of Codex.
+    pub(crate) fn codex_folder(&self) -> PathBuf {
+        (self.folder_variable)("CODEX_HOME").unwrap_or_else(|| self.home.join(".codex"))
+    }
+
     /// The settings folder of GitHub Copilot.
-    fn copilot_folder(&self) -> PathBuf {
+    pub(crate) fn copilot_folder(&self) -> PathBuf {
         (self.folder_variable)("COPILOT_HOME").unwrap_or_else(|| self.home.join(".copilot"))
     }
 
     /// The settings folder of Kiro.
-    fn kiro_folder(&self) -> PathBuf {
+    pub(crate) fn kiro_folder(&self) -> PathBuf {
         (self.folder_variable)("KIRO_HOME").unwrap_or_else(|| self.home.join(".kiro"))
     }
 
@@ -211,7 +224,7 @@ impl Env {
         let home = &self.home;
         match tool {
             Tool::ClaudeCode => self.has("claude") || home.join(".claude").is_dir(),
-            Tool::Codex => self.has("codex") || home.join(".codex").is_dir(),
+            Tool::Codex => self.has("codex") || self.codex_folder().is_dir(),
             Tool::Cursor => self.has("cursor") || home.join(".cursor").is_dir(),
             Tool::Antigravity => {
                 let gemini = home.join(".gemini");
@@ -241,7 +254,7 @@ impl Env {
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
@@ -330,7 +343,7 @@ fn combine(a: Outcome, b: Outcome) -> Outcome {
     }
 }
 
-fn opencode_dir(home: &Path) -> PathBuf {
+pub(crate) fn opencode_dir(home: &Path) -> PathBuf {
     home.join(".config").join("opencode")
 }
 
@@ -365,28 +378,37 @@ fn run(program: &Path, args: &[&str], dir: &Path) -> (bool, String) {
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 /// Run `program args`, and stop it if it does not come to an end: an old or
-/// half installed tool can wait for a login that nobody sees.
-fn run_for_a_while(program: &Path, args: &[&str], dir: &Path) {
+/// half installed tool can wait for a login that nobody sees. Returns what it
+/// printed, which must be short, or `None` if it was stopped.
+fn run_for_a_while(program: &Path, args: &[&str], dir: &Path) -> Option<String> {
     let mut command = Command::new(program);
     command
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let Ok(mut child) = command.spawn() else {
-        return;
-    };
+    let mut child = command.spawn().ok()?;
+    let mut output = child.stdout.take()?;
+    // Read meanwhile, or a program with more to say would wait for it.
+    let (say, said) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = output.read_to_end(&mut bytes);
+        let _ = say.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
     let start = Instant::now();
     while matches!(child.try_wait(), Ok(None)) {
         if start.elapsed() > PATIENCE {
             stop_with_its_children(&mut child);
-            return;
+            return None;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    // Something that it has started can still have the output open.
+    said.recv_timeout(Duration::from_secs(1)).ok()
 }
 
 /// Stop a program and what it has started. A command that npm installed is only
@@ -680,8 +702,23 @@ fn rules(env: &Env, tool: Tool, file: &str) -> Outcome {
     }
 }
 
-/// Set up `tool`: connect it to traz's MCP server, add the project rules,
-/// and for Claude Code install the hooks that record its work.
+/// Which hooks Claude Code gets besides those that record its work.
+fn live_hooks_of_claude(env: &Env) -> Live {
+    if !env.wants_live {
+        return Live::No;
+    }
+    let program = (env.find_command)("claude");
+    let version = program.and_then(|claude| run_for_a_while(&claude, &["--version"], &env.home));
+    Live::For(version.as_deref().and_then(version_in))
+}
+
+/// Codex runs no hook that its user has not seen.
+const CODEX_HINT: &str = "Codex asks before it runs new hooks: type /hooks in Codex and trust \
+     traz's. Until then it skips them.";
+
+/// Set up `tool`: connect it to traz's MCP server, install the hooks that say
+/// what it is doing (and for Claude Code those that record its work), and add
+/// the project rules.
 pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
     let mut steps = Vec::new();
     let bin = env.traz_bin.display().to_string();
@@ -753,16 +790,27 @@ pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
     });
 
     if tool == Tool::ClaudeCode {
-        let before = crate::claude_settings::installed_claude_hooks(&env.project);
-        let outcome =
-            match crate::claude_settings::install_claude_hooks(&env.project, &env.traz_bin) {
-                Ok(_) if before.iter().all(|(_, on)| *on) && hooks_point_at(env) => {
-                    Outcome::Unchanged
-                }
-                Ok(_) => Outcome::Done,
-                Err(e) => Outcome::Failed(format!("{e:#}")),
-            };
+        use crate::claude_settings::{
+            install_claude_hooks, installed_claude_hooks, installed_live_hooks,
+        };
+        let live = live_hooks_of_claude(env);
+        let mut before = installed_claude_hooks(&env.project);
+        before.extend(installed_live_hooks(&env.project, live));
+        let was_complete = before.iter().all(|(_, on)| *on) && hooks_point_at(env);
+        let outcome = match install_claude_hooks(&env.project, &env.traz_bin, live) {
+            Ok(_) if was_complete => Outcome::Unchanged,
+            Ok(_) => Outcome::Done,
+            Err(e) => Outcome::Failed(format!("{e:#}")),
+        };
         steps.push(Step::new("work recording hooks", outcome));
+    } else if env.wants_live
+        && let Some(outcome) = crate::live_hooks::install(env, tool)
+    {
+        let is_new = outcome == Outcome::Done;
+        steps.push(Step {
+            hint: (tool == Tool::Codex && is_new).then_some(CODEX_HINT),
+            ..Step::new("live status hooks", outcome)
+        });
     }
 
     let file = rules_file_in(&env.project, tool);
@@ -858,6 +906,7 @@ mod tests {
             traz_bin: PathBuf::from("/opt/traz/bin/traz"),
             find_command: no_commands,
             folder_variable: no_variables,
+            wants_live: false,
         };
         Fixture { root, env }
     }
@@ -1083,17 +1132,17 @@ mod tests {
         let late = f.root.join("late.txt");
         let (windows, unix) = (
             format!(
-                "cmd /d /c \"ping -n 4 127.0.0.1 >nul & echo late >{}\"",
+                "cmd /d /c \"ping -n 7 127.0.0.1 >nul & echo late >{}\"",
                 late.display()
             ),
-            format!("sh -c 'sleep 3; echo late >\"{}\"'; true", late.display()),
+            format!("sh -c 'sleep 6; echo late >\"{}\"'; true", late.display()),
         );
         f.install("copilot", &windows, &unix);
         let start = Instant::now();
         assert_eq!(setup(&f.env, Tool::Copilot)[0].outcome, Outcome::Done);
         assert!(start.elapsed() >= PATIENCE, "it was not even started");
         assert!(
-            start.elapsed() < Duration::from_millis(2500),
+            start.elapsed() < Duration::from_millis(5500),
             "waited for it"
         );
         let path = f.env.home.join(".copilot/mcp-config.json");
@@ -1101,7 +1150,7 @@ mod tests {
             servers_in(&path),
             json!({ "traz": entry_of(Tool::Copilot) })
         );
-        std::thread::sleep(Duration::from_millis(4500).saturating_sub(start.elapsed()));
+        std::thread::sleep(Duration::from_millis(7500).saturating_sub(start.elapsed()));
         assert!(!late.exists(), "what it had started went on");
     }
 

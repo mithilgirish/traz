@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use traz_db::RewindScope;
 
 use crate::app::{App, AppMode, CompressDialog, ConfirmAction, MAX_COMPRESS_NOTE, SETTINGS};
-use crate::{notes, room};
+use crate::{agents, notes, room};
 
 /// The character that `key` types, if it types one. With Ctrl or Alt a key is
 /// a shortcut, but with both it is text: that is how Windows reports AltGr,
@@ -435,7 +435,7 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
     }
     if key.code == KeyCode::Char('?')
         && match app.mode {
-            AppMode::List | AppMode::Detail(_) | AppMode::Diff(_) => true,
+            AppMode::List | AppMode::Detail(_) | AppMode::Diff(_) | AppMode::Agents => true,
             AppMode::Notes => !notes::is_typing(app),
             AppMode::Cuby => !room::is_typing(app),
             _ => false,
@@ -454,6 +454,7 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
             }
             KeyCode::Esc => return Ok(app.leave_page()),
             KeyCode::Char('n') => notes::open(app).await,
+            KeyCode::Char('a') => agents::open(app).await,
             KeyCode::Tab => app.turn_page(1).await,
             KeyCode::BackTab => app.turn_page(-1).await,
             KeyCode::Up | KeyCode::Char('k') => {
@@ -660,6 +661,7 @@ pub async fn handle_input(app: &mut App, key: KeyEvent) -> anyhow::Result<bool> 
             _ => {}
         },
         AppMode::Notes => return notes::handle_key(app, key).await,
+        AppMode::Agents => return agents::handle_key(app, key).await,
         AppMode::Cuby => return room::handle_key(app, key).await,
     }
 

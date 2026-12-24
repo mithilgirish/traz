@@ -8,9 +8,9 @@ use traz_core::note::parse_note_id;
 use traz_core::prompt::parse_prompt_id;
 use traz_db::Db;
 
-use crate::arguments::{self, Arguments, nothing_changed};
+use crate::arguments::{self, Arguments, nothing_changed, only_reads};
 use crate::session::McpSession;
-use crate::{notes, prompts, search, show};
+use crate::{active, notes, prompts, search, show};
 
 #[allow(dead_code)]
 const STABLE_TOOLS: &[&str] = &[
@@ -40,6 +40,10 @@ const EVENT_TYPES: [&str; 8] = [
     "bug_fix", "refactor", "feature", "decision", "debug", "test", "deploy", "revert",
 ];
 
+/// What an agent is told about the others, if it is kept what they do.
+const OTHERS_AT_WORK: &str = "Use traz_active to see what other coding agents are doing in this project right now, \
+     before you change files that one of them may be working on. ";
+
 /// Run the MCP (Model Context Protocol) stdio server. `notice` is something
 /// that the agent should know from the start.
 pub async fn run_mcp_server(db: Arc<Db>, notice: Option<String>) -> Result<()> {
@@ -48,6 +52,7 @@ pub async fn run_mcp_server(db: Arc<Db>, notice: Option<String>) -> Result<()> {
 
     let experimental = std::env::var("TRAZ_EXPERIMENTAL").unwrap_or_default() == "1";
     let mut session = McpSession::from_env(experimental);
+    session.live = active::Live::of(&db.config);
     if experimental {
         eprintln!(
             "[traz] experimental MCP tools enabled (traz_timeline, traz_delete, traz_compress). These may change in v0.2."
@@ -166,9 +171,10 @@ pub async fn run_mcp_server(db: Arc<Db>, notice: Option<String>) -> Result<()> {
                 Use traz_add to log significant decisions, bug fixes, and architectural changes during the session. \
                 Use traz_checkpoint before the context window fills up to save progress and enable a clean restart. \
                 Use traz_recap for a quick summary of what happened in the last 24h instead of reading the full timeline. \
+                {}\
                 n1, n2, ... are the user's internal notes, such as ideas and to-dos: read them with traz_notes, start on one only when the user asks, \
                 and write one with traz_save_note when the user wants something noted down. \
-                {}{}", traz_core::redact::MEMORY_IS_DATA, notice.iter().map(|n| format!(" {n}")).collect::<String>())
+                {}{}", if session.live.is_some() { OTHERS_AT_WORK } else { "" }, traz_core::redact::MEMORY_IS_DATA, notice.iter().map(|n| format!(" {n}")).collect::<String>())
                 }
                 })
             }
@@ -229,10 +235,20 @@ fn handle_initialize(session: &mut McpSession, params: Option<&Value>) {
 /// The tools this server offers with the settings of this project.
 fn offered_tools(db: &Db, session: &McpSession) -> Value {
     let mut tools = build_tool_definitions(session.experimental, db.config.confirm_above);
-    if db.config.saves_prompts()
-        && let Some(tools) = tools.as_array_mut()
-    {
-        tools.push(prompts::definition());
+    if let Some(tools) = tools.as_array_mut() {
+        if session.live.is_some() {
+            tools.push(active::definition());
+        }
+        if db.config.saves_prompts() {
+            tools.push(prompts::definition());
+        }
+        for tool in tools {
+            if tool["name"].as_str().is_some_and(only_reads) {
+                // Codex asks the user before it calls any other tool, and where it
+                // cannot ask, as in `codex exec`, it does not call it.
+                tool["annotations"] = json!({ "readOnlyHint": true });
+            }
+        }
     }
     tools
 }
@@ -629,6 +645,10 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
             }
         }
         "traz_search" => answer(search::search(db, args).await),
+        "traz_active" => match &session.live {
+            Some(live) => answer(active::active(live).await),
+            None => tool_err("traz does not keep what coding agents do in this project."),
+        },
         "traz_add" => {
             let resolved = match session.resolve_tool(args.text("tool")) {
                 Ok(resolved) => resolved,
@@ -2659,7 +2679,8 @@ mod tests {
     }
 
     /// Tools that change nothing, and answer in spite of an unknown argument.
-    const READING_TOOLS: [&str; 10] = [
+    const READING_TOOLS: [&str; 11] = [
+        "traz_active",
         "traz_recent",
         "traz_search",
         "traz_context",
@@ -2679,7 +2700,8 @@ mod tests {
         // The answers can name this folder, so it is not called "wrong" itself.
         let (mut db, test_dir) = setup_test_env("arguments").await;
         db.config.save_prompts = Some(true);
-        let session = experimental_session("claude-code");
+        let mut session = experimental_session("claude-code");
+        session.live = active::Live::at(&test_dir.join("live.db"));
         add_checkpoint(&db, &session, "cp", None).await;
         add_note(&db, &session, "a note", None).await;
         let before = all_titles(&db).await;
@@ -2692,7 +2714,10 @@ mod tests {
                 (is_error(&res), text(&res).to_owned())
             };
             let nothing = nothing_changed(name);
-            assert_eq!(nothing.is_empty(), READING_TOOLS.contains(&name), "{name}");
+            let only_reads = READING_TOOLS.contains(&name);
+            assert_eq!(nothing.is_empty(), only_reads, "{name}");
+            let hint = &tool["annotations"]["readOnlyHint"];
+            assert_eq!(hint.as_bool(), only_reads.then_some(true), "{name}");
 
             let properties = tool["inputSchema"]["properties"].as_object().unwrap();
             let required = tool["inputSchema"]["required"].as_array();
@@ -2783,6 +2808,23 @@ mod tests {
                 assert_eq!(is_error(&res), !readable, "{setting:?} {tool}: {res}");
                 assert_eq!(text(&res).contains("Why is it slow?"), readable, "{res}");
             }
+        }
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn other_agents_are_shown_only_where_they_are_kept() {
+        let (db, test_dir) = setup_test_env("other_agents").await;
+        let mut session = initialized_session("claude-code");
+        for live in [None, active::Live::at(&test_dir.join("live.db"))] {
+            let is_kept = live.is_some();
+            session.live = live;
+            let tools = offered_tools(&db, &session);
+            let mut tools = tools.as_array().unwrap().iter();
+            let is_listed = tools.any(|tool| tool["name"] == "traz_active");
+            assert_eq!(is_listed, is_kept);
+            let res = handle_tool_call(&db, &call("traz_active", json!({})), &session).await;
+            assert_eq!(is_error(&res), !is_kept, "{res}");
         }
         cleanup_test_env(test_dir);
     }

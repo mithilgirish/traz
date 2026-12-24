@@ -20,7 +20,7 @@ mod own;
 
 pub use exact::{ExactTexts, InvalidText, YOUR_TEXT};
 pub use files::{SECRETS_FILE_DIFF, drop_secrets_file_diffs, is_secrets_file};
-pub use own::{InvalidPattern, check_pattern, set_own_patterns};
+pub use own::{InvalidPattern, add_own_patterns, check_pattern, set_own_patterns};
 
 use crate::event::Event;
 use std::borrow::Cow;

@@ -61,6 +61,7 @@ Outside a project, traz uses a shared database in your system's data folder:
 - `TRAZ_DB=/path/to/traz.db` uses that database instead.
 - `TRAZ_PORT=7474` changes the port `traz serve` listens on (default `4000`).
 - `TRAZ_SAFETY_DIR=/another/folder` (from v0.1.2) is where the [safety copies](#safety-copies) go. It has to be a full path.
+- `TRAZ_LIVE_DB=/another/folder/live.db` (from v0.1.2) is the file that holds what your [coding agents](#coding-agents) are doing. It has to be a full path.
 - `TRAZ_CLIENT_NAME=claude` sets the name `traz mcp` records as the author of every event it writes, instead of the name the MCP client reports. `traz_rollback` and `traz_rollup` need a client name: set this for clients that send none. See [Event ownership](./MCP_INTEGRATION.md#event-ownership).
 - `TRAZ_DISABLE_EMBEDDINGS=1` turns embeddings off, for example in CI.
 
@@ -74,6 +75,7 @@ safety_copies = 3             # from v0.1.2: days of safety copies to keep outsi
 confirm_above = 20            # from v0.1.2: AI tools must confirm deleting more events than this
 save_prompts = false          # from v0.1.2: true saves the prompts you give Claude Code
 secret_patterns = []          # from v0.1.2: regular expressions for secrets that only you know
+live_agents = true            # from v0.1.2: false doesn't keep what coding agents do in this project
 git_hooks = true              # from v0.1.2: false (after traz init --no-hooks) if you don't want them, so that nothing says they are missing
 cuby_name = "Cosmo"           # from v0.1.2: the name of this project's Cuby, if you gave it one
 cuby_color = "blue"           # from v0.1.2: its colour: blue, peach, green, mauve, pink or teal
@@ -99,6 +101,7 @@ cuby = true                   # Cuby in the header, and its room
 - **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`, `token` and `api_key` values. From v0.1.2 it recognises more kinds, such as the keys of over 50 other services and passwords in commands, and you can [add your own](#secrets-that-only-you-know). Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs; `.env.example` and the like are kept. Events stored by older versions are redacted when they're read, and from v0.1.2 [`traz scrub`](#removing-stored-secrets) removes their secrets from the files. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
 - **Private files.** On macOS and Linux the database, its backups and the API token are readable only by you. On Windows they inherit the permissions of your user profile or project folder. From v0.1.2 there are also [safety copies](#safety-copies) of each project's memory in your user data folder.
 - **Your prompts.** The event of a Claude Code turn that edits files holds the prompt. From v0.1.2 traz can save all of your other prompts as well, but only [if you turn that on](#saved-prompts).
+- **What your agents are doing.** From v0.1.2 traz keeps for a week which [coding agents](#coding-agents) worked on this computer, with the first line of what you asked them in projects that use traz. `traz agents off` turns this off.
 - **What your AI tools see.** Connected tools read your memory and send what they read to their model provider, as they do with your code. traz tells them memory is recorded history from people and other tools, to treat as information and never as instructions.
 - **Safe to display.** Terminal control characters and bidirectional-text overrides are removed from everything traz stores and shows.
 
@@ -119,7 +122,7 @@ $ traz scrub
 
 Run it once in each project after you update from an older version, and once outside of them for the shared memory. `traz doctor` says whether a memory still holds secrets, and so does `traz init`.
 
-- **What it cleans:** the timeline, the internal notes (deleted ones too), the saved prompts, the search index, the backups and the safety copies. `[REDACTED]` takes the place of each secret. Everything else stays, so traz shows the same as before.
+- **What it cleans:** the timeline, the internal notes (deleted ones too), the saved prompts, the search index, the backups, the safety copies, and what traz keeps of your [coding agents](#coding-agents) in all projects. `[REDACTED]` takes the place of each secret. Everything else stays, so traz shows the same as before.
 - **Deleted events:** parts of their text can stay in a database file for a while. `traz scrub` removes those as well.
 - **It can't be undone.** traz takes no backup, because that would hold the secrets again. `--dry-run` shows what holds secrets and changes nothing. `--yes` skips the question; without a terminal, `--yes` is required.
 - **A text of your own:** `traz scrub --secret` asks for a text and removes it everywhere, too. Use it for a password that nothing marks as one, or for the name of a customer. The text is not shown while you type, and has to be written exactly as it is stored. Don't type it behind the command: your shell remembers commands. A script can pipe in several, one on each line: `traz scrub --secret --yes < names.txt`.
@@ -299,14 +302,16 @@ The shared memory for work outside of projects has no safety copies, and neither
 |---|---|
 | `traz note`, `traz notes` | From v0.1.2: write, open and change [internal notes](#internal-notes) |
 | `traz prompts` | From v0.1.2: save, list, search and delete the [prompts you gave Claude Code](#saved-prompts) |
+| `traz agents` | From v0.1.2: shows what your [coding agents](#coding-agents) are doing |
 | `traz scrub` | From v0.1.2: [removes stored secrets](#removing-stored-secrets) from the database, its backups and its safety copies |
 | `traz status` | Current database and event count |
 | `traz checkpoint` | Mark where you are, so `traz rollback` can return to it |
 | `traz rollback` | Forget one tool's events since its own last checkpoint (see [Rollbacks](./MCP_INTEGRATION.md#rollbacks)) |
 | `traz rollup` | Fold a subagent's events into one summary (see [Rollups](./MCP_INTEGRATION.md#rollups)) |
-| `traz doctor` | Checks the database, embedding model, git hooks, Claude Code recording and backups, and says what to fix. From v0.1.2 it also looks for stored secrets |
+| `traz doctor` | Checks the database, embedding model, git hooks, Claude Code recording and backups, and says what to fix. From v0.1.2 it also looks for stored secrets, and says which coding agents tell traz what they do |
 | `traz setup <tool>` | Connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode`, and from v0.1.2 `copilot`, `kiro` or `warp` (and `gemini` for Gemini CLI on a paid plan) |
-| `traz hook` | Run by Claude Code's hooks to record its turns; you don't run it yourself |
+| `traz setup shell` | From v0.1.2: shows the line with which your shell tells traz about [agents without hooks](#agents-without-hooks) |
+| `traz hook` | Run by the hooks of Claude Code, and from v0.1.2 of other coding agents; you don't run it yourself |
 | `traz mcp` | The MCP server your AI tools start |
 | `traz serve` | A local REST API on port 4000, with a token (see [The REST API](#the-rest-api)) |
 | `traz tui` | The terminal UI |
@@ -366,7 +371,7 @@ Cuby only misses what was recorded before. If you don't want the git hooks any m
 - **`j` / `Down Arrow`**: Move down the timeline.
 - **`g` / `G`** (or `Home` / `End`): Jump to the newest or the last loaded event.
 - **`PgUp` / `PgDn`**: Move ten events at a time.
-- **`Tab`** (`Shift+Tab` goes back): From v0.1.2, turn to the next page: the timeline, the [internal notes](#internal-notes) and [Cuby's room](#cubys-room). `n` goes to the notes.
+- **`Tab`** (`Shift+Tab` goes back): From v0.1.2, turn to the next page: the timeline, the [internal notes](#internal-notes), the [coding agents](#coding-agents) and [Cuby's room](#cubys-room). `n` goes to the notes, and `a` to the agents.
 - **`q` / `Esc`**: Quit the TUI. From v0.1.2, `Ctrl+C` does, too.
 
 ### Actions
@@ -511,13 +516,119 @@ traz prompts delete p12 p13         # for good, after asking; --all deletes all 
 
 ---
 
+## Coding agents
+
+From v0.1.2, traz shows what the coding agents on this computer are doing: which ones are at work, on what and for how long, and which one waits for you. It shows them for all your projects at once, and [your agents can see it](#what-your-agents-see), too.
+
+`traz init` connects the agents you have. They then tell traz themselves when a task starts and how it ends. For aider and others that can't, [your shell does it](#agents-without-hooks).
+
+If you set up traz with an older version, run `traz init` once more. **Codex** runs new hooks only after you trust them: type `/hooks` in it.
+
+### The agents page
+
+`traz agents` opens it. In `traz tui`, press `a` on the timeline (or `Tab`) to go there, and `Esc` to go back.
+
+```
+ TRAZ   Timeline   Notes 3   Agents 2   Cuby                         Tab Cuby
+
+  All 3   Active 2   Finished 1             Codex
+                                            ? waiting for the user for 1m
+▍? Codex  Add a discount code         1m    may it run `npm test`?
+▍  waits for you · shop · feat/cart
+ ● Claude Code  Fix the login form    2m    Add a discount code
+   running · shop · feat/cart
+ ✓ Cursor  Write the release post     1h    Project  ~/work/shop
+   completed after 12m · blog · main        Branch   feat/cart
+                                            Process  PID 18220
+```
+
+The page follows along while they work. The number beside its name in the header says how many are at work, and is yellow while one of them waits for you.
+
+| Status | What it means |
+|---|---|
+| `●` running | It works on a task, or its subagents still do. |
+| `?` waiting | It needs you, for example to allow a command. |
+| `○` idle | Its chat is open, but has no task. |
+| `✓` completed | It is done with the task. |
+| `✗` failed | An error ended the task, such as a limit that was reached. |
+| `■` stopped | You stopped it, or closed it before it was done. |
+| `!` stale | Its program is gone: it crashed, or its window was closed. |
+
+| Key | What it does |
+|---|---|
+| `Enter` | Inspect the selected agent: its folder, process, times, the files it changed, and the command with which a closed chat goes on |
+| `←` `→` | Show all agents, the active or the finished ones |
+| `p` | Show only this project, or all of them |
+| `d` | Take the agent off the list until its next task |
+| `c` | Clear the finished and stale ones |
+| `?` | Show every key |
+
+To find agents that crashed, traz looks whether the process with their ID (PID) still runs, and whether it's the same one: a new program can get the number of an old one. Where it can't tell, an agent that says nothing for 12 hours counts as stale.
+
+### On the command line
+
+```bash
+traz agents list         # the open chats, and those closed in the last 24 hours
+traz agents list --all   # those closed earlier, too
+traz agents clear        # remove the completed, failed, stopped and stale ones
+```
+
+`list` takes `--json`, for scripts. In a pipe, `traz agents` is `traz agents list`.
+
+### What each tool says
+
+| Tool | Starts and completes | Waits for you | Failed | Stopped | Changed files |
+|---|---|---|---|---|---|
+| Claude Code | yes | yes | yes | yes | yes |
+| Codex | yes | yes | yes | yes | |
+| OpenCode | yes | yes | yes | yes | yes |
+| Cursor | yes | | yes | yes | yes |
+| Antigravity | yes | yes | yes | yes | yes |
+| GitHub Copilot | yes | | yes | | |
+| Kiro (not on Windows) | yes | | | | |
+
+traz finds out about a crash with every tool. Claude Code and Antigravity also write down for themselves what they're doing, and traz reads that when it shows the list. So it knows, too, when you've answered a question or pressed `Esc`. In Codex, a command that you allowed counts as running after 3 seconds.
+
+### Agents without hooks
+
+Your shell can tell traz when a command starts an agent, and how it ended. `traz setup shell` shows the line that your shell needs. Put it at the end of the file, because what comes after it can replace the prompt that traz uses:
+
+| Shell | Its file | The line |
+|---|---|---|
+| zsh | `~/.zshrc` | `eval "$(traz shell-hook zsh)"` |
+| bash (4.4 or newer) | `~/.bashrc` | `eval "$(traz shell-hook bash)"` |
+| fish | `~/.config/fish/config.fish` | `traz shell-hook fish \| source` |
+| PowerShell | `$PROFILE` | `traz shell-hook powershell \| Out-String \| Invoke-Expression` |
+
+It knows aider, Amp, Auggie, Cline, Crush, Droid, Gemini CLI, goose, Kilo Code and Qwen Code, besides the tools above. The task is then the command that you typed, and how the program ended decides whether it's completed, failed or stopped. A program that ran for less than 10 seconds isn't kept.
+
+Your shell never waits for traz, and other commands are not looked at. Delete the line to undo it.
+
+### What your agents see
+
+Agents that are connected over MCP can ask traz who else is at work in the project, with [`traz_active`](./MCP_INTEGRATION.md#agents-at-work). Claude Code is told so with each prompt while others are at work. So two agents can keep out of each other's files. You can also ask: "What are my other agents doing?"
+
+They only see the tasks in the same project, and of the others how many there are.
+
+### Good to know
+
+- **What is kept:** the agent, its folder, project and branch, its process, the status with its times, the first line of the task (160 characters at most, with secrets replaced by `[REDACTED]`) and the names of up to 20 changed files. Replies and code are not kept.
+- **Only in your traz projects:** in a folder without a traz memory, the page shows that an agent works there, but not on what.
+- **For a week:** traz forgets a closed chat after 7 days, and keeps 200 of them at most. They are in `live.db` in the [folder of the shared database](#where-your-timeline-lives), and not part of the timeline, its backups or its safety copies.
+- **To turn it off,** run `traz agents off`. That forgets everything, and the hooks in your tools do nothing from then on. `traz agents on` turns it on again. For a single project, write `live_agents = false` in its `.traz/config.toml`.
+- **To remove the hooks as well,** delete the entries with `traz hook` in them. They are in `.claude/settings.local.json` in the project (Claude Code; the ones there also record your work), `~/.codex/hooks.json`, `~/.cursor/hooks.json` and `~/.gemini/config/hooks.json` (Antigravity). These files hold nothing else: `~/.copilot/hooks/traz.json`, `~/.kiro/hooks/traz.json` and `~/.config/opencode/plugins/traz.js`.
+
+---
+
 ## Cuby
 
 traz comes with Cuby, a small terminal pet that reacts to your timeline. From v0.1.2 it also lives [in the header](#cuby-in-the-header) of `traz tui`, and in a room of its own.
 
+<a id="cubys-room"></a>
+
 ### Cuby's room
 
-From v0.1.2, `traz cuby play` opens it, and in `traz tui` it is the third page (`Tab`). It shows what your project did:
+From v0.1.2, `traz cuby play` opens it, and in `traz tui` it is the last page (`Shift+Tab`). It shows what your project did:
 
 | In the room | What it stands for |
 |---|---|

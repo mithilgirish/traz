@@ -99,6 +99,18 @@ pub async fn handle_hook(
     event_type: &str,
     stdin_data: &str,
 ) -> Result<String> {
+    handle_hook_with(db, platform, event_type, stdin_data, None).await
+}
+
+/// [`handle_hook`] with what the agent should know about the others that work in
+/// this project right now (see [`crate::live::Heard::others_at_work`]).
+pub async fn handle_hook_with(
+    db: &Db,
+    platform: &str,
+    event_type: &str,
+    stdin_data: &str,
+    others_at_work: Option<String>,
+) -> Result<String> {
     let input: HookInput = serde_json::from_str(stdin_data).unwrap_or(HookInput {
         session_id: None,
         transcript_path: None,
@@ -157,7 +169,9 @@ pub async fn handle_hook(
 
     // Shared Memory Layer: Track the most recently active session
     let mut other_session_context = String::new();
-    if let Some(state) = fs::read_to_string(&active_session_path)
+    if let Some(others) = others_at_work {
+        other_session_context = others;
+    } else if let Some(state) = fs::read_to_string(&active_session_path)
         .ok()
         .and_then(|content| serde_json::from_str::<ActiveSessionState>(&content).ok())
     {
@@ -500,7 +514,7 @@ fn add_file(files: &mut Vec<String>, file: &str) {
 const PROMPT_TITLE_CHARS: usize = 160;
 
 /// The first non-empty line of `text`, at most `max` characters.
-fn first_line(text: &str, max: usize) -> String {
+pub(crate) fn first_line(text: &str, max: usize) -> String {
     let line = text
         .lines()
         .map(str::trim)
@@ -522,7 +536,7 @@ const PROMPT_PASTE_BYTES: usize = 500;
 /// Whether `prompt` is a message Claude Code sends on its own (a background
 /// task finishing, the report of a subagent, a reminder) rather than something
 /// the user asked.
-fn is_automatic(prompt: &str) -> bool {
+pub(crate) fn is_automatic(prompt: &str) -> bool {
     let p = prompt.trim_start();
     [
         "<task-notification>",
@@ -538,7 +552,7 @@ fn is_automatic(prompt: &str) -> bool {
 ///
 /// Secrets are hidden in each on its own: after the first line of a private key
 /// everything goes, and in a paste that must not be the user's question.
-fn split_pasted(prompt: &str) -> (String, Vec<String>) {
+pub(crate) fn split_pasted(prompt: &str) -> (String, Vec<String>) {
     const OPEN: &str = "<pasted_content";
     const CLOSE: &str = "</pasted_content";
     let (mut own, mut pasted, mut rest) = (String::new(), Vec::new(), prompt);
@@ -590,7 +604,7 @@ fn prompt_record(own: &str, pasted: &[String]) -> String {
 /// The event title for a prompt: the first line of the user's own words
 /// (a slash command's name rather than its markup), or of the pasted text
 /// when that is all there is.
-fn prompt_title(own: &str, pasted: &[String]) -> String {
+pub(crate) fn prompt_title(own: &str, pasted: &[String]) -> String {
     let line = own
         .lines()
         .map(str::trim)
@@ -652,7 +666,7 @@ fn relative_to(path: &str, root: Option<&str>) -> String {
 /// also when the two are spelled differently: through a symlink (macOS's
 /// `/var` is `/private/var`) or a Windows short name (`RUNNER~1`). Paths
 /// outside the repository stay absolute.
-fn relative_in_repo(path: &str, root: Option<&str>) -> String {
+pub(crate) fn relative_in_repo(path: &str, root: Option<&str>) -> String {
     let relative = relative_to(path, root);
     let still_absolute = Path::new(&relative).is_absolute() || relative.starts_with('/');
     if let Some(root) = root
@@ -939,14 +953,9 @@ pub fn open_turns(data_dir: &Path) -> Vec<OpenTurn> {
 /// When the user last stopped Claude in the middle of its work, if that is in the
 /// last `tail` bytes of the chat. No hook runs then, but Claude Code writes it
 /// into the transcript.
-fn last_stopped(transcript: &str, tail: u64) -> Option<DateTime<Utc>> {
+pub(crate) fn last_stopped(transcript: &str, tail: u64) -> Option<DateTime<Utc>> {
     const NOTE: &str = "[Request interrupted by user";
-    let mut file = fs::File::open(transcript).ok()?;
-    let start = file.metadata().ok()?.len().saturating_sub(tail);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail).ok()?;
-    let tail = String::from_utf8_lossy(&tail);
+    let tail = end_of_file(transcript, tail)?;
     let mut notes = tail.lines().rev().filter(|line| line.contains(NOTE));
     notes.find_map(|line| {
         let entry: Value = serde_json::from_str(line).ok()?;
@@ -955,6 +964,16 @@ fn last_stopped(transcript: &str, tail: u64) -> Option<DateTime<Utc>> {
         let is_one = entry["type"] == "user" && text.starts_with(NOTE);
         entry["timestamp"].as_str().filter(|_| is_one)?.parse().ok()
     })
+}
+
+/// The last `bytes` of a text file, which can start in the middle of a line.
+pub(crate) fn end_of_file(path: &str, bytes: u64) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(bytes);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end).ok()?;
+    Some(String::from_utf8_lossy(&end).into_owned())
 }
 
 /// Write the `task` event of a turn that edited files. Returns its UUID.
@@ -1087,6 +1106,36 @@ mod tests {
 
     fn cleanup_test_env(unique_dir: std::path::PathBuf) {
         let _ = std::fs::remove_dir_all(unique_dir);
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_told_who_else_is_at_work() {
+        let (db, test_dir) = setup_test_env("others_at_work").await;
+        let start = r#"{"session_id": "one", "prompt": "Hello"}"#;
+        handle_hook(&db, "codex", "session-init", start)
+            .await
+            .unwrap();
+        let others = "--- OTHER AGENTS AT WORK IN THIS PROJECT ---\n- Codex\n\n";
+        for event in ["session-init", "context"] {
+            for told in [None, Some(others.to_owned())] {
+                let is_told = told.is_some();
+                let input = r#"{"session_id": "two", "prompt": "Hi"}"#;
+                let output = handle_hook_with(&db, "cursor", event, input, told)
+                    .await
+                    .unwrap();
+                let output: HookOutput = serde_json::from_str(&output).unwrap();
+                let text = output.hookSpecificOutput.unwrap().additionalContext;
+                assert!(text.starts_with(traz_core::redact::MEMORY_IS_DATA));
+                assert_eq!(text.contains(others), is_told, "{event}: {text}");
+                // It says the same with less in it.
+                assert_eq!(text.contains("SHARED MEMORY UPDATE"), !is_told, "{text}");
+                // For the next round, Codex was the last one again.
+                handle_hook(&db, "codex", "session-init", start)
+                    .await
+                    .unwrap();
+            }
+        }
+        cleanup_test_env(test_dir);
     }
 
     #[tokio::test]

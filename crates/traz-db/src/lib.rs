@@ -2,6 +2,7 @@ mod backup;
 #[cfg(test)]
 mod backup_tests;
 mod database;
+mod live;
 mod queries;
 mod safety;
 mod scrub;
@@ -10,6 +11,7 @@ mod scrub_tests;
 
 pub use backup::{Backup, BackupError, BackupKind, BackupSummary, RestoreOutcome};
 pub use database::Db;
+pub use live::LiveStore;
 pub use queries::compress::{
     CompressError, CompressOutcome, CompressPreview, DEFAULT_COMPRESS_DAYS, MAX_COMPRESS_DAYS,
     MAX_COMPRESS_SUMMARY, check_compress_summary,

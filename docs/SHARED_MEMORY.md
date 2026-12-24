@@ -50,6 +50,10 @@ Yes. A new session reads the latest events and the last checkpoint with `traz_re
 
 Not every turn. They record what their agent passes to `traz_add`. Your commits are always recorded, whichever tool wrote the code, as long as the git hooks from `traz init` are installed.
 
+### Can two agents work in one project at the same time?
+
+Yes. From v0.1.2 they can see each other: `traz_active` tells an agent who else is at work in the project and which files they changed, and `traz agents` shows it to you. See [Several agents at once](./AGENT_INTEGRATION.md#several-agents-at-once).
+
 ### Does my code leave my computer?
 
 traz has no cloud service and doesn't upload your timeline. The AI tool you connect reads your timeline and sends what it reads to its own model provider, as it does with your code. See [Privacy and security](./USER_GUIDE.md#privacy-and-security).

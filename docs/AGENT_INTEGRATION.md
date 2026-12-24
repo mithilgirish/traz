@@ -10,6 +10,7 @@ How to get the most out of traz with each AI coding tool, for traz v0.1.1. `traz
 2. **While working.** It calls `traz_add` to record fixes, decisions and refactors, with the files involved.
 3. **When the chat gets long.** It calls `traz_checkpoint` with a summary, and you start a new chat that picks up from it.
 4. **When you ask for it.** From v0.1.2, it notes things down with `traz_save_note` and reads your notes with `traz_notes`. You can say "note that down for later", and in another chat "do n3".
+5. **When others work beside it.** From v0.1.2, it can see with `traz_active` what other agents are doing in the project right now (see [Several agents at once](#several-agents-at-once)).
 
 traz's MCP server sends these instructions when the tool connects, and `traz init` adds them to the rules file each tool reads, so they're hard to miss. To add them by hand, paste this block:
 
@@ -29,6 +30,12 @@ From v0.1.2, add this for your [internal notes](./USER_GUIDE.md#internal-notes):
   Mark it as done when you did what it asks. Never start on one by yourself.
 ```
 
+And this, if you let several agents work at the same time:
+
+```markdown
+- Before you change files that another agent may be working on, call traz_active.
+```
+
 ---
 
 ## Claude Code
@@ -41,6 +48,8 @@ Registers traz with `claude mcp add`, adds the rules to `CLAUDE.md`, and install
 
 From v0.1.2, `traz prompts on` also saves the prompts of turns that edit nothing, such as questions (see [Saved prompts](./USER_GUIDE.md#saved-prompts)). `traz init` asks you about it once.
 
+It also tells traz what Claude Code is doing right now, for [`traz agents`](./USER_GUIDE.md#coding-agents). So do most of the tools below, with hooks of their own.
+
 ## OpenAI Codex CLI
 
 ```bash
@@ -48,6 +57,8 @@ traz setup codex
 ```
 
 Registers traz with `codex mcp add` and adds the rules to `AGENTS.md`.
+
+From v0.1.2 it also adds hooks to `~/.codex/hooks.json`, with which Codex says what it is doing. Codex runs new hooks only after you trust them: type `/hooks` in it once.
 
 ## Antigravity
 
@@ -118,6 +129,24 @@ Adds traz to `.warp/.mcp.json` in your project and the rules to `AGENTS.md`, or 
 Then start traz in Warp, under **Settings > Agents > MCP servers > Detected from Warp**. Warp asks for that each time it opens, because the server belongs to a project.
 
 Claude Code, Codex and the other tools need none of this when you run them inside Warp: they start traz themselves.
+
+---
+
+## Other agents
+
+For aider, `traz setup aider` adds the rules to `CONVENTIONS.md`. Aider, goose, Amp, Gemini CLI and others that have no hooks from traz can still show up in [`traz agents`](./USER_GUIDE.md#coding-agents): your shell tells traz when a command starts one, and how it ended. `traz setup shell` shows the line for that (from v0.1.2).
+
+---
+
+## Several agents at once
+
+From v0.1.2, traz knows which coding agents are at work, so that two of them don't change the same files without knowing of each other:
+
+- **Any agent** that is connected over MCP can call `traz_active`. It lists who is at work in the project, on what, since when, on which branch, and the files each one changed. An agent that crashed is listed as well, with the files that it left behind half done.
+- **Claude Code** gets this with each prompt while others are at work.
+- **You** see it with `traz agents`, for all your projects, and which one waits for you.
+
+An agent that works in another worktree of the same repository counts to the same project, also if that worktree is outside of the project's folder, and is listed with its own branch.
 
 ---
 

@@ -62,8 +62,20 @@ fn compile(pattern: &str) -> Result<Regex, InvalidPattern> {
 /// Hide what matches `patterns`, too, from now on. Those that cannot be used do
 /// not count; see [`check_pattern`].
 pub fn set_own_patterns(patterns: &[String]) {
-    let valid = patterns.iter().filter_map(|pattern| compile(pattern).ok());
-    *OWN.write().unwrap_or_else(PoisonError::into_inner) = Some(valid.collect());
+    *OWN.write().unwrap_or_else(PoisonError::into_inner) = Some(valid(patterns).collect());
+}
+
+/// The same, besides those that are set already: for a hook that writes about the
+/// project of an agent, whatever memory it has open.
+pub fn add_own_patterns(patterns: &[String]) {
+    let mut own = OWN.write().unwrap_or_else(PoisonError::into_inner);
+    let before = own.iter().flat_map(|own| own.iter().cloned());
+    let all = before.chain(valid(patterns)).collect();
+    *own = Some(all);
+}
+
+fn valid(patterns: &[String]) -> impl Iterator<Item = Regex> {
+    patterns.iter().filter_map(|pattern| compile(pattern).ok())
 }
 
 pub(super) fn find(text: &str, found: &mut Vec<Found>) {
@@ -116,5 +128,12 @@ mod tests {
         );
         let found = crate::redact::find("ACME-12345678");
         assert_eq!(found[0].kind, "your own pattern");
+
+        // Another project has others. Those of both count.
+        add_own_patterns(&["[a-z", "SHOP-[0-9]{8}"].map(str::to_owned));
+        assert_eq!(
+            redact("SHOP-12345678 and ACME-12345678"),
+            "[REDACTED] and [REDACTED]"
+        );
     }
 }

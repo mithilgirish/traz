@@ -16,7 +16,7 @@ tracing = { workspace = true }
 dirs = { workspace = true }
 traz-embeddings = { workspace = true }
 uuid = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
