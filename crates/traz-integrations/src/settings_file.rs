@@ -63,12 +63,17 @@ pub(crate) fn put_entry(path: &Path, section: &str, ours: Value) -> Outcome {
     outcome
 }
 
-/// Whether the settings file at `path` has a server that is called traz.
-pub(crate) fn lists_traz(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| parse(&text).ok())
-        .is_some_and(|(config, _)| config["mcpServers"].get("traz").is_some())
+/// The server that is called traz in the settings file at `path`.
+pub(crate) fn traz_entry(path: &Path) -> Option<Value> {
+    let (config, _) = parse(&std::fs::read_to_string(path).ok()?).ok()?;
+    config["mcpServers"].get("traz").cloned()
+}
+
+/// Whether a program that reads and writes the settings file at `path` as plain
+/// JSON keeps all that is in it. There may be no file yet.
+pub(crate) fn is_plain_json(path: &Path) -> bool {
+    crate::git::read_existing(path)
+        .is_ok_and(|text| parse(&text).is_ok_and(|(_, is_plain)| is_plain))
 }
 
 /// `old` with what starts traz put right, and the rest as the user left it.
@@ -311,7 +316,10 @@ mod tests {
         let dir = Dir(std::env::temp_dir().join(format!("traz_settings_{}", uuid::Uuid::new_v4())));
         std::fs::create_dir_all(&dir.0).unwrap();
         let path = dir.0.join(".mcp.json");
-        assert!(!lists_traz(&path), "no file");
+        assert!(
+            traz_entry(&path).is_none() && is_plain_json(&path),
+            "no file"
+        );
         for (text, listed) in [
             (r#"{"mcpServers":{"traz":{"command":"traz"}}}"#, true),
             ("// ours\n{\"mcpServers\":{\"traz\":{}}}", true),
@@ -321,7 +329,7 @@ mod tests {
             ("{ broken", false),
         ] {
             std::fs::write(&path, text).unwrap();
-            assert_eq!(lists_traz(&path), listed, "{text}");
+            assert_eq!(traz_entry(&path).is_some(), listed, "{text}");
         }
     }
 }

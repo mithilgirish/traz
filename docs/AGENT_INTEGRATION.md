@@ -113,7 +113,7 @@ From v0.1.2, for the agent of the Warp terminal:
 traz setup warp
 ```
 
-Adds traz to `.warp/.mcp.json` in your project and the rules to `AGENTS.md`, or to `WARP.md` if you have one, because Warp then reads only that. The file holds paths of your computer, so traz keeps it out of git.
+Adds traz to `.warp/.mcp.json` in your project and the rules to `AGENTS.md`, or to `WARP.md` if you have one, because Warp then reads only that. The file holds paths of your computer, so traz keeps it out of git. If you had that file before, traz doesn't touch your git settings, and reminds you not to commit it.
 
 Then start traz in Warp, under **Settings > Agents > MCP servers > Detected from Warp**. Warp asks for that each time it opens, because the server belongs to a project.
 

@@ -658,13 +658,18 @@ pub(crate) fn is_tracked(project_dir: &Path, file: &str) -> bool {
     .is_ok()
 }
 
+/// Whether git leaves `file` (relative to `project_dir`) out of commits.
+pub(crate) fn is_ignored(project_dir: &Path, file: &str) -> bool {
+    git_in(Some(project_dir), &["check-ignore", "-q", file]).is_ok()
+}
+
 /// Keep `file` (relative to `project_dir`), which holds this computer's paths,
 /// out of commits. Uses the repository's private `.git/info/exclude`, so
 /// nothing shared changes. Best effort: without git there is nothing to
 /// commit.
 pub(crate) fn keep_out_of_git(project_dir: &Path, file: &str, why: &str) {
     let git = |args: &[&str]| git_in(Some(project_dir), args);
-    if git(&["check-ignore", "-q", file]).is_ok() {
+    if is_ignored(project_dir, file) {
         return;
     }
     let Ok(exclude) = git(&["rev-parse", "--git-path", "info/exclude"]) else {

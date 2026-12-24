@@ -5,11 +5,11 @@
 //! Every step is idempotent: running it again repairs what is missing or out
 //! of date (for example after traz moved) and leaves the rest alone.
 
-use crate::settings_file::{lists_traz, put_entry};
+use crate::settings_file::{is_plain_json, put_entry, traz_entry};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// An AI coding tool traz can set up.
@@ -140,6 +140,8 @@ pub struct Env {
     pub home: PathBuf,
     /// The project being set up (its repository root).
     pub project: PathBuf,
+    /// The folder that setup runs in: the project, or a folder in it.
+    pub folder: PathBuf,
     /// The traz binary the tools should start.
     pub traz_bin: PathBuf,
     /// Finds a command on the PATH.
@@ -163,6 +165,7 @@ impl Env {
     pub fn new(project: PathBuf) -> Result<Self> {
         Ok(Self {
             home: home_dir().context("Could not find your home directory")?,
+            folder: std::env::current_dir().unwrap_or_else(|_| project.clone()),
             project,
             traz_bin: std::env::current_exe().unwrap_or_else(|_| PathBuf::from("traz")),
             find_command: find_on_path,
@@ -172,6 +175,20 @@ impl Env {
                     .map(PathBuf::from)
             },
         })
+    }
+
+    /// The folder to start traz in, so that it finds the memory of this folder. A
+    /// part of a repository can have a memory of its own.
+    fn memory_folder(&self) -> &Path {
+        let mut folders = self.folder.ancestors();
+        let mut is_inside = true;
+        folders
+            .find(|folder| {
+                let is_it = is_inside && folder.join(".traz").is_dir();
+                is_inside &= !folder.join(".git").exists();
+                is_it
+            })
+            .unwrap_or(&self.project)
     }
 
     fn has(&self, command: &str) -> bool {
@@ -350,25 +367,49 @@ const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 /// Run `program args`, and stop it if it does not come to an end: an old or
 /// half installed tool can wait for a login that nobody sees.
 fn run_for_a_while(program: &Path, args: &[&str], dir: &Path) {
-    let Ok(mut child) = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let Ok(mut child) = command.spawn() else {
         return;
     };
     let start = Instant::now();
     while matches!(child.try_wait(), Ok(None)) {
         if start.elapsed() > PATIENCE {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_with_its_children(&mut child);
             return;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// Stop a program and what it has started. A command that npm installed is only
+/// a script around the real program, which would go on alone and could write its
+/// settings file after traz has.
+fn stop_with_its_children(child: &mut Child) {
+    let pid = child.id().to_string();
+    let mut stop = if cfg!(windows) {
+        let mut stop = Command::new("taskkill");
+        stop.args(["/F", "/T", "/PID", &pid]);
+        stop
+    } else {
+        let mut stop = Command::new("sh");
+        stop.args(["-c", "kill -KILL -\"$0\"", &pid]);
+        stop
+    };
+    let _ = stop
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Register traz in the settings file at `path`, with the tool's own `add`
@@ -377,7 +418,8 @@ fn run_for_a_while(program: &Path, args: &[&str], dir: &Path) {
 /// What counts is the file, not what the command says. It can be too old for
 /// `add`, or only a launcher (VS Code brings a `copilot` that offers to
 /// install the real one), and then traz writes the entry itself. An entry that
-/// is there already is repaired in the file, where the rest of it stays.
+/// is there already is repaired in the file, where the rest of it stays. A file
+/// with comments is the user's to change: the command could drop them.
 fn mcp_via_cli_or_file(
     env: &Env,
     command: &str,
@@ -386,7 +428,8 @@ fn mcp_via_cli_or_file(
     entry: Value,
 ) -> Outcome {
     let before = std::fs::read(path).ok();
-    if !lists_traz(path)
+    if traz_entry(path).is_none()
+        && is_plain_json(path)
         && let Some(program) = (env.find_command)(command)
     {
         run_for_a_while(&program, add, &env.project);
@@ -404,6 +447,12 @@ const WARP_SERVERS: &str = ".warp/.mcp.json";
 const WARP_HINT: &str = "Start it in Warp: Settings > Agents > MCP servers > Detected from Warp.\n\
      Warp asks for that each time it opens, because the server belongs to this project.";
 
+/// The same, where git does not ignore the file. It was there before, so it is
+/// the user's, who may want to share the other servers in it.
+const WARP_HINT_IN_GIT: &str = "Do not commit .warp/.mcp.json as it is: traz's part of it has paths of this computer.\n\
+     Start traz in Warp: Settings > Agents > MCP servers > Detected from Warp.\n\
+     Warp asks for that each time it opens, because the server belongs to this project.";
+
 /// Add traz to the servers of this project in Warp.
 ///
 /// Warp also has a file for every project, `~/.warp/.mcp.json`, but starts the
@@ -414,12 +463,13 @@ fn warp_server(env: &Env) -> Outcome {
     let is_shared = crate::git::is_tracked(&env.project, WARP_SERVERS);
     // Warp lists the servers of these files as well, and traz would be there
     // twice.
-    if [".mcp.json", ".agents/.mcp.json"]
-        .iter()
-        .any(|file| lists_traz(&env.project.join(file)))
-        || (is_shared && lists_traz(&path))
-    {
-        return Outcome::Unchanged;
+    let mut files = vec![".mcp.json", ".agents/.mcp.json"];
+    files.extend(is_shared.then_some(WARP_SERVERS));
+    for file in files {
+        if let Some(entry) = traz_entry(&env.project.join(file)) {
+            return why_it_cannot_start(env, file, &entry)
+                .map_or(Outcome::Unchanged, Outcome::Manual);
+        }
     }
     if is_shared {
         return Outcome::Manual(format!(
@@ -440,7 +490,7 @@ fn warp_server(env: &Env) -> Outcome {
     }
     let is_new = !path.exists();
     let mut entry = mcp_entry(env);
-    entry["working_directory"] = json!(env.project.display().to_string());
+    entry["working_directory"] = json!(env.memory_folder().display().to_string());
     let outcome = put_entry(&path, "mcpServers", entry);
     // It holds paths of this computer. A file that was there before is the
     // user's, who may want to share it.
@@ -452,6 +502,26 @@ fn warp_server(env: &Env) -> Outcome {
         );
     }
     outcome
+}
+
+/// Why the server that is called traz in `file`, which others may use as well,
+/// does not start on this computer, if traz can tell.
+fn why_it_cannot_start(env: &Env, file: &str, entry: &Value) -> Option<String> {
+    if entry.get("disabled") == Some(&Value::Bool(true)) {
+        return Some(format!(
+            "traz is switched off in {file} (\"disabled\": true). Switch it on there to use it."
+        ));
+    }
+    let command = entry.get("command")?.as_str()?;
+    let is_path = command.contains(['/', '\\']);
+    if !is_path || mentions(command, &env.traz_bin) || env.project.join(command).is_file() {
+        return None;
+    }
+    Some(format!(
+        "{file} starts traz with \"{command}\", which is not on this computer. Others may use \
+         that file, too, so traz did not change it. Set the command to \"traz\", which works for \
+         everyone who has traz on the PATH."
+    ))
 }
 
 /// Whether `text` mentions `bin`, ignoring slash direction and (on Windows)
@@ -672,7 +742,13 @@ pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
     };
     let is_started_by_hand = tool == Tool::Warp && mcp == Outcome::Done;
     steps.push(Step {
-        hint: is_started_by_hand.then_some(WARP_HINT),
+        hint: is_started_by_hand.then(|| {
+            if crate::git::is_ignored(&env.project, WARP_SERVERS) {
+                WARP_HINT
+            } else {
+                WARP_HINT_IN_GIT
+            }
+        }),
         ..Step::new("MCP server", mcp)
     });
 
@@ -777,6 +853,7 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         let env = Env {
             home,
+            folder: project.clone(),
             project,
             traz_bin: PathBuf::from("/opt/traz/bin/traz"),
             find_command: no_commands,
@@ -1002,7 +1079,16 @@ mod tests {
     #[test]
     fn a_command_that_never_ends_is_stopped() {
         let mut f = fixture();
-        f.install("copilot", "ping -n 4 127.0.0.1 >nul", "exec sleep 3");
+        // What it starts itself would write something in the end.
+        let late = f.root.join("late.txt");
+        let (windows, unix) = (
+            format!(
+                "cmd /d /c \"ping -n 4 127.0.0.1 >nul & echo late >{}\"",
+                late.display()
+            ),
+            format!("sh -c 'sleep 3; echo late >\"{}\"'; true", late.display()),
+        );
+        f.install("copilot", &windows, &unix);
         let start = Instant::now();
         assert_eq!(setup(&f.env, Tool::Copilot)[0].outcome, Outcome::Done);
         assert!(start.elapsed() >= PATIENCE, "it was not even started");
@@ -1015,9 +1101,84 @@ mod tests {
             servers_in(&path),
             json!({ "traz": entry_of(Tool::Copilot) })
         );
-        // Windows keeps the folder of the `ping` that is still running.
-        while std::fs::remove_dir_all(&f.root).is_err() && start.elapsed().as_secs() < 10 {
-            std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(4500).saturating_sub(start.elapsed()));
+        assert!(!late.exists(), "what it had started went on");
+    }
+
+    #[test]
+    fn a_command_does_not_get_a_file_with_comments() {
+        for (tool, file, command, _) in WITH_COMMAND {
+            let mut f = fixture();
+            f.install(command, "exit /b 0", "exit 0");
+            let path = f.env.home.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = "{\n  // servers for work\n  \"mcpServers\": {}\n}\n";
+            std::fs::write(&path, text).unwrap();
+            assert!(
+                matches!(&setup(&f.env, tool)[0].outcome, Outcome::Manual(how)
+                    if how.contains("has comments")),
+                "{tool:?}"
+            );
+            assert_eq!(f.calls(), "", "it could write the file without them");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn warp_starts_traz_where_the_memory_is() {
+        let mut f = fixture();
+        f.git(&["init", "-q"]);
+        let part = f.env.project.join("packages").join("api");
+        std::fs::create_dir_all(part.join("src")).unwrap();
+        let started_in = |f: &Fixture| {
+            setup(&f.env, Tool::Warp);
+            let servers = servers_in(&f.env.project.join(WARP_SERVERS));
+            PathBuf::from(servers["traz"]["working_directory"].as_str().unwrap())
+        };
+        f.env.folder = part.join("src");
+        // The memory of a folder around the repository is found from the project,
+        // too.
+        std::fs::create_dir_all(f.root.join(".traz")).unwrap();
+        assert_eq!(started_in(&f), f.env.project);
+        std::fs::create_dir_all(f.env.project.join(".traz")).unwrap();
+        assert_eq!(started_in(&f), f.env.project);
+        std::fs::create_dir_all(part.join(".traz")).unwrap();
+        assert_eq!(started_in(&f), part);
+        f.env.folder = f.env.project.clone();
+        assert_eq!(started_in(&f), f.env.project);
+    }
+
+    #[test]
+    fn a_shared_server_that_cannot_start_here_is_told() {
+        for file in [".mcp.json", ".agents/.mcp.json", WARP_SERVERS] {
+            let f = fixture();
+            f.git(&["init", "-q"]);
+            f.write("tools/traz", "");
+            for (entry, problem) in [
+                (json!({ "command": "traz" }), None),
+                (json!({ "command": "/opt/traz/bin/traz" }), None),
+                (json!({ "command": "tools/traz" }), None),
+                (json!({ "url": "http://localhost:4000" }), None),
+                (json!({ "command": "/Users/bob/traz" }), Some("/Users/bob")),
+                (json!({ "command": "C:\\bob\\traz.exe" }), Some("bob")),
+                (
+                    json!({ "command": "traz", "disabled": true }),
+                    Some("switched off"),
+                ),
+            ] {
+                let text = json!({ "mcpServers": { "traz": entry } }).to_string();
+                f.write(file, &text);
+                f.git(&["add", file]);
+                match (&setup(&f.env, Tool::Warp)[0].outcome, problem) {
+                    (Outcome::Unchanged, None) => {}
+                    (Outcome::Manual(how), Some(word)) => {
+                        assert!(how.contains(word) && how.contains(file), "{how}");
+                    }
+                    (other, _) => panic!("{file}: {text}: {other:?}"),
+                }
+                let path = f.env.project.join(file);
+                assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+            }
         }
     }
 
@@ -1034,7 +1195,8 @@ mod tests {
         f.git(&["init", "-q"]);
         let steps = setup(&f.env, Tool::Warp);
         assert_eq!(steps[0].outcome, Outcome::Done);
-        assert!(steps[0].hint.unwrap().contains("Detected from Warp"));
+        let hint = steps[0].hint.unwrap();
+        assert!(hint.contains("Detected from Warp") && !hint.contains("commit"));
         let path = f.env.project.join(WARP_SERVERS);
         assert_eq!(
             servers_in(&path),
@@ -1068,7 +1230,9 @@ mod tests {
         let f = fixture();
         f.git(&["init", "-q"]);
         let path = f.write(WARP_SERVERS, r#"{"mcpServers":{"db":{"command":"npx"}}}"#);
-        assert_eq!(setup(&f.env, Tool::Warp)[0].outcome, Outcome::Done);
+        let step = &setup(&f.env, Tool::Warp)[0];
+        assert_eq!(step.outcome, Outcome::Done);
+        assert!(step.hint.unwrap().contains("Do not commit"), "{step:?}");
         let servers = servers_in(&path);
         assert_eq!(servers["db"]["command"], "npx");
         assert_eq!(servers["traz"]["command"], "/opt/traz/bin/traz");
