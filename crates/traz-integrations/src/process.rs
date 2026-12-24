@@ -1,6 +1,7 @@
 //! The programs that run on this computer: which of them started this one, and
 //! whether one that was seen before still runs.
 
+use chrono::{DateTime, Utc};
 use traz_core::LiveProcess;
 
 /// A running program.
@@ -32,6 +33,16 @@ impl From<Process> for LiveProcess {
     }
 }
 
+/// A running program that another one has started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Child {
+    pub pid: u32,
+    /// See [`Process::name`].
+    pub name: String,
+    /// When it was started, to the second at least.
+    pub since: DateTime<Utc>,
+}
+
 /// Whether a program that was seen before still runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Life {
@@ -56,6 +67,12 @@ pub fn find(pid: u32) -> Option<Process> {
     system::find(pid)
 }
 
+/// The programs that the one with this number has started itself, and that still
+/// run.
+pub fn children(pid: u32) -> Vec<Child> {
+    system::children(pid)
+}
+
 /// Whether each of these still runs.
 pub fn lives(processes: &[LiveProcess]) -> Vec<Life> {
     if processes.is_empty() {
@@ -73,7 +90,8 @@ fn short_name(file: &str) -> String {
 
 #[cfg(windows)]
 mod system {
-    use super::{DEEPEST, Life, Process};
+    use super::{Child, DEEPEST, Life, Process, short_name};
+    use chrono::DateTime;
     use std::collections::HashMap;
     use traz_core::LiveProcess;
     use windows_sys::Win32::Foundation::{
@@ -179,6 +197,25 @@ mod system {
         Some(Process::new(pid, &file, started.to_string()))
     }
 
+    pub fn children(pid: u32) -> Vec<Child> {
+        /// Windows counts from the year 1601 on.
+        const TO_1970: i64 = 11_644_473_600_000;
+        let is_child = |(child, parent, _): &(u32, u32, String)| *parent == pid && *child != pid;
+        let child = |(child, _, file): (u32, u32, String)| {
+            let started = i64::try_from(created(child).ok()? / 10_000).ok()?;
+            Some(Child {
+                pid: child,
+                name: short_name(&file),
+                since: DateTime::from_timestamp_millis(started - TO_1970)?,
+            })
+        };
+        all()
+            .into_iter()
+            .filter(is_child)
+            .filter_map(child)
+            .collect()
+    }
+
     pub fn lives(processes: &[LiveProcess]) -> Vec<Life> {
         let life = |process: &LiveProcess| match created(process.pid) {
             Ok(started) if started.to_string() == process.started => Life::Running,
@@ -191,7 +228,8 @@ mod system {
 
 #[cfg(target_os = "linux")]
 mod system {
-    use super::{DEEPEST, Life, Process};
+    use super::{Child, DEEPEST, Life, Process, short_name};
+    use chrono::{TimeDelta, Utc};
     use std::fs;
     use traz_core::LiveProcess;
 
@@ -250,6 +288,31 @@ mod system {
         Some(Process::new(pid, &stat.file, started))
     }
 
+    pub fn children(pid: u32) -> Vec<Child> {
+        // "12345.67 54321.00": seconds with two digits after the point. The ticks
+        // of `/proc` are as long as the last one, on every usual computer.
+        let uptime = fs::read_to_string("/proc/uptime").unwrap_or_default();
+        let uptime = uptime.split(' ').next().unwrap_or_default();
+        let (Ok(uptime), Ok(all)) = (
+            uptime.replace('.', "").parse::<i64>(),
+            fs::read_dir("/proc"),
+        ) else {
+            return Vec::new();
+        };
+        let now = Utc::now();
+        let child = |entry: fs::DirEntry| {
+            let child = entry.file_name().to_str()?.parse().ok()?;
+            let stat = stat(child).filter(|stat| stat.parent == pid && !is_dead(stat))?;
+            let age = uptime - i64::try_from(stat.started).ok()?;
+            Some(Child {
+                pid: child,
+                name: short_name(&stat.file),
+                since: now - TimeDelta::milliseconds(age * 10),
+            })
+        };
+        all.flatten().filter_map(child).collect()
+    }
+
     /// Whether only its exit code is left of it.
     fn is_dead(stat: &Stat) -> bool {
         matches!(stat.state, 'Z' | 'X' | 'x')
@@ -286,7 +349,8 @@ use ps as system;
 /// the tests use it.
 #[cfg(all(unix, any(test, not(target_os = "linux"))))]
 mod ps {
-    use super::{DEEPEST, Life, Process};
+    use super::{Child, DEEPEST, Life, Process, short_name};
+    use chrono::NaiveDateTime;
     use std::collections::HashMap;
     use std::process::Command;
     use traz_core::LiveProcess;
@@ -365,6 +429,23 @@ mod ps {
         Some(Process::new(pid, &line.file, line.started))
     }
 
+    pub fn children(pid: u32) -> Vec<Child> {
+        let child = |line: Line| {
+            let since = NaiveDateTime::parse_from_str(&line.started, "%a %b %e %H:%M:%S %Y");
+            Some(Child {
+                pid: line.pid,
+                name: short_name(&line.file),
+                since: since.ok()?.and_utc(),
+            })
+        };
+        let of_it = |line: &Line| line.parent == pid && !line.is_dead;
+        ask(None)
+            .into_iter()
+            .filter(of_it)
+            .filter_map(child)
+            .collect()
+    }
+
     pub fn lives(processes: &[LiveProcess]) -> Vec<Life> {
         let pids: Vec<u32> = processes.iter().map(|process| process.pid).collect();
         // This one is always there. Without it, `ps` did not work.
@@ -409,17 +490,18 @@ mod ps {
         #[test]
         fn ps_knows_this_program() {
             super::super::tests::knows_this_program(ancestors, find, lives);
+            super::super::tests::knows_its_children(children);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
 
     /// A program that waits until its input is closed.
-    fn waiting() -> Child {
+    pub(crate) fn waiting() -> Child {
         let mut command = if cfg!(windows) {
             let mut command = Command::new("cmd");
             command.args(["/d", "/c", "set /p line="]);
@@ -471,9 +553,32 @@ mod tests {
         assert_eq!(find(child.id()), None);
     }
 
+    pub(super) fn knows_its_children(children: fn(u32) -> Vec<super::Child>) {
+        let me = std::process::id();
+        let before = Utc::now();
+        let mut child = waiting();
+        let after = Utc::now();
+        let of_me = children(me).into_iter().find(|c| c.pid == child.id());
+        let of_me = of_me.expect("it runs");
+        assert!(
+            ["cat", "cmd", "findstr", "more"].contains(&&*of_me.name),
+            "{of_me:?}"
+        );
+        // `ps` knows only the second.
+        let second = chrono::TimeDelta::seconds(1);
+        let is_right = before - second <= of_me.since && of_me.since <= after + second / 10;
+        assert!(is_right, "{before} {of_me:?} {after}");
+        assert!(!children(child.id()).iter().any(|c| c.pid == child.id()));
+
+        drop(child.stdin.take());
+        let _ = child.wait();
+        assert!(!children(me).iter().any(|c| c.pid == child.id()));
+    }
+
     #[test]
     fn the_system_knows_this_program() {
         knows_this_program(system::ancestors, system::find, system::lives);
+        knows_its_children(system::children);
         assert!(lives(&[]).is_empty());
         assert_eq!(ancestors(), system::ancestors(std::process::id()));
     }

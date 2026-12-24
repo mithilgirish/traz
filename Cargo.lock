@@ -4656,6 +4656,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
+ "libsql",
  "serde",
  "serde_json",
  "tempfile",

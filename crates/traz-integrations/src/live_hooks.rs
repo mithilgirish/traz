@@ -50,7 +50,7 @@ fn events(tool: Tool) -> &'static [&'static str] {
         ],
         Tool::Kiro => &["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"],
         // It has none for the end of a chat.
-        Tool::Antigravity => &["SessionStart", "PreInvocation", "Stop"],
+        Tool::Antigravity => &["SessionStart", "PreInvocation", "PostToolUse", "Stop"],
         Tool::ClaudeCode | Tool::GeminiCli | Tool::OpenCode | Tool::Warp => &[],
     }
 }
@@ -275,7 +275,12 @@ fn antigravity(bin: &Path) -> Value {
     let mut entry = json!({ "enabled": true });
     for event in events(Tool::Antigravity) {
         let command = command(bin, runner, Tool::Antigravity, event);
-        entry[*event] = json!([{ "type": "command", "command": command, "timeout": TIMEOUT }]);
+        let ours = json!([{ "type": "command", "command": command, "timeout": TIMEOUT }]);
+        entry[*event] = match *event {
+            // It waits for the hook, so only for the tools that change a file.
+            "PostToolUse" => json!([{ "matcher": "write_file|edit_file", "hooks": ours }]),
+            _ => ours,
+        };
     }
     entry
 }

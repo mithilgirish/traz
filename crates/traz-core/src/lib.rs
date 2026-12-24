@@ -12,7 +12,9 @@ pub mod tui_settings;
 pub use config::TrazConfig;
 pub use errors::TrazError;
 pub use event::{Event, EventOwner};
-pub use live::{LiveAgent, LiveNews, LiveProcess, LiveReport, LiveStatus, short_span};
+pub use live::{
+    Doing, LiveAgent, LiveNews, LiveProcess, LiveReport, LiveStatus, OwnWord, short_span,
+};
 pub use note::{Note, NoteState, NoteText, NoteTextError};
 pub use prompt::Prompt;
 pub use tokenopt::{

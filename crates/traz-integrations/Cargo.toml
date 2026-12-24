@@ -13,6 +13,7 @@ anyhow = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
 chrono = { workspace = true }
+libsql = { workspace = true }
 
 # The programs that run on this computer, for `traz agents`. Linux has them in
 # /proc, and other Unix systems are asked with `ps`.

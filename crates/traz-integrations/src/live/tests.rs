@@ -209,6 +209,32 @@ fn claude_code_says_what_it_is_doing() {
             },
         ),
         (
+            "summarize",
+            claude(
+                "Stop",
+                json!({ "background_tasks": [
+                    { "id": "a1", "type": "subagent", "status": "running", "agent_type": "Explore" },
+                    { "id": "b1", "type": "shell", "status": "running", "command": "npm run dev" },
+                ]}),
+            ),
+            LiveNews::LeftToOthers {
+                who: "1 subagent still works".into(),
+            },
+        ),
+        (
+            "summarize",
+            claude(
+                "Stop",
+                json!({ "background_tasks": [
+                    { "id": "a1", "type": "subagent", "status": "running" },
+                    { "id": "a2", "type": "subagent", "status": "running" },
+                ]}),
+            ),
+            LiveNews::LeftToOthers {
+                who: "2 subagents still work".into(),
+            },
+        ),
+        (
             "StopFailure",
             claude(
                 "StopFailure",
@@ -243,7 +269,8 @@ fn claude_code_says_what_it_is_doing() {
         );
         assert_eq!(report.run.as_deref(), Some("77-1"));
         assert!(report.transcript.is_some());
-        assert_eq!(report.turn, None);
+        let turn = "c35ede39-ca86-49f3-82fe-4be822cafd0d";
+        assert_eq!(report.turn.as_deref(), Some(turn));
     }
 }
 
@@ -484,6 +511,30 @@ fn the_other_tools_say_what_they_are_doing() {
         ),
         (
             "agy",
+            "PostToolUse",
+            agy(json!({ "error": "", "toolCall": {
+                "id": "c1", "name": "edit_file", "args": { "Path": file, "Target": "a" },
+            }})),
+            vec![edited()],
+        ),
+        (
+            "agy",
+            "PostToolUse",
+            agy(json!({ "error": "no such file", "toolCall": {
+                "name": "write_file", "args": { "Path": file },
+            }})),
+            vec![],
+        ),
+        (
+            "agy",
+            "PostToolUse",
+            agy(json!({ "error": "", "toolCall": {
+                "name": "read_file", "args": { "Path": file },
+            }})),
+            vec![],
+        ),
+        (
+            "agy",
             "Stop",
             agy(json!({ "terminationReason": "NO_TOOL_CALL", "fullyIdle": true })),
             vec![done()],
@@ -629,6 +680,52 @@ fn the_other_tools_say_what_they_are_doing() {
     assert_eq!(reports[0].news, asked("Fix the cart"));
 }
 
+/// The input of a hook as Antigravity CLI 1.6.4 sends it for the chat `chat` in
+/// the main chat `v1`.
+fn agy_in(chat: &str, more: Value) -> Value {
+    let mut input = json!({
+        "conversationId": chat,
+        "rootConversationId": "v1",
+        "transcriptPath": format!("/home/me/.gemini/antigravity-cli/brain/{chat}/transcript.jsonl"),
+    });
+    for (name, value) in more.as_object().unwrap() {
+        input[name] = value.clone();
+    }
+    input
+}
+
+#[test]
+fn a_subagent_of_antigravity_is_a_part_of_its_chat() {
+    let project = Project::new();
+    let ask = json!({ "lastUserInput": "Fix the cart" });
+    let reports = project.reports("agy", "PreInvocation", agy_in("v1", ask));
+    assert_eq!((reports.len(), &*reports[0].session), (1, "v1"));
+    let transcript = reports[0].transcript.as_deref().unwrap();
+    assert!(transcript.ends_with("/v1/transcript.jsonl"));
+
+    for (event, more) in [
+        ("SessionStart", json!({})),
+        ("PreInvocation", json!({ "lastUserInput": "" })),
+        ("Stop", json!({ "fullyIdle": true })),
+        (
+            "Stop",
+            json!({ "terminationReason": "ERROR", "error": "x" }),
+        ),
+    ] {
+        let reports = project.reports("agy", event, agy_in("sub", more));
+        assert_eq!(reports, [], "{event}");
+    }
+    let call = json!({ "name": "write_file", "args": { "Path": "src/cart.rs" } });
+    let edit = agy_in("sub", json!({ "toolCall": call }));
+    let reports = project.reports("agy", "PostToolUse", edit);
+    assert_eq!((reports.len(), &*reports[0].session), (1, "v1"));
+    let file = LiveNews::Edited {
+        file: "src/cart.rs".into(),
+    };
+    assert_eq!(reports[0].news, file);
+    assert_eq!(reports[0].transcript, None, "the chat has its own");
+}
+
 #[test]
 fn a_hook_gets_the_answer_that_its_tool_wants() {
     for (platform, event, answer_) in [
@@ -636,6 +733,7 @@ fn a_hook_gets_the_answer_that_its_tool_wants() {
         ("cursor", "stop", "{}"),
         ("agy", "Stop", r#"{"decision":"stop"}"#),
         ("agy", "PreInvocation", "{}"),
+        ("agy", "PostToolUse", "{}"),
         // Kiro shows its agent what a hook prints.
         ("kiro", "UserPromptSubmit", ""),
         ("claude", "Notification", ""),
@@ -1262,8 +1360,8 @@ async fn a_task_whose_program_is_gone_is_stale() {
     assert_eq!(mine.len(), 2);
 }
 
-#[test]
-fn an_agent_is_looked_after() {
+#[tokio::test]
+async fn an_agent_is_looked_after() {
     let dir = tempfile::tempdir().unwrap();
     let chat = dir.path().join("chat.jsonl");
     fs::write(&chat, "{}\n").unwrap();
@@ -1282,16 +1380,16 @@ fn an_agent_is_looked_after() {
     // The chat goes on after the question was answered.
     let now = written + TimeDelta::seconds(5);
     let mut agent = waiting(written - TimeDelta::seconds(1));
-    assert!(look_after(&mut agent, Life::Running, now));
+    assert!(look_after(&mut agent, Life::Running, now).await);
     assert_eq!(agent.status, LiveStatus::Waiting);
     let mut agent = waiting(written - TimeDelta::seconds(3));
-    assert!(look_after(&mut agent, Life::Running, now));
+    assert!(look_after(&mut agent, Life::Running, now).await);
     assert_eq!(agent.status, LiveStatus::Running);
 
     // How it ended counts, even if its program is gone since.
     let mut agent = busy("claude", &chat, None);
     fs::write(&chat, interrupted("2026-12-24T12:03:00Z")).unwrap();
-    assert!(look_after(&mut agent, Life::Gone, now));
+    assert!(look_after(&mut agent, Life::Gone, now).await);
     assert_eq!(
         (agent.status, agent.is_open()),
         (LiveStatus::Stopped, false)
@@ -1302,7 +1400,7 @@ fn an_agent_is_looked_after() {
     for (hours, is_open) in [(11, true), (13, false)] {
         let mut agent = busy("kiro", &dir.path().join("none"), None);
         let now = agent.updated_at + TimeDelta::hours(hours);
-        assert!(look_after(&mut agent, Life::Unknown, now));
+        assert!(look_after(&mut agent, Life::Unknown, now).await);
         assert_eq!(agent.is_open(), is_open);
         assert_eq!(agent.is_busy(), is_open);
     }
@@ -1313,8 +1411,135 @@ fn an_agent_is_looked_after() {
         let after = |seconds: i64| written + TimeDelta::seconds(seconds);
         file.set_modified(after(seconds).into()).unwrap();
         let mut agent = waiting(written);
-        assert!(look_after(&mut agent, Life::Gone, after(3_600)));
+        assert!(look_after(&mut agent, Life::Gone, after(3_600)).await);
         assert_eq!(agent.status, LiveStatus::Stale);
         assert_eq!(agent.task_ended_at, Some(after(last)));
     }
+}
+
+#[tokio::test]
+async fn what_claude_code_writes_about_itself_counts() {
+    let home = tempfile::tempdir().unwrap();
+    let chat = home.path().join("projects").join("-work").join("s1.jsonl");
+    let own = home.path().join("sessions").join("4711.json");
+    for file in [&chat, &own] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+    }
+    let end = "2026-12-24T12:00:10Z";
+    let then: DateTime<Utc> = end.parse().unwrap();
+    let (running, gone) = (Life::Running, Life::Gone);
+    for (is_interrupted, status, life, expected) in [
+        // Another prompt was in the queue when the user stopped it.
+        (true, Some("busy"), running, LiveStatus::Running),
+        (true, Some("busy"), gone, LiveStatus::Stale),
+        (true, None, running, LiveStatus::Stopped),
+        // Nothing is in the chat if it had not begun to answer.
+        (false, Some("idle"), running, LiveStatus::Stopped),
+        (false, Some("idle"), gone, LiveStatus::Stopped),
+        (false, None, running, LiveStatus::Running),
+        (false, None, gone, LiveStatus::Stale),
+    ] {
+        let said = match is_interrupted {
+            true => interrupted(end),
+            false => "{}\n".to_owned(),
+        };
+        fs::write(&chat, said).unwrap();
+        let _ = fs::remove_file(&own);
+        if let Some(status) = status {
+            let since = then.timestamp_millis();
+            let word = json!({ "sessionId": "s1", "status": status, "statusUpdatedAt": since });
+            fs::write(&own, word.to_string()).unwrap();
+        }
+        let mut agent = busy("claude", &chat, None);
+        agent.process = Some(LiveProcess {
+            pid: 4711,
+            started: "1".into(),
+        });
+        // The hook for the end can be late, but not if the program is gone.
+        let now = then + TimeDelta::seconds(if life == gone { 1 } else { 50 });
+        assert!(look_after(&mut agent, life, now).await);
+        let case = format!("{is_interrupted} {status:?} {life:?}");
+        assert_eq!(agent.status, expected, "{case}");
+        assert_eq!(agent.is_open(), life == Life::Running, "{case}");
+        if expected == LiveStatus::Stopped {
+            assert_eq!(agent.task_ended_at, Some(then), "{case}");
+        }
+    }
+}
+
+/// An agent that asked something at noon, and whose chat was written to for the
+/// last time before.
+fn asking(agent: &str, chat: &Path) -> LiveAgent {
+    let mut agent = busy(agent, chat, None);
+    let noon: DateTime<Utc> = "2026-12-24T12:00:00Z".parse().unwrap();
+    let file = fs::File::options().append(true).open(chat).unwrap();
+    let before = noon - TimeDelta::seconds(9);
+    file.set_modified(before.into()).unwrap();
+    agent.hear(&LiveReport {
+        at: noon,
+        ..LiveReport::new(&agent.agent, "s1", LiveNews::NeedsUser { what: None })
+    });
+    agent
+}
+
+#[tokio::test]
+async fn codex_says_in_its_chat_that_the_user_has_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = dir.path().join("rollout.jsonl");
+    // While Codex has the file open, Windows shows the time of an older line.
+    let line = |at: &str| {
+        let payload = json!({ "type": "function_call_output", "output": "ok" });
+        json!({ "timestamp": at, "type": "response_item", "payload": payload })
+    };
+    let now = "2026-12-24T12:01:00Z".parse().unwrap();
+    for (last, status) in [
+        ("2026-12-24T12:00:01.900Z", LiveStatus::Waiting),
+        ("2026-12-24T12:00:02.100Z", LiveStatus::Running),
+    ] {
+        let first = line("2026-12-24T11:59:00Z");
+        fs::write(&chat, format!("{first}\n{}\n", line(last))).unwrap();
+        let mut agent = asking("codex", &chat);
+        assert!(look_after(&mut agent, Life::Running, now).await);
+        assert_eq!(agent.status, status, "{last}");
+    }
+    // That is also its last sign.
+    let mut agent = asking("codex", &chat);
+    assert!(look_after(&mut agent, Life::Gone, now).await);
+    let last = "2026-12-24T12:00:02.100Z".parse().unwrap();
+    assert_eq!(agent.task_ended_at, Some(last));
+}
+
+#[test]
+fn a_command_that_it_may_run_is_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat = dir.path().join("rollout.jsonl");
+    fs::write(&chat, "{}\n").unwrap();
+    let mut agent = asking("codex", &chat);
+    agent.process = process::find(std::process::id()).map(LiveProcess::from);
+    let mut shell = process::tests::waiting();
+    let children = process::children(std::process::id());
+    let started = children.iter().find(|child| child.pid == shell.id());
+    let started = started.expect("it runs").since;
+    // On Unix, the test starts no shell.
+    let is_shell = LAUNCHERS.contains(&started_name(&children, shell.id()));
+    let second = TimeDelta::seconds(1);
+    for (asked_at, now, answered) in [
+        (started - second * 9, started + second * 4, true),
+        // It could be a hook for the question.
+        (started - second * 9, started + second * 2, false),
+        (started, started + second * 9, false),
+    ] {
+        agent.updated_at = asked_at;
+        // Other tests can start a shell as well, but later.
+        let at = answered_at(&agent, None, now).filter(|at| *at <= started);
+        let expected = (answered && is_shell).then_some(started);
+        assert_eq!(at, expected, "{asked_at} {now}");
+    }
+    drop(shell.stdin.take());
+    shell.wait().unwrap();
+}
+
+fn started_name(children: &[process::Child], pid: u32) -> &str {
+    let child = children.iter().find(|child| child.pid == pid);
+    child.map_or("", |child| &child.name)
 }

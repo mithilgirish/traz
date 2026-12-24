@@ -546,7 +546,7 @@ The page follows along while they work. The number beside its name in the header
 
 | Status | What it means |
 |---|---|
-| `●` running | It works on a task. |
+| `●` running | It works on a task, or its subagents still do. |
 | `?` waiting | It needs you, for example to allow a command. |
 | `○` idle | Its chat is open, but has no task. |
 | `✓` completed | It is done with the task. |
@@ -583,11 +583,11 @@ traz agents clear        # remove the completed, failed, stopped and stale ones
 | Codex | yes | yes | yes | yes | |
 | OpenCode | yes | yes | yes | yes | yes |
 | Cursor | yes | | yes | yes | yes |
-| Antigravity | yes | | yes | yes | |
+| Antigravity | yes | yes | yes | yes | yes |
 | GitHub Copilot | yes | | yes | | |
 | Kiro (not on Windows) | yes | | | | |
 
-traz finds out about a crash with every tool.
+traz finds out about a crash with every tool. Claude Code and Antigravity also write down for themselves what they're doing, and traz reads that when it shows the list. So it knows, too, when you've answered a question or pressed `Esc`. In Codex, a command that you allowed counts as running after 3 seconds.
 
 ### Agents without hooks
 

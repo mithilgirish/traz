@@ -122,6 +122,34 @@ pub fn is_suspended(exit_code: i32) -> bool {
     (146..=150).contains(&exit_code)
 }
 
+/// What an agent does by the word of its own program. Some keep that in a file as
+/// long as they run. It holds until it changes, while [`LiveNews`] are only the
+/// moments that there is a hook for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnWord {
+    pub doing: Doing,
+    /// Since when, if that is known.
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// See [`OwnWord`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Doing {
+    /// It works, or its subagents do.
+    Works,
+    /// It cannot go on before the user answers.
+    Waits { what: Option<String> },
+    /// Its turn is over. Something that it started can still run in the
+    /// background.
+    Rests { in_background: bool },
+}
+
+/// How far a hook and the [`OwnWord`] about the same moment can be apart.
+const LAG: TimeDelta = TimeDelta::seconds(2);
+
+/// What is said about an agent that is done while something that it started is not.
+const IN_BACKGROUND: &str = "still busy in the background";
+
 /// Something that happened in a chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveNews {
@@ -141,6 +169,9 @@ pub enum LiveNews {
     GoesOn,
     /// The agent is done with the task. `note` is what is left to say.
     Finished { note: Option<String> },
+    /// The agent is done with its own part, and its subagents go on with the task.
+    /// `who` says how many.
+    LeftToOthers { who: String },
     /// The task ended with an error.
     Failed { why: Option<String> },
     /// The user stopped the agent.
@@ -214,7 +245,8 @@ pub struct LiveAgent {
     pub status: LiveStatus,
     /// What it was asked last, in one line.
     pub task: Option<String>,
-    /// What else there is to say about the status, such as the error.
+    /// What else there is to say about the status, such as the error. A running
+    /// agent has one only while others work on its task: its subagents.
     pub detail: Option<String>,
     pub workspace: String,
     pub project: Option<String>,
@@ -365,8 +397,12 @@ impl LiveAgent {
     /// say about the chat: it was closed before anything was asked in it.
     pub fn hear(&mut self, report: &LiveReport) -> bool {
         let at = report.at;
-        let is_of_chat = matches!(report.news, LiveNews::Opened | LiveNews::Closed { .. });
-        if !is_of_chat && report.turn.is_some() && report.turn == self.last_turn {
+        // A subagent in the background can still change files for an older turn.
+        let is_of_any_turn = matches!(
+            report.news,
+            LiveNews::Opened | LiveNews::Closed { .. } | LiveNews::Edited { .. }
+        );
+        if !is_of_any_turn && report.turn.is_some() && report.turn == self.last_turn {
             // The next turn was faster, say because its prompt was in a queue.
             return true;
         }
@@ -424,6 +460,8 @@ impl LiveAgent {
             {
                 self.goes_on(at);
             }
+            // Something in the background has ended, and it is still the same task.
+            LiveNews::Asked { task: None } if self.is_busy() => self.goes_on(at),
             LiveNews::Asked { task } | LiveNews::Works { task } => {
                 let ended_already = !is_other_turn && report.turn.is_some();
                 if let Some(task) = task {
@@ -458,10 +496,7 @@ impl LiveAgent {
             }
             LiveNews::NeedsUser { what } => {
                 if self.is_open() {
-                    self.status = LiveStatus::Waiting;
-                    self.detail.clone_from(what);
-                    self.task_started_at.get_or_insert(at);
-                    self.task_ended_at = None;
+                    self.waits(what, at);
                 }
             }
             LiveNews::GoesOn => {
@@ -472,13 +507,20 @@ impl LiveAgent {
             LiveNews::Finished { note } if can_end => {
                 self.end(LiveStatus::Completed, note.clone(), Some(at));
             }
+            LiveNews::LeftToOthers { who } if can_end => {
+                self.goes_on(at);
+                self.detail = Some(who.clone());
+            }
             LiveNews::Failed { why } if can_end => {
                 self.end(LiveStatus::Failed, why.clone(), Some(at));
             }
             LiveNews::Stopped if self.status.is_busy() || is_other_turn => {
                 self.end(LiveStatus::Stopped, None, Some(at));
             }
-            LiveNews::Finished { .. } | LiveNews::Failed { .. } | LiveNews::Stopped => {}
+            LiveNews::Finished { .. }
+            | LiveNews::LeftToOthers { .. }
+            | LiveNews::Failed { .. }
+            | LiveNews::Stopped => {}
             LiveNews::Closed { exit_code } => {
                 if !self.is_open() {
                     // The agent said so itself, and now the shell knows how.
@@ -506,7 +548,7 @@ impl LiveAgent {
                 if self.status == LiveStatus::Idle && self.task.is_none() {
                     return false;
                 }
-                self.ended_at = Some(at);
+                self.close(at);
             }
         }
         // The turn is the one that it works on, or that it ended last. An edit can
@@ -516,6 +558,7 @@ impl LiveAgent {
             LiveNews::Asked { .. }
                 | LiveNews::Works { .. }
                 | LiveNews::Finished { .. }
+                | LiveNews::LeftToOthers { .. }
                 | LiveNews::Failed { .. }
                 | LiveNews::Stopped
         );
@@ -523,6 +566,71 @@ impl LiveAgent {
             self.last_turn = std::mem::replace(&mut self.turn, report.turn.clone());
         }
         true
+    }
+
+    /// Bring it in line with the word of its own program, read `now`. There is no
+    /// hook for the answer to a question, and not in every tool one for a user who
+    /// stops the agent. If the program `is_gone`, no hook comes any more that would
+    /// know better.
+    pub fn agree_with(&mut self, word: &OwnWord, now: DateTime<Utc>, is_gone: bool) {
+        if is_gone && !matches!(word.doing, Doing::Rests { .. }) {
+            // It had no time to write down that it was done.
+            return;
+        }
+        let has_passed = |at: DateTime<Utc>| is_gone || now - at > LAG;
+        let is_settled = has_passed(self.updated_at);
+        let is_news = is_settled || word.since > Some(self.updated_at);
+        let at = word.since.unwrap_or(now);
+        match (&word.doing, self.status) {
+            // Another prompt was in its queue when the user stopped it.
+            (Doing::Works, LiveStatus::Waiting | LiveStatus::Stopped) if is_news => {
+                self.goes_on(at);
+            }
+            // It has not rested since. If it has, the user does something without
+            // a task, such as a command of their own.
+            (Doing::Works, LiveStatus::Completed)
+                if is_settled && word.since.is_none_or(|at| Some(at) <= self.task_ended_at) =>
+            {
+                let who = self.detail.take().unwrap_or(IN_BACKGROUND.to_owned());
+                self.goes_on(at);
+                self.detail = Some(who);
+            }
+            (Doing::Waits { what }, LiveStatus::Waiting) => {
+                // The hook can say more on it. But the one of Claude Code says of a
+                // question, too, that it needs a permission.
+                let known = self.detail.as_deref().unwrap_or_default();
+                if let Some(what) = what
+                    && !known.starts_with(what)
+                {
+                    self.detail = Some(what.clone());
+                }
+                return;
+            }
+            (Doing::Waits { .. }, LiveStatus::Idle) => return,
+            (Doing::Waits { what }, _) if is_news => self.waits(what, at),
+            // It has not heard of the task yet.
+            (Doing::Rests { .. }, _) if self.task_started_at > Some(at + LAG) => return,
+            (Doing::Rests { in_background }, status)
+                if is_settled && word.since.is_none_or(has_passed) =>
+            {
+                let note = in_background.then(|| IN_BACKGROUND.to_owned());
+                match status {
+                    LiveStatus::Running if self.detail.is_some() => {
+                        self.end(LiveStatus::Completed, note, Some(at));
+                    }
+                    LiveStatus::Running | LiveStatus::Waiting => {
+                        self.end(LiveStatus::Stopped, None, Some(at));
+                    }
+                    LiveStatus::Completed if !in_background => {
+                        self.detail = None;
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            _ => return,
+        }
+        self.updated_at = self.updated_at.max(at);
     }
 
     /// Its process is gone, or gave no sign of life for too long, which was found
@@ -539,8 +647,23 @@ impl LiveAgent {
             let detail = "its program ended before the task was done".to_owned();
             self.end(LiveStatus::Stale, Some(detail), last_sign);
         }
-        self.ended_at = Some(now);
+        self.close(now);
         true
+    }
+
+    fn close(&mut self, at: DateTime<Utc>) {
+        if self.status == LiveStatus::Completed {
+            // What still ran in the background has ended with it.
+            self.detail = None;
+        }
+        self.ended_at = Some(at);
+    }
+
+    fn waits(&mut self, what: &Option<String>, at: DateTime<Utc>) {
+        self.status = LiveStatus::Waiting;
+        self.detail.clone_from(what);
+        self.task_started_at.get_or_insert(at);
+        self.task_ended_at = None;
     }
 
     fn goes_on(&mut self, at: DateTime<Utc>) {
@@ -589,8 +712,10 @@ mod tests {
 
     /// A chat after `news`, one minute after the other, and whether it is kept.
     fn after(news: &[LiveNews]) -> (LiveAgent, bool) {
-        let mut agent = LiveAgent::new(&LiveReport::new("claude", "s1", LiveNews::Opened));
-        agent.started_at = start();
+        let mut agent = LiveAgent::new(&LiveReport {
+            at: start(),
+            ..LiveReport::new("claude", "s1", LiveNews::Opened)
+        });
         let mut kept = true;
         for (minute, news) in news.iter().enumerate() {
             let report = LiveReport {
@@ -969,6 +1094,193 @@ mod tests {
         let (agent, _) = after(&[hidden.clone(), hidden.clone(), ask, hidden]);
         assert_eq!(agent.status, LiveStatus::Running);
         assert_eq!(agent.task_started_at, Some(start()));
+    }
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        start() + TimeDelta::seconds(seconds)
+    }
+
+    fn works(since: Option<i64>) -> OwnWord {
+        let (doing, since) = (Doing::Works, since.map(at));
+        OwnWord { doing, since }
+    }
+
+    fn waits(since: i64) -> OwnWord {
+        let what = Some("may it?".to_owned());
+        let (doing, since) = (Doing::Waits { what }, Some(at(since)));
+        OwnWord { doing, since }
+    }
+
+    fn rests(since: i64, in_background: bool) -> OwnWord {
+        let (doing, since) = (Doing::Rests { in_background }, Some(at(since)));
+        OwnWord { doing, since }
+    }
+
+    /// The agent after its own program has said so, as somebody reads it at this
+    /// second.
+    fn told(agent: &LiveAgent, word: &OwnWord, second: i64) -> LiveAgent {
+        let mut agent = agent.clone();
+        agent.agree_with(word, at(second), false);
+        agent
+    }
+
+    #[test]
+    fn an_answer_that_no_hook_tells_of_is_in_its_own_word() {
+        let ask = LiveNews::NeedsUser { what: None };
+        let (asking, _) = after(&[asked("fix it"), ask]);
+        for (word, second, status) in [
+            (works(Some(61)), 62, LiveStatus::Running),
+            // It worked until it asked, and that can still be written there.
+            (works(Some(0)), 61, LiveStatus::Waiting),
+            (works(Some(0)), 63, LiveStatus::Running),
+            (works(None), 61, LiveStatus::Waiting),
+            (works(None), 63, LiveStatus::Running),
+            (waits(60), 90, LiveStatus::Waiting),
+        ] {
+            let agent = told(&asking, &word, second);
+            assert_eq!(agent.status, status, "{word:?} {second}");
+            assert_eq!(agent.task_started_at, Some(start()));
+        }
+        // It can also ask before its hook has said so.
+        let (at_work, _) = after(&[asked("fix it")]);
+        let agent = told(&at_work, &waits(30), 31);
+        assert_eq!(agent.state(at(40)), "waiting for the user for 10s");
+        assert_eq!(agent.detail.as_deref(), Some("may it?"));
+        assert_eq!(told(&agent, &waits(30), 50), agent, "it is no news");
+        for (heard, what) in [
+            (Some("may it? It wants to delete a file."), None),
+            (Some("something else"), Some("may it?")),
+            (None, Some("may it?")),
+        ] {
+            let ask = LiveNews::NeedsUser {
+                what: heard.map(str::to_owned),
+            };
+            let (asking, _) = after(&[asked("fix it"), ask]);
+            let agent = told(&asking, &waits(60), 60);
+            assert_eq!(agent.detail.as_deref(), what.or(heard));
+        }
+        // Without a task, there is nothing to go on with.
+        let (idle, _) = after(&[LiveNews::Opened]);
+        for word in [waits(30), works(Some(30)), rests(30, false)] {
+            assert_eq!(told(&idle, &word, 60), idle);
+        }
+    }
+
+    #[test]
+    fn a_user_can_stop_it_without_a_hook() {
+        let (at_work, _) = after(&[LiveNews::Opened, asked("fix it")]);
+        let agent = told(&at_work, &rests(90, false), 100);
+        assert_eq!(agent.status, LiveStatus::Stopped);
+        assert_eq!(agent.duration(at(100)), Some(TimeDelta::seconds(30)));
+        assert_eq!(told(&agent, &rests(90, false), 120), agent);
+
+        for (word, second) in [
+            // The hook for the end of the task can still come.
+            (rests(90, false), 91),
+            // It rested before the task, and does not know of it yet.
+            (rests(30, false), 100),
+            (works(Some(59)), 100),
+        ] {
+            assert_eq!(told(&at_work, &word, second), at_work, "{word:?}");
+        }
+
+        // The hook for the next prompt came first: it was in the queue.
+        let agent = told(&agent, &works(Some(90)), 100);
+        assert_eq!(agent.status, LiveStatus::Running);
+        assert_eq!(agent.duration(at(100)), Some(TimeDelta::seconds(40)));
+    }
+
+    #[test]
+    fn what_goes_on_in_the_background_is_not_done() {
+        let note = "1 task still runs in the background";
+        let finished = LiveNews::Finished {
+            note: Some(note.into()),
+        };
+        let (ended, _) = after(&[asked("fix it"), finished]);
+        // It is still at work, or has only not written down yet that it is not.
+        assert_eq!(told(&ended, &works(Some(0)), 61), ended);
+        let agent = told(&ended, &works(Some(0)), 70);
+        assert_eq!(agent.state(at(70)), "running for 1m 10s");
+        assert_eq!(agent.detail.as_deref(), Some(note));
+        // Then nobody has stopped it.
+        for (in_background, note) in [(false, None), (true, Some(IN_BACKGROUND))] {
+            let agent = told(&agent, &rests(80, in_background), 90);
+            assert_eq!(agent.state(at(90)), "completed 10s ago after 1m 20s");
+            assert_eq!(agent.detail.as_deref(), note);
+        }
+        // A command of the user is no part of the task.
+        assert_eq!(told(&ended, &works(Some(75)), 90), ended);
+
+        // The note goes with what it was about.
+        assert_eq!(told(&ended, &rests(60, true), 90), ended);
+        let agent = told(&ended, &rests(80, false), 90);
+        assert_eq!(
+            (agent.status, &agent.detail),
+            (LiveStatus::Completed, &None)
+        );
+        assert_eq!(agent.task_ended_at, ended.task_ended_at);
+        let mut left = ended.clone();
+        left.hear(&LiveReport::new("claude", "s1", closed()));
+        let mut lost = ended;
+        assert!(lost.lost(at(90), None));
+        for agent in [left, lost] {
+            assert_eq!((agent.status, agent.detail), (LiveStatus::Completed, None));
+        }
+    }
+
+    #[test]
+    fn a_program_that_is_gone_does_not_work_any_more() {
+        let (ended, _) = after(&[asked("fix it"), done()]);
+        let (at_work, _) = after(&[asked("fix it")]);
+        for (agent, word, status) in [
+            // It was killed before it could write that it was done.
+            (&ended, works(None), LiveStatus::Completed),
+            (&at_work, waits(60), LiveStatus::Running),
+            // No hook comes any more.
+            (&at_work, rests(60, false), LiveStatus::Stopped),
+        ] {
+            let mut agent = agent.clone();
+            agent.agree_with(&word, at(61), true);
+            assert_eq!(agent.status, status, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_goes_on_as_long_as_its_subagents_do() {
+        let left = LiveNews::LeftToOthers {
+            who: "1 subagent still works".into(),
+        };
+        let woken = LiveNews::Asked { task: None };
+        let news = [asked("fix it"), left, woken, done()];
+        let (agent, _) = after(&news[..2]);
+        assert!(agent.is_busy());
+        assert_eq!(agent.detail.as_deref(), Some("1 subagent still works"));
+        // Then the agent takes in what they say.
+        let (agent, _) = after(&news[..3]);
+        assert_eq!((agent.status, agent.detail), (LiveStatus::Running, None));
+        let (agent, _) = after(&news);
+        assert_eq!(agent.status, LiveStatus::Completed);
+        assert_eq!(agent.duration(at(0)), Some(TimeDelta::minutes(3)));
+        // One that the user has stopped is not at work again.
+        let (agent, _) = after(&[asked("fix it"), LiveNews::Stopped, news[1].clone()]);
+        assert_eq!(agent.status, LiveStatus::Stopped);
+    }
+
+    #[test]
+    fn an_edit_for_an_older_turn_counts() {
+        let edit = LiveNews::Edited {
+            file: "cart.rs".into(),
+        };
+        let news = [("a", asked("one")), ("b", asked("two")), ("a", edit)];
+        let mut agent = LiveAgent::new(&LiveReport::new("claude", "s1", LiveNews::Opened));
+        for (turn, news) in news {
+            agent.hear(&LiveReport {
+                turn: Some(turn.into()),
+                ..LiveReport::new("claude", "s1", news)
+            });
+        }
+        assert_eq!(agent.files, ["cart.rs"]);
+        assert_eq!(agent.task.as_deref(), Some("two"));
     }
 
     #[test]

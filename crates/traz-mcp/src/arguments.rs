@@ -172,7 +172,7 @@ pub(crate) fn nothing_changed(tool: &str) -> &'static str {
     }
 }
 
-fn only_reads(tool: &str) -> bool {
+pub(crate) fn only_reads(tool: &str) -> bool {
     nothing_changed(tool).is_empty()
 }
 

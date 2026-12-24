@@ -34,6 +34,8 @@ When a tool connects, traz sends it short instructions: read the latest events a
 
 Three more are off by default because they may change: `traz_timeline`, `traz_delete` and `traz_compress`. Set `TRAZ_EXPERIMENTAL=1` in the server's environment to turn them on.
 
+From v0.1.2, the tools that only read are marked as such (`readOnlyHint`). Codex asks you before it calls any other tool, and `codex exec`, which can't ask, doesn't call it.
+
 ### Shorter output
 
 `traz_recent`, `traz_context` and `traz_recap` take `format: "dense"`, which returns one compact line per event instead of markdown, or `format: "toon"` (TOON encoding). Agents that read history often should use it. `max_tokens` cuts the output to a budget, and `deduplicate: true` merges near-duplicate events.

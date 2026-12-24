@@ -8,7 +8,7 @@ use traz_core::note::parse_note_id;
 use traz_core::prompt::parse_prompt_id;
 use traz_db::Db;
 
-use crate::arguments::{self, Arguments, nothing_changed};
+use crate::arguments::{self, Arguments, nothing_changed, only_reads};
 use crate::session::McpSession;
 use crate::{active, notes, prompts, search, show};
 
@@ -241,6 +241,13 @@ fn offered_tools(db: &Db, session: &McpSession) -> Value {
         }
         if db.config.saves_prompts() {
             tools.push(prompts::definition());
+        }
+        for tool in tools {
+            if tool["name"].as_str().is_some_and(only_reads) {
+                // Codex asks the user before it calls any other tool, and where it
+                // cannot ask, as in `codex exec`, it does not call it.
+                tool["annotations"] = json!({ "readOnlyHint": true });
+            }
         }
     }
     tools
@@ -2707,7 +2714,10 @@ mod tests {
                 (is_error(&res), text(&res).to_owned())
             };
             let nothing = nothing_changed(name);
-            assert_eq!(nothing.is_empty(), READING_TOOLS.contains(&name), "{name}");
+            let only_reads = READING_TOOLS.contains(&name);
+            assert_eq!(nothing.is_empty(), only_reads, "{name}");
+            let hint = &tool["annotations"]["readOnlyHint"];
+            assert_eq!(hint.as_bool(), only_reads.then_some(true), "{name}");
 
             let properties = tool["inputSchema"]["properties"].as_object().unwrap();
             let required = tool["inputSchema"]["required"].as_array();

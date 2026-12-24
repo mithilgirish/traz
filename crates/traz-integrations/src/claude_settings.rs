@@ -38,7 +38,8 @@ const HOOKS: [(&str, Option<&str>, &str, u64); 4] = [
 /// file if it does not know one of them.
 ///
 /// There is one for a task that the user stops, but only since 2.1.335, and
-/// versions a little older ask about it at every start. The chat tells it too.
+/// versions a little older ask about it at every start. The chat tells it too, and
+/// so does the file that `crate::live` reads.
 const LIVE_HOOKS: [(&str, [u32; 3]); 3] = [
     ("Notification", [0, 0, 0]),
     ("SessionEnd", [1, 0, 85]),

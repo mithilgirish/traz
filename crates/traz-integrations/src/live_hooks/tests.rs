@@ -159,7 +159,11 @@ fn the_hooks_of_others_stay_where_they_are() {
         file["traz"]["Stop"][0]["command"],
         "/opt/traz hook agy Stop"
     );
-    assert_eq!(file["traz"].as_object().unwrap().len(), 4);
+    let edits = &file["traz"]["PostToolUse"][0];
+    assert_eq!(edits["matcher"], "write_file|edit_file");
+    let command = "/opt/traz hook agy PostToolUse";
+    assert_eq!(edits["hooks"][0]["command"], command);
+    assert_eq!(file["traz"].as_object().unwrap().len(), 5);
 }
 
 #[test]
