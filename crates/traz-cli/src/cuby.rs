@@ -236,6 +236,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
                 diff: None,
                 branch_name: branch,
                 parent_event_id: None,
+                supersedes: None,
                 is_checkpoint: None,
                 agent_id: None,
                 timestamp: chrono::Utc::now(),

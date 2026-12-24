@@ -72,6 +72,12 @@ pub struct Event {
     /// When the event was stored in the database.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<DateTime<Utc>>,
+
+    /// The UUID of the earlier event that this one replaces, such as a decision
+    /// that changed. An export keeps it, because events get other IDs in an
+    /// import. It says nothing about `parent_event_id`, the order of events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
 }
 
 impl Event {
@@ -102,6 +108,7 @@ impl Event {
             agent_id: None,
             timestamp: timestamp.unwrap_or_else(Utc::now),
             created_at: None,
+            supersedes: None,
         }
     }
 
@@ -144,6 +151,12 @@ impl Event {
     /// Builder-style setter for session ID.
     pub fn with_session(mut self, session_id: String) -> Self {
         self.session_id = Some(session_id);
+        self
+    }
+
+    /// This event replaces `older`.
+    pub fn with_superseded(mut self, older: &Event) -> Self {
+        self.supersedes = Some(older.uuid.clone());
         self
     }
 

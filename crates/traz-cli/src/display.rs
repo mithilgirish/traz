@@ -197,8 +197,9 @@ pub fn print_events_json(events: &[Event]) {
     println!("{}", json);
 }
 
-/// Print full details of a single event (for `traz show`)
-pub fn print_event_detail(event: &Event) {
+/// Print full details of a single event (for `traz show`): `older` is the one
+/// that it replaces, and `newer` are those that replace it.
+pub fn print_event_detail(event: &Event, older: Option<&Event>, newer: &[Event]) {
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = get_colors();
     let icon = type_icon(&event.event_type);
@@ -241,6 +242,21 @@ pub fn print_event_detail(event: &Event) {
         println!(
             "  {DIM}├──{RESET} {DIM}Session:{RESET}   {YELLOW}{}{RESET}",
             session
+        );
+    }
+
+    let reference = |event: &Event| {
+        let title = shorten(&one_line(&event.title), LINE_TITLE_LEN);
+        format!("{CYAN}#{}{RESET} {title}", event.id.unwrap_or_default())
+    };
+    if event.supersedes.is_some() {
+        let older = older.map_or("an event that was deleted".to_owned(), reference);
+        println!("  {DIM}├──{RESET} {DIM}Replaces:{RESET}  {older}");
+    }
+    for newer in newer {
+        println!(
+            "  {DIM}├──{RESET} {DIM}Replaced by:{RESET} {}",
+            reference(newer)
         );
     }
 
@@ -488,7 +504,10 @@ mod tests {
         print_event(&event);
         print_events(std::slice::from_ref(&event));
         print_events_json(std::slice::from_ref(&event));
-        print_event_detail(&event);
+        print_event_detail(&event, None, &[]);
+        let newer = event.clone().with_superseded(&event);
+        print_event_detail(&newer, Some(&event), std::slice::from_ref(&event));
+        print_event_detail(&newer, None, &[]);
         print_context("# Header\n## Subheader\n### Small\n- **bullet**\n**bold**\nregular text");
         print_empty("No events found");
         print_success("Done!");

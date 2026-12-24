@@ -36,7 +36,7 @@ impl Db {
     /// Get a single event by its ID.
     pub async fn get_event(&self, id: i64) -> Result<Option<Event>> {
         let stmt = self.conn.prepare(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
              FROM events WHERE id = ?1",
         ).await?;
         let mut rows = stmt.query(libsql::params![id]).await?;
@@ -70,7 +70,7 @@ impl Db {
     /// The events with these IDs, newest first.
     pub async fn events_with(&self, ids: &[i64]) -> Result<Vec<Event>> {
         let stmt = self.conn.prepare(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
              FROM events WHERE id IN (SELECT value FROM json_each(?1))
              ORDER BY timestamp DESC, id DESC",
         ).await?;
@@ -99,7 +99,7 @@ impl Db {
     pub async fn get_recent_events(&self, limit: u32) -> Result<Vec<Event>> {
         let limit = limit.min(MAX_RESULTS);
         let stmt = self.conn.prepare(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
              FROM events ORDER BY timestamp DESC LIMIT ?1",
         ).await?;
         let rows = stmt.query(libsql::params![limit]).await?;
@@ -112,7 +112,7 @@ impl Db {
     /// loading a longer list keeps the shorter one as its start.
     pub async fn get_latest_events(&self, limit: u32) -> Result<Vec<Event>> {
         let stmt = self.conn.prepare(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
              FROM events ORDER BY timestamp DESC, id DESC LIMIT ?1",
         ).await?;
         let rows = stmt.query(libsql::params![limit]).await?;
@@ -191,7 +191,7 @@ impl Db {
     ) -> Result<Vec<Event>> {
         let limit = limit.min(MAX_RESULTS);
         let stmt = self.conn.prepare(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
              FROM events 
              WHERE branch_name = ?1
              ORDER BY timestamp DESC LIMIT ?2",
@@ -216,7 +216,7 @@ impl Db {
 
         if !fts_query.is_empty() {
             sql = String::from(
-                "SELECT e.id, e.uuid, e.tool, e.type, e.title, e.summary, e.files, e.metadata, e.tags, e.session_id, e.diff, e.branch_name, e.parent_event_id, e.is_checkpoint, e.agent_id, e.timestamp, e.created_at
+                "SELECT e.id, e.uuid, e.tool, e.type, e.title, e.summary, e.files, e.metadata, e.tags, e.session_id, e.diff, e.branch_name, e.parent_event_id, e.is_checkpoint, e.agent_id, e.timestamp, e.created_at, e.supersedes
                  FROM events e
                  JOIN events_fts ON e.id = events_fts.rowid
                  WHERE events_fts MATCH ?1"
@@ -233,7 +233,7 @@ impl Db {
             params.push(libsql::Value::from(limit));
         } else {
             sql = String::from(
-                "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+                "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
                  FROM events
                  WHERE 1=1"
             );
@@ -260,7 +260,7 @@ impl Db {
     ) -> Result<Vec<Event>> {
         let limit = limit.min(MAX_RESULTS);
         let mut sql = String::from(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at FROM events",
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes FROM events",
         );
         let mut conditions: Vec<String> = Vec::new();
 
@@ -307,7 +307,7 @@ impl Db {
     pub async fn get_timeline(&self, limit: u32) -> Result<Vec<Event>> {
         let limit = limit.min(MAX_RESULTS);
         let stmt = self.conn.prepare(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
              FROM events ORDER BY timestamp ASC LIMIT ?1",
         ).await?;
         let rows = stmt.query(libsql::params![limit]).await?;
@@ -318,7 +318,7 @@ impl Db {
     /// so backups are never silently truncated at `MAX_RESULTS`.
     pub async fn get_all_events(&self) -> Result<Vec<Event>> {
         let stmt = self.conn.prepare(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
              FROM events ORDER BY timestamp ASC, id ASC",
         ).await?;
         let rows = stmt.query(()).await?;
@@ -328,7 +328,7 @@ impl Db {
     /// Get a single event by its UUID.
     pub async fn get_event_by_uuid(&self, uuid: &str) -> Result<Option<Event>> {
         let stmt = self.conn.prepare(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
              FROM events WHERE uuid = ?1",
         ).await?;
         let mut rows = stmt.query(libsql::params![uuid]).await?;
@@ -339,11 +339,34 @@ impl Db {
         }
     }
 
+    /// The event `id`, for a new one that replaces it.
+    pub async fn event_to_supersede(&self, id: i64) -> Result<Event> {
+        match self.get_event(id).await? {
+            Some(event) if !event.uuid.is_empty() => Ok(event),
+            _ => anyhow::bail!("Event #{id} not found, so no event can supersede it."),
+        }
+    }
+
+    /// The event that `event` replaces, and those that replace `event`, oldest
+    /// first. The first is `None` as well if that event was deleted.
+    pub async fn superseded(&self, event: &Event) -> Result<(Option<Event>, Vec<Event>)> {
+        let older = match &event.supersedes {
+            Some(uuid) => self.get_event_by_uuid(uuid).await?,
+            None => None,
+        };
+        let stmt = self.conn.prepare(
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
+             FROM events WHERE supersedes = ?1 ORDER BY id",
+        ).await?;
+        let rows = stmt.query([event.uuid.as_str()]).await?;
+        Ok((older, collect_events(rows).await?))
+    }
+
     /// Get events for a specific session.
     pub async fn get_session_events(&self, session_id: &str, limit: u32) -> Result<Vec<Event>> {
         let limit = limit.min(MAX_RESULTS);
         let stmt = self.conn.prepare(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
              FROM events WHERE session_id = ?1 ORDER BY timestamp DESC LIMIT ?2",
         ).await?;
         let rows = stmt.query(libsql::params![session_id, limit]).await?;
@@ -630,7 +653,7 @@ impl Db {
         let ids: Vec<String> = top_matches.iter().map(|(id, _)| id.to_string()).collect();
         let placeholders = ids.join(",");
         let sql = format!(
-            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at 
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes 
              FROM events WHERE id IN ({})",
             placeholders
         );
@@ -811,14 +834,21 @@ fn append_filter_predicates(
     }
 
     if let Some(tag) = filters.tag {
+        // Tags are shown as #auth, and can be written like that, too.
         let escaped = tag
+            .trim()
+            .trim_start_matches('#')
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
-        let like_pat = format!("%\"{}\"%", escaped);
-        sql.push_str(&format!(" AND {}tags LIKE ?{} ESCAPE '\\'", pfx, param_idx));
-        params.push(libsql::Value::from(like_pat));
-        *param_idx += 1;
+        sql.push_str(&format!(
+            " AND ({pfx}tags LIKE ?{} ESCAPE '\\' OR {pfx}tags LIKE ?{} ESCAPE '\\')",
+            *param_idx,
+            *param_idx + 1
+        ));
+        params.push(libsql::Value::from(format!("%\"{escaped}\"%")));
+        params.push(libsql::Value::from(format!("%\"#{escaped}\"%")));
+        *param_idx += 2;
     }
 
     if let Some(since) = filters.since {

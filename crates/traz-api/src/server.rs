@@ -35,6 +35,8 @@ struct EventPayload {
     diff: Option<String>,
     branch_name: Option<String>,
     parent_event_id: Option<i64>,
+    /// The ID of the event that this one replaces.
+    supersedes: Option<i64>,
     is_checkpoint: Option<bool>,
     agent_id: Option<String>,
 }
@@ -250,7 +252,13 @@ async fn create_event(
 
     let db_clone = state.db.clone();
     let event_uuid = event.uuid.clone();
-    let result = db_clone.insert_event(&event).await;
+    let result = async {
+        if let Some(id) = payload.supersedes {
+            event = event.with_superseded(&db_clone.event_to_supersede(id).await?);
+        }
+        db_clone.insert_event(&event).await
+    }
+    .await;
 
     match result {
         Ok(id) => (
@@ -476,6 +484,36 @@ mod tests {
         assert_eq!(body_json["status"], "ok");
         assert_eq!(body_json["service"], "traz");
 
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn an_event_can_replace_another() {
+        let (db, test_dir) = setup_test_env("supersedes").await;
+        let app = create_router(db.clone(), TEST_TOKEN);
+        for (title, supersedes, status) in [
+            ("Use SQLite", None, StatusCode::CREATED),
+            ("Use libSQL", Some(1), StatusCode::CREATED),
+            ("Use Redis", Some(99), StatusCode::BAD_REQUEST),
+        ] {
+            let event = serde_json::json!({
+                "tool": "cursor", "type": "decision", "title": title, "supersedes": supersedes
+            });
+            let request = Request::builder()
+                .method("POST")
+                .uri("/events")
+                .header(header::HOST, "localhost:3000")
+                .header(header::AUTHORIZATION, BEARER)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(event.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{title}");
+        }
+        let new = db.get_event(2).await.unwrap().unwrap();
+        let (older, _) = db.superseded(&new).await.unwrap();
+        assert_eq!(older.unwrap().title, "Use SQLite");
+        assert_eq!(db.count_events().await.unwrap(), 2);
         cleanup_test_env(test_dir);
     }
 

@@ -194,7 +194,8 @@ impl Db {
                 is_checkpoint BOOLEAN DEFAULT FALSE,
                 agent_id    TEXT,
                 timestamp   TEXT    NOT NULL,
-                created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                supersedes  TEXT
             );",
             )
             .await?;
@@ -218,6 +219,7 @@ impl Db {
             mark_legacy_checkpoints(&self.conn, "events").await?;
         }
         self.add_column_if_missing("agent_id", "TEXT").await?;
+        self.add_column_if_missing("supersedes", "TEXT").await?;
 
         // Step 3: Create indexes (safe now that all columns exist)
         self.conn
@@ -229,7 +231,9 @@ impl Db {
                  CREATE INDEX IF NOT EXISTS idx_events_is_checkpoint ON events(is_checkpoint);
                  CREATE INDEX IF NOT EXISTS idx_events_parent_event_id ON events(parent_event_id);
                  CREATE INDEX IF NOT EXISTS idx_events_agent_id     ON events(agent_id);
-                 CREATE INDEX IF NOT EXISTS idx_events_uuid         ON events(uuid);",
+                 CREATE INDEX IF NOT EXISTS idx_events_uuid         ON events(uuid);
+                 CREATE INDEX IF NOT EXISTS idx_events_supersedes   ON events(supersedes)
+                     WHERE supersedes IS NOT NULL;",
             )
             .await?;
 

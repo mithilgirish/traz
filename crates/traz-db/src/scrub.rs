@@ -181,6 +181,7 @@ const TABLES: [Table; 3] = [
             name("session_id", "session", Format::Text),
             name("branch_name", "branch", Format::Text),
             name("agent_id", "agent", Format::Text),
+            name("supersedes", "replaced event", Format::Text),
         ],
     },
     Table {

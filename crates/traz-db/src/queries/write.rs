@@ -1,6 +1,8 @@
 use crate::database::Db;
 use crate::queries::dag::{relink_and_delete, select_doomed};
-use crate::queries::helpers::{MAX_FIELD_LEN, MAX_FILES_COUNT, MAX_SUMMARY_LEN, validate_field};
+use crate::queries::helpers::{
+    MAX_FIELD_LEN, MAX_FILES_COUNT, MAX_SUMMARY_LEN, MAX_TAGS_COUNT, validate_field,
+};
 use anyhow::Result;
 use traz_core::Event;
 
@@ -47,6 +49,22 @@ impl Db {
             for f in files {
                 validate_field("file path", f, MAX_FIELD_LEN)?;
             }
+        }
+
+        if let Some(ref tags) = event.tags {
+            anyhow::ensure!(
+                tags.len() <= MAX_TAGS_COUNT,
+                "Too many tags (max {MAX_TAGS_COUNT})"
+            );
+        }
+        // A hook that knows no session records an empty one.
+        let labels = event.tags.iter().flatten().map(|tag| ("tag", tag));
+        let labels = labels.chain(event.session_id.iter().map(|id| ("session_id", id)));
+        for (name, label) in labels.filter(|(_, label)| !label.trim().is_empty()) {
+            validate_field(name, label, MAX_FIELD_LEN)?;
+        }
+        if let Some(ref uuid) = event.supersedes {
+            validate_field("supersedes", uuid, MAX_FIELD_LEN)?;
         }
 
         let files_json = event
@@ -138,8 +156,8 @@ impl Db {
         }
 
         tx.execute(
-            "INSERT INTO events (uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO events (uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, supersedes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             libsql::params![
                 event.uuid.clone(),
                 event.tool.clone(),
@@ -156,6 +174,7 @@ impl Db {
                 event.is_checkpoint.unwrap_or(false),
                 event.agent_id.clone(),
                 event.timestamp.to_rfc3339(),
+                event.supersedes.clone(),
             ],
         )
         .await?;

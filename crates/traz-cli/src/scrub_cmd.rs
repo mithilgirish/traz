@@ -779,9 +779,15 @@ mod tests {
         let db = change_file(db, |file| {
             let page = usize::from(u16::from_be_bytes([file[16], file[17]]));
             let at = place_of("the end of it", file) / page * page;
-            // The page before is not known, but all of them have this text.
-            for start in (page..at).step_by(page).skip(at / page / 2) {
-                file[start..start + page].fill(0xff);
+            // Other pages can lie between those with this text. The first of
+            // them also holds the rest of the event.
+            let has_text = |start: &usize| {
+                let mut words = file[*start..start + page].windows(10);
+                words.any(|part| part == b"many words")
+            };
+            let pages: Vec<usize> = (page..at).step_by(page).filter(has_text).collect();
+            for start in &pages[pages.len() / 2..] {
+                file[*start..start + page].fill(0xff);
             }
         })
         .await;

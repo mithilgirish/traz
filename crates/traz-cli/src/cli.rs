@@ -187,6 +187,10 @@ pub enum Commands {
         #[arg(long)]
         session: Option<String>,
 
+        /// ID of the earlier event that this one replaces
+        #[arg(long, value_name = "ID")]
+        supersedes: Option<i64>,
+
         /// Capture uncommitted git diff automatically
         #[arg(long, default_value_t = false)]
         diff: bool,
