@@ -308,7 +308,10 @@ pub async fn handle_hook_with(
                     traz_core::OutputFormat::Markdown,
                     None,
                     false,
-                    branch_filter,
+                    &traz_db::SearchFilters {
+                        branch_names: branch_filter,
+                        ..Default::default()
+                    },
                 )
                 .await
             {

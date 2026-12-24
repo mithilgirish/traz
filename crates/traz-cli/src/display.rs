@@ -1,6 +1,6 @@
 use std::io::IsTerminal;
 use std::sync::OnceLock;
-use traz_core::{Event, EventOwner};
+use traz_core::Event;
 
 static COLOR_SUPPORTED: OnceLock<bool> = OnceLock::new();
 
@@ -111,7 +111,9 @@ pub fn print_event(event: &Event) {
 
     println!(
         "  {CYAN}◆{RESET}  {icon}  {BOLD}{}{RESET}  {DIM}[{CYAN}{}{RESET}{DIM} · {}{DIM}]{RESET}",
-        event.title, event.tool, rel,
+        event.title,
+        event.owner(),
+        rel,
     );
     println!(
         "  {DIM}│{RESET}  {DIM}type:{RESET}  {MAGENTA}{}{RESET}",
@@ -173,8 +175,7 @@ fn event_line(event: &Event) -> String {
         title.truncate(end);
         title.push('…');
     }
-    let owner = EventOwner::new(event.tool.as_str()).with_agent(event.agent_id.clone());
-    let mut origin = vec![owner.to_string()];
+    let mut origin = vec![event.owner().to_string()];
     origin.extend(event.branch_name.clone());
     origin.push(relative_time(&event.timestamp));
     format!(
@@ -220,7 +221,7 @@ pub fn print_event_detail(event: &Event, older: Option<&Event>, newer: &[Event])
     );
     println!(
         "  {DIM}├──{RESET} {DIM}Tool:{RESET}      {CYAN}{}{RESET}",
-        event.tool
+        event.owner()
     );
     println!(
         "  {DIM}├──{RESET} {DIM}Type:{RESET}      {MAGENTA}{}{RESET}",

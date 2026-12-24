@@ -185,14 +185,15 @@ fn one_line(text: &str) -> String {
 
 /// Format a single event in dense single-line format.
 ///
-/// Format: `#{id} [{age}] {tool}|{type}|{title}|{files}`
+/// Format: `#{id} [{age}] {tool}|{type}|{title}|{files}`, with `{tool}/{agent}`
+/// for an event of a subagent.
 /// Example: `#15 [2d] cursor|bf|Fixed JWT refresh|auth.rs,middleware.rs`
 pub fn format_event_dense(event: &Event) -> String {
     let age = compact_relative_time(&event.timestamp);
     let typ = abbreviate_type(&event.event_type);
 
     let mut parts = vec![
-        format!("{}[{age}] {}", id_prefix(event), event.tool),
+        format!("{}[{age}] {}", id_prefix(event), event.owner()),
         typ.to_string(),
         event.title.clone(),
     ];
@@ -419,7 +420,7 @@ pub fn build_optimized_context(
                         format!(
                             "{}[{age}] {}|{typ}|{}",
                             id_prefix(event),
-                            event.tool,
+                            event.owner(),
                             event.title
                         )
                     }
@@ -438,7 +439,7 @@ pub fn build_optimized_context(
                         format!(
                             "{}[{age}] {}|{typ}|{}{summary_bit}",
                             id_prefix(event),
-                            event.tool,
+                            event.owner(),
                             event.title
                         )
                     }
@@ -463,7 +464,7 @@ pub fn build_optimized_context(
                     "{}{} [{}] — {ts}",
                     id_prefix(event),
                     event.title,
-                    event.tool
+                    event.owner()
                 );
                 let title_line = format!("### {}\n", one_line(&title));
 
@@ -555,7 +556,7 @@ pub fn build_optimized_context(
             struct ToonEvent<'a> {
                 #[serde(skip_serializing_if = "Option::is_none")]
                 id: Option<i64>,
-                tool: &'a str,
+                tool: String,
                 #[serde(rename = "type")]
                 event_type: &'a str,
                 title: &'a str,
@@ -588,7 +589,7 @@ pub fn build_optimized_context(
 
                 let toon_event = ToonEvent {
                     id: event.id,
-                    tool: &event.tool,
+                    tool: event.owner().to_string(),
                     event_type: abbreviate_type(&event.event_type),
                     title: &event.title,
                     age: compact_relative_time(&event.timestamp),
@@ -709,6 +710,34 @@ mod tests {
         b.consume("hello world test"); // ~5 tokens
         assert!(b.remaining() < 100);
         assert!(!b.is_exhausted());
+    }
+
+    #[test]
+    fn every_format_names_the_subagent() {
+        let [tool, kind, title] = ["cursor", "decision", "Use libSQL"].map(String::from);
+        let event = Event::new(tool, kind, title, None, None, None);
+        for (event, owner) in [
+            (event.clone(), "cursor"),
+            (event.with_agent("planner".to_owned()), "cursor/planner"),
+        ] {
+            for format in [
+                OutputFormat::Markdown,
+                OutputFormat::Dense,
+                OutputFormat::Toon,
+            ] {
+                for max_tokens in [80, usize::MAX] {
+                    let mut budget = TokenBudget::new(max_tokens);
+                    let events = vec![event.clone()];
+                    let text = build_optimized_context(events, format, &mut budget, false, None);
+                    assert!(text.contains(owner), "{text}");
+                    assert_eq!(
+                        text.contains("planner"),
+                        owner.contains("planner"),
+                        "{text}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

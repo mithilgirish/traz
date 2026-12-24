@@ -296,20 +296,24 @@ async fn run_command(
         Commands::Recent {
             limit,
             tool,
+            agent_id,
             event_type,
             json,
             dense,
             budget,
             deduplicate,
         } => {
-            let events = if tool.is_some() || event_type.is_some() {
-                db.get_filtered_events(limit, tool, event_type, None, None)
-                    .await?
-            } else {
-                db.get_recent_events(limit).await?
+            let filters = traz_db::SearchFilters {
+                event_types: event_type.as_deref().into_iter().collect(),
+                ..written_by(&tool, &agent_id)
             };
+            let events = db.get_filtered_events(limit, &filters).await?;
             if events.is_empty() {
-                print_empty("No events yet. Add one with `traz add`.");
+                print_empty(if filters.whose().is_some() || event_type.is_some() {
+                    "No events match these filters."
+                } else {
+                    "No events yet. Add one with `traz add`."
+                });
             } else if json {
                 print_events_json(&events);
             } else if dense {
@@ -333,20 +337,28 @@ async fn run_command(
             }
         }
 
-        Commands::Recap { hours } => {
+        Commands::Recap {
+            hours,
+            tool,
+            agent_id,
+        } => {
             #[allow(non_snake_case, unused_variables)]
             let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
             let limit = 100;
             let since = chrono::Utc::now()
                 - chrono::Duration::try_hours(hours as i64).unwrap_or(chrono::Duration::zero());
-            let events = db
-                .get_filtered_events(limit, None, None, Some(since), None)
-                .await?;
+            let filters = traz_db::SearchFilters {
+                since: Some(since),
+                ..written_by(&tool, &agent_id)
+            };
+            let events = db.get_filtered_events(limit, &filters).await?;
             if events.is_empty() {
-                print_empty(&format!(
-                    "No events found in the last {} hours. You're starting fresh!",
-                    hours
-                ));
+                print_empty(&match filters.whose() {
+                    Some(whose) => format!("No events of {whose} in the last {hours} hours."),
+                    None => {
+                        format!("No events found in the last {hours} hours. You're starting fresh!")
+                    }
+                });
             } else {
                 print_header(&format!("Morning Recap (Last {} hours)", hours));
                 print_events(&events);
@@ -375,6 +387,7 @@ async fn run_command(
             query,
             limit,
             tool,
+            agent_id,
             event_type,
             tag,
             since,
@@ -395,7 +408,6 @@ async fn run_command(
             };
             let branch_refs: Vec<&str> = branch_refs_owned.iter().map(|s| s.as_str()).collect();
             let filters = traz_db::SearchFilters {
-                tools: tool.as_deref().into_iter().collect(),
                 event_types: event_type.as_deref().into_iter().collect(),
                 tag: tag.as_deref(),
                 since: since_dt,
@@ -404,6 +416,7 @@ async fn run_command(
                 } else {
                     Some(branch_refs)
                 },
+                ..written_by(&tool, &agent_id)
             };
 
             let results = db.hybrid_search(&query, &filters, limit).await?;
@@ -440,7 +453,10 @@ async fn run_command(
                     println!("  {:>2}. {}", num, highlighted_title);
                     println!(
                         "      {DIM}Tool:{RESET} {:<12} {DIM}Type:{RESET} {:<12} {DIM}Age:{RESET} {:<10} {DIM}Tags:{RESET} {}",
-                        event.tool, event.event_type, age, tags_str
+                        event.owner().to_string(),
+                        event.event_type,
+                        age,
+                        tags_str
                     );
                     println!();
                 }
@@ -468,6 +484,7 @@ async fn run_command(
             files,
             tags,
             session,
+            agent_id,
             supersedes,
             diff,
             metadata,
@@ -494,6 +511,9 @@ async fn run_command(
             }
             if let Some(s) = session {
                 event = event.with_session(s);
+            }
+            if let Some(agent) = agent_id.filter(|agent| !agent.trim().is_empty()) {
+                event = event.with_agent(agent.trim().to_owned());
             }
             if let Some(id) = supersedes {
                 event = event.with_superseded(&db.event_to_supersede(id).await?);
@@ -751,6 +771,8 @@ async fn run_command(
         Commands::Context {
             query,
             limit,
+            tool,
+            agent_id,
             json,
             dense,
             budget,
@@ -784,7 +806,10 @@ async fn run_command(
                     format,
                     budget,
                     deduplicate,
-                    branch_filter,
+                    &traz_db::SearchFilters {
+                        branch_names: branch_filter,
+                        ..written_by(&tool, &agent_id)
+                    },
                 )
                 .await?;
             if json {
@@ -1719,6 +1744,18 @@ pub async fn do_import(db: &traz_db::Db, input: &str) -> anyhow::Result<(usize, 
         }
     }
     Ok((imported, skipped))
+}
+
+/// Only the events of `--tool` and `--agent-id`, or everyone's without them.
+fn written_by<'a>(
+    tool: &'a Option<String>,
+    agent_id: &'a Option<String>,
+) -> traz_db::SearchFilters<'a> {
+    traz_db::SearchFilters {
+        tools: tool.as_deref().into_iter().collect(),
+        agents: agent_id.as_deref().into_iter().collect(),
+        ..Default::default()
+    }
 }
 
 /// The owner given by `--tool` and `--agent-id`.

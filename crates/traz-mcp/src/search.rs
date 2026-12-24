@@ -16,6 +16,71 @@ const MAX_TOKENS: i64 = 2000;
 /// Most types or tools that an answer names.
 const NAMES: usize = 20;
 
+/// The argument `tool` of a tool that shows events.
+pub(crate) fn of_tool() -> Value {
+    json!({ "type": "string", "description": "Only events of this tool, such as claude-code" })
+}
+
+/// The argument `agent_id` of a tool that shows events.
+pub(crate) fn of_agent() -> Value {
+    json!({ "type": "string", "description": "Only events of the subagent with this ID" })
+}
+
+/// Whose events a call asks for, with `tool` and `agent_id`.
+pub(crate) struct Writer<'a> {
+    /// Every way in which the tool is written in this memory.
+    tools: Vec<String>,
+    agent: Option<&'a str>,
+}
+
+impl<'a> Writer<'a> {
+    /// The inner error is the answer to a call that asks for a tool or an agent
+    /// without events. It names the ones that there are.
+    pub(crate) async fn wanted(db: &Db, args: &'a Arguments) -> Result<Result<Self, String>> {
+        let mut tools = Vec::new();
+        if let Some(wanted) = args.words("tool") {
+            tools = match spellings(db.get_stats().await?, wanted) {
+                Ok(tools) => tools,
+                Err(in_use) => {
+                    return Ok(Err(format!(
+                        "This memory has no events from the tool {:?}. Its tools: {in_use}.",
+                        short(wanted)
+                    )));
+                }
+            };
+        }
+        let agent = args.words("agent_id").map(str::trim);
+        if let Some(wanted) = agent {
+            // Only the exact name: `agent-1-1` is not `agent-11`.
+            let in_use = db.count_by_agent(&tools).await?;
+            if !in_use.iter().any(|(name, _)| name == wanted) {
+                let of_tool = match args.words("tool") {
+                    Some(tool) => format!(" of the tool {:?}", short(tool)),
+                    None => String::new(),
+                };
+                let others = if in_use.is_empty() {
+                    "None of its events has an agent_id".to_owned()
+                } else {
+                    format!("Its agents: {}", listed(&in_use))
+                };
+                return Ok(Err(format!(
+                    "This memory has no events from the agent {:?}{of_tool}. {others}.",
+                    short(wanted)
+                )));
+            }
+        }
+        Ok(Ok(Self { tools, agent }))
+    }
+
+    pub(crate) fn filters(&self) -> SearchFilters<'_> {
+        SearchFilters {
+            tools: self.tools.iter().map(String::as_str).collect(),
+            agents: self.agent.into_iter().collect(),
+            ..Default::default()
+        }
+    }
+}
+
 pub(crate) fn definition() -> Value {
     json!({
         "name": "traz_search",
@@ -24,7 +89,8 @@ pub(crate) fn definition() -> Value {
             "type": "object",
             "properties": {
                 "query": { "type": "string", "description": "The search term" },
-                "tool": { "type": "string", "description": "Filter by tool" },
+                "tool": of_tool(),
+                "agent_id": of_agent(),
                 "type": { "type": "string", "description": "Filter by event type, such as bug_fix" },
                 "tag": { "type": "string", "description": "Filter by tag" },
                 "limit": { "type": "integer", "minimum": 1, "description": format!("Number of matches to return (default {LIMIT}, max 100)") },
@@ -53,18 +119,10 @@ pub(crate) async fn search(db: &Db, args: &Arguments) -> Result<String> {
             }
         };
     }
-    let mut tools = Vec::new();
-    if let Some(wanted) = args.words("tool") {
-        tools = match spellings(db.get_stats().await?, wanted) {
-            Ok(tools) => tools,
-            Err(in_use) => {
-                return Ok(format!(
-                    "This memory has no events from the tool {:?}. Its tools: {in_use}.",
-                    short(wanted)
-                ));
-            }
-        };
-    }
+    let writer = match Writer::wanted(db, args).await? {
+        Ok(writer) => writer,
+        Err(nobody) => return Ok(nobody),
+    };
 
     let branch = traz_integrations::git::get_current_branch_normalized()
         .filter(|branch| !branch.trim().is_empty());
@@ -76,17 +134,16 @@ pub(crate) async fn search(db: &Db, args: &Arguments) -> Result<String> {
         None => Vec::new(),
     };
     let filters = SearchFilters {
-        tools: tools.iter().map(String::as_str).collect(),
         event_types: types.iter().map(String::as_str).collect(),
         tag: args.words("tag"),
-        since: None,
         branch_names: (!branches.is_empty()).then(|| branches.iter().map(String::as_str).collect()),
+        ..writer.filters()
     };
 
     // One more than asked for tells whether the limit hides any match.
     let results = db.hybrid_search(query, &filters, limit as u32 + 1).await?;
     if results.is_empty() {
-        let filters: Vec<String> = ["type", "tool", "tag"]
+        let filters: Vec<String> = ["type", "tool", "agent_id", "tag"]
             .iter()
             .filter_map(|name| Some(format!(" with the {name} {:?}", short(args.words(name)?))))
             .collect();

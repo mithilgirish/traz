@@ -29,6 +29,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - MCP: `traz_rollback`, `traz_rollup` and `traz_compress` accept `dry_run: true`, which lists the events they would delete and deletes nothing. Deleting more than 20 events needs `confirm: true`; without it the call is refused and says what it would delete. `confirm_above` in `config.toml` changes the limit (#38).
 - MCP: `traz_search` accepts `limit`, `format` (`markdown`, `dense` or `toon`) and `max_tokens` (#12).
 - MCP: `traz_add` accepts `tags`, `session_id` and `supersedes`, the ID of an earlier event that the new one replaces. `traz_show` and `traz show` name the other event for both, and an export keeps it. `traz add --supersedes` and `POST /events` can do it, too (#11).
+- The memory of one agent alone: `traz_recent`, `traz_context`, `traz_search` and `traz_recap` over MCP accept `tool` and `agent_id`, the ID that a subagent passed to `traz_add`. If nobody has that name, the answer lists the ones there are. `traz recent`, `context`, `search` and `recap` have `--tool` and `--agent-id`, the REST routes `/events`, `/search` and `/context` take the same two, and `traz add` accepts `--agent-id` (#25).
 - `traz_diff` over MCP and `traz diff <id> <file>` return the change of one file or folder. `traz_diff` also accepts `max_tokens` (#78).
 - `traz init` and `traz setup` also connect **GitHub Copilot** (the CLI and VS Code), **Kiro** (the IDE and the CLI) and **Warp**. `traz setup copilot` used to print outdated instructions (#64).
 - `traz_stats` over MCP says which memory it uses, so you can see whether a tool started traz in your project (#64).
@@ -43,6 +44,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - MCP: `traz_show` leaves out a code change of more than 1,000 tokens and shows how many lines changed in each file instead. `traz_diff` returns 8,000 tokens at most and names the files that it left out. A large commit used to return everything, up to 53,000 tokens in traz's own history (#78).
 - MCP: the tools that only read are marked as such (`readOnlyHint`). Codex asked you before it called one of them, and `codex exec` could not use them at all (#85).
 - `traz show` prints the changed lines of each file (#78).
+- Lists name the subagent that wrote an event, as `claude-code/planner` (#25).
 - `traz delete`, `undo`, `rewind`, `rollback`, `rollup` and `compress` list the events they will delete and ask first. `--yes` skips the question. **Scripts, and AI agents that run these commands, must now pass `--yes`**: without a terminal and without `--yes`, nothing is deleted and the command fails (#38).
 - `traz init --no-hooks` is remembered in `config.toml` (`git_hooks = false`), and `traz doctor` no longer calls these hooks missing (#81).
 - `traz cuby play` opens Cuby's room instead of the pet game, whose hunger and happiness had nothing to do with your project. `traz cuby feed` saves a `note`; it used to save a `decision`. `traz cuby ask` understands a question in your own words; it used to find nothing unless an event had every word of it (#82).

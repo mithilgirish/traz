@@ -88,6 +88,10 @@ pub enum Commands {
         #[arg(long)]
         tool: Option<String>,
 
+        /// Filter by subagent
+        #[arg(long)]
+        agent_id: Option<String>,
+
         /// Filter by event type
         #[arg(long = "type")]
         event_type: Option<String>,
@@ -114,6 +118,14 @@ pub enum Commands {
         /// Hours to recap
         #[arg(long, default_value_t = 24)]
         hours: u32,
+
+        /// Filter by tool
+        #[arg(long)]
+        tool: Option<String>,
+
+        /// Filter by subagent
+        #[arg(long)]
+        agent_id: Option<String>,
     },
 
     /// Show the full chronological timeline (oldest first)
@@ -139,6 +151,10 @@ pub enum Commands {
         /// Filter by tool
         #[arg(long)]
         tool: Option<String>,
+
+        /// Filter by subagent
+        #[arg(long)]
+        agent_id: Option<String>,
 
         /// Filter by event type
         #[arg(long = "type")]
@@ -186,6 +202,10 @@ pub enum Commands {
         /// Session identifier to group related events
         #[arg(long)]
         session: Option<String>,
+
+        /// Subagent of the tool that did the work
+        #[arg(long)]
+        agent_id: Option<String>,
 
         /// ID of the earlier event that this one replaces
         #[arg(long, value_name = "ID")]
@@ -516,6 +536,14 @@ pub enum Commands {
         /// Number of recent events to include
         #[arg(short, long, short_alias = 'n', default_value_t = 10)]
         limit: u32,
+
+        /// Filter by tool
+        #[arg(long)]
+        tool: Option<String>,
+
+        /// Filter by subagent
+        #[arg(long)]
+        agent_id: Option<String>,
 
         /// Output as raw JSON instead of markdown
         #[arg(long, default_value_t = false)]

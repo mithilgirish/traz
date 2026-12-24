@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use traz_core::Event;
-use traz_db::Db;
+use traz_db::{Db, SearchFilters};
 
 /// Maximum request body size: 10 MB.
 const MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
@@ -45,10 +45,24 @@ struct EventPayload {
 struct FilterQuery {
     limit: Option<u32>,
     tool: Option<String>,
+    agent_id: Option<String>,
     event_type: Option<String>,
     search: Option<String>,
     since: Option<DateTime<Utc>>,
     until: Option<DateTime<Utc>>,
+}
+
+impl FilterQuery {
+    fn filters(&self) -> SearchFilters<'_> {
+        SearchFilters {
+            tools: self.tool.as_deref().into_iter().collect(),
+            agents: self.agent_id.as_deref().into_iter().collect(),
+            event_types: self.event_type.as_deref().into_iter().collect(),
+            since: self.since,
+            until: self.until,
+            ..Default::default()
+        }
+    }
 }
 
 async fn validate_host(
@@ -284,15 +298,7 @@ async fn list_events(
     let limit = filter.limit.unwrap_or(50).min(500);
 
     let db_clone = state.db.clone();
-    let result = db_clone
-        .get_filtered_events(
-            limit,
-            filter.tool,
-            filter.event_type,
-            filter.since,
-            filter.until,
-        )
-        .await;
+    let result = db_clone.get_filtered_events(limit, &filter.filters()).await;
 
     match result {
         Ok(events) => (StatusCode::OK, Json(events)).into_response(),
@@ -311,7 +317,7 @@ async fn search_events(
     State(state): State<AppState>,
     Query(filter): Query<FilterQuery>,
 ) -> impl IntoResponse {
-    let query = filter.search.unwrap_or_default();
+    let query = filter.search.as_deref().unwrap_or_default();
     if query.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -322,17 +328,8 @@ async fn search_events(
 
     let limit = filter.limit.unwrap_or(50).min(500);
     let db_clone = state.db.clone();
-    let tool_filter = filter.tool;
-    let event_type_filter = filter.event_type;
-
-    let filters = traz_db::SearchFilters {
-        tools: tool_filter.as_deref().into_iter().collect(),
-        event_types: event_type_filter.as_deref().into_iter().collect(),
-        since: filter.since,
-        ..Default::default()
-    };
     let result = db_clone
-        .hybrid_search(&query, &filters, limit)
+        .hybrid_search(query, &filter.filters(), limit)
         .await
         .map(|events_with_scores| {
             events_with_scores
@@ -406,9 +403,17 @@ async fn context_summary(
     Query(filter): Query<FilterQuery>,
 ) -> impl IntoResponse {
     let limit = filter.limit.unwrap_or(10).min(100);
-    let search = filter.search.clone();
     let db_clone = state.db.clone();
-    let result = db_clone.get_context_summary(search.as_deref(), limit).await;
+    let result = db_clone
+        .get_context_optimized(
+            filter.search.as_deref(),
+            limit,
+            traz_core::OutputFormat::Markdown,
+            None,
+            false,
+            &filter.filters(),
+        )
+        .await;
 
     match result {
         Ok(ctx) => (
@@ -483,6 +488,49 @@ mod tests {
         let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body_json["status"], "ok");
         assert_eq!(body_json["service"], "traz");
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn the_memory_of_one_agent_can_be_read_alone() {
+        let (db, test_dir) = setup_test_env("one_agent").await;
+        for (tool, agent, title) in [
+            ("claude-code", None, "Parser of the main agent"),
+            ("claude-code", Some("planner"), "Parser of its planner"),
+            ("cursor", Some("planner"), "Parser of another planner"),
+        ] {
+            let [tool, kind, title] = [tool, "feature", title].map(String::from);
+            let mut event = Event::new(tool, kind, title, None, None, None);
+            event.agent_id = agent.map(str::to_owned);
+            db.insert_event(&event).await.unwrap();
+        }
+        let app = create_router(db.clone(), TEST_TOKEN);
+        for route in ["/events?", "/search?search=parser&", "/context?"] {
+            for (filter, wanted) in [
+                ("", [true, true, true]),
+                ("agent_id=planner", [false, true, true]),
+                ("tool=claude-code", [true, true, false]),
+                ("tool=claude-code&agent_id=planner", [false, true, false]),
+                ("agent_id=reviewer", [false, false, false]),
+            ] {
+                let request = Request::builder()
+                    .uri(format!("{route}{filter}"))
+                    .header(header::HOST, "localhost:3000")
+                    .header(header::AUTHORIZATION, BEARER)
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{route}{filter}");
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body = String::from_utf8_lossy(&body);
+                let shown = ["the main agent", "its planner", "another planner"]
+                    .map(|title| body.contains(&format!("Parser of {title}")));
+                assert_eq!(shown, wanted, "{route}{filter}: {body}");
+            }
+        }
 
         cleanup_test_env(test_dir);
     }
