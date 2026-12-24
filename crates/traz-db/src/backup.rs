@@ -56,6 +56,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime, Utc};
+use traz_core::redact::REDACTED;
 
 use crate::database::Db;
 use crate::queries::dag::{count, finish};
@@ -207,6 +208,10 @@ pub struct RestoreOutcome {
     pub safety_backup: Option<Backup>,
     /// How many things in the backup held secrets. They came without them.
     pub cleaned: usize,
+    /// The events without a secret that they had, now or before an earlier
+    /// `traz scrub`, and so without the vector for semantic search that was made
+    /// from it. See [`Db::embed_events`].
+    pub without_vectors: Vec<i64>,
 }
 
 /// Why a backup could not be made, found or restored.
@@ -493,6 +498,16 @@ impl Db {
             .await?
         };
 
+        let lost = "SELECT id FROM main.events \
+                    WHERE (instr(title, ?1) > 0 OR instr(summary, ?1) > 0) \
+                      AND id NOT IN (SELECT event_id FROM main.event_embeddings) ORDER BY id";
+        let mut rows = tx.query(lost, [REDACTED]).await?;
+        let mut without_vectors = Vec::new();
+        while let Some(row) = rows.next().await? {
+            without_vectors.push(row.get(0)?);
+        }
+        drop(rows);
+
         // A backup from before the `is_checkpoint` column (v0.1.0) marks
         // checkpoints by type only.
         if !event_columns.iter().any(|c| c == "is_checkpoint") {
@@ -528,6 +543,7 @@ impl Db {
             replaced_events,
             safety_backup,
             cleaned: 0,
+            without_vectors,
         })
     }
 

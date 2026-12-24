@@ -144,7 +144,7 @@ async fn run_command(
                 Confirmation::Unavailable
             };
             safety_cmd::offer_lost_memory(&db, confirmation).await;
-            if db_existed && let Some(hint) = scrub_cmd::hint(&db).await? {
+            if db_existed && let Some(hint) = scrub_cmd::hint(&db).await {
                 print_warning(&hint);
             }
 
@@ -1067,6 +1067,7 @@ async fn run_command(
             let mut fts5_supported = false;
             let mut copies_work = true;
             let mut no_secrets = true;
+            let mut readable = true;
 
             match Db::open(&config.db_path).await {
                 Ok(database) => {
@@ -1087,10 +1088,16 @@ async fn run_command(
                     print_doctor_backups(&database);
                     copies_work = safety_cmd::print_doctor_safety(&database).await;
                     print_doctor_capture(config.git_hooks);
-                    no_secrets = scrub_cmd::print_doctor_secrets(&database).await?;
+                    // A damaged memory is a reason to run this, not to stop.
+                    match scrub_cmd::print_doctor_secrets(&database).await {
+                        Ok(none) => no_secrets = none,
+                        Err(_) => readable = false,
+                    }
                     println!(
                         "     - Your Prompts:     {DIM}{}{RESET}",
-                        prompt_cmd::describe(&database).await?
+                        prompt_cmd::describe(&database)
+                            .await
+                            .unwrap_or_else(|e| format!("cannot be read: {e:#}"))
                     );
                 }
                 Err(e) => {
@@ -1135,7 +1142,11 @@ async fn run_command(
             // Summary
             println!("\n  ──────────────────────────────────────────────────────────");
 
-            if db_healthy && fts5_supported && !copies_work {
+            if db_healthy && !readable {
+                println!(
+                    "  {MAGENTA}❌ This memory cannot be read completely. `traz backup --list` shows its backups, and `traz restore` brings one back.{RESET}"
+                );
+            } else if db_healthy && fts5_supported && !copies_work {
                 println!(
                     "  {YELLOW}⚠ No safety copy of this memory can be saved. The reason is above.{RESET}"
                 );

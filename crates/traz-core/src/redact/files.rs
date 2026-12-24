@@ -106,6 +106,19 @@ fn parts(diff: &str) -> Vec<&str> {
     parts
 }
 
+/// Where the patch starts in one of the [`parts`]. The message of a commit or a
+/// list of its files can stand above the first one.
+fn start_of_patch(part: &str) -> usize {
+    let mut at = 0;
+    for line in part.split_inclusive('\n') {
+        if names_files(line).is_some() {
+            return at;
+        }
+        at += line.len();
+    }
+    0
+}
+
 fn is_codex_file(line: &str) -> bool {
     line.starts_with("*** ") && !line.starts_with("*** Move to: ") && names_files(line).is_some()
 }
@@ -118,6 +131,8 @@ pub fn drop_secrets_file_diffs(diff: &str) -> Cow<'_, str> {
     }
     let mut out = String::with_capacity(diff.len());
     for part in parts(diff) {
+        let (text, part) = part.split_at(start_of_patch(part));
+        out.push_str(text);
         let git = part.starts_with("diff ");
         // The lines above the changes, without `new file mode …` and the like.
         let above = part
@@ -227,6 +242,23 @@ mod tests {
             (
                 "*** Begin Patch\n*** Update File: a.rs\n@@\n+b\n*** Update File: .env\n@@\n+SESSION=abcdef\n*** Add File: b.rs\n+c\n*** End Patch\n",
                 "*** Begin Patch\n*** Update File: a.rs\n@@\n+b\n*** Update File: .env\n{}\n*** Add File: b.rs\n+c\n*** End Patch\n",
+            ),
+            // With the message of the commit, or a list of files, above it.
+            (
+                "commit 1\nDate:   today\n\n    Change it\n    - and more\n\ndiff --git a/.env b/.env\nindex 1..2 100644\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n+SESSION=abcdef\n",
+                "commit 1\nDate:   today\n\n    Change it\n    - and more\n\ndiff --git a/.env b/.env\n{}\n",
+            ),
+            (
+                " .env | 2 +-\n 1 file changed\n\ndiff --git a/.env b/.env\n@@ -1 +1 @@\n+SESSION=abcdef\n",
+                " .env | 2 +-\n 1 file changed\n\ndiff --git a/.env b/.env\n{}\n",
+            ),
+            (
+                "commit 1\n\n--- a thought\n\ndiff --git a/.env b/.env\n@@ -1 +1 @@\n+SESSION=abcdef\n",
+                "commit 1\n\n--- a thought\n\ndiff --git a/.env b/.env\n{}\n",
+            ),
+            (
+                "Changed the env:\n\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n+SESSION=abcdef\n",
+                "Changed the env:\n\n--- a/.env\n+++ b/.env\n{}\n",
             ),
         ] {
             let expected = expected.replace("{}", SECRETS_FILE_DIFF);

@@ -557,6 +557,7 @@ async fn a_backup_from_an_older_traz_is_cleaned_and_still_restores() {
 
     let outcome = memory.restore_backup(&backup).await.unwrap();
     assert_eq!((outcome.restored_events, outcome.cleaned), (5, 0));
+    assert_eq!(outcome.without_vectors, [3]);
     // The vector of the changed event is gone, the others came back.
     assert_eq!(outcome.restored_embeddings, 4);
     let event = memory.get_event(3).await.unwrap().unwrap();
@@ -571,6 +572,9 @@ async fn restoring_does_not_bring_secrets_back() {
     memory
         .put("notes", note, "text", &format!("password: {PASSWORD}"))
         .await;
+    let sql = "INSERT INTO event_embeddings (event_id, vector, model_version, created_at) \
+               VALUES (1, x'00', 'test', '')";
+    memory.sql(sql, Vec::new()).await;
     // A copy that traz does not know.
     let copy = memory.backup().await.unwrap().path;
     let elsewhere = memory.folder.path().join("elsewhere.db");
@@ -583,6 +587,8 @@ async fn restoring_does_not_bring_secrets_back() {
     let outcome = memory.restore_backup(&elsewhere).await.unwrap();
     assert_eq!((outcome.restored_events, outcome.restored_notes), (1, 1));
     assert_eq!(outcome.cleaned, 2);
+    // Its vector was made from the old title, so the caller has to make it anew.
+    assert_eq!(outcome.without_vectors, [1]);
     for secret in [KEY, PASSWORD] {
         assert_eq!(memory.files_with(secret), ["elsewhere.db"], "{secret}");
     }

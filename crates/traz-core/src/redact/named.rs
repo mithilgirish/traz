@@ -42,7 +42,11 @@ impl Meaning {
 enum Place {
     /// In quotes, or after an option: `password = "…"`, `--password …`.
     Quoted,
-    /// `PASSWORD=…`, alone in its line.
+    /// `DB_PASSWORD=…` at the start of a line, as in an `.env` file.
+    Setting,
+    /// `DB_PASSWORD = …` at the start of a line. This can be code, too.
+    Constant,
+    /// `password=…`, alone in its line.
     Env,
     /// `password=…` inside of a line.
     Assigned,
@@ -217,13 +221,15 @@ impl Reader<'_> {
         if let Some(quote) = QUOTE.captures(&text[start..]) {
             let quote = quote.get(1)?;
             // `"TOKEN=" + token`: these quotes close the ones before the name.
-            if assigned && quote.start() == 0 && before.ends_with(quote.as_str()) {
+            let after = text[start + quote.end()..].chars().next();
+            let closes = !after.is_some_and(char::is_alphanumeric);
+            if assigned && closes && quote.start() == 0 && before.ends_with(quote.as_str()) {
                 return None;
             }
             // "values to pass to `…`"
             let place = match link.get(3).or(link.get(4)) {
                 Some(_) => Place::Text,
-                None => Place::Quoted,
+                None => setting(before, own_name, link.get(0)?.as_str()).unwrap_or(Place::Quoted),
             };
             return Some((self.in_quotes(start + quote.start())?, place));
         }
@@ -281,6 +287,16 @@ impl Reader<'_> {
         }
         let mut value = self.bare(start);
         let part = start_of(&text[value.clone()]);
+        // `https://x-access-token:…@host` is found as an address.
+        if link == ":" && before.ends_with("://") && part.contains('@') {
+            return None;
+        }
+        let goes_on = text[value.end..].starts_with([' ', '\t', '"', '\'', '`']);
+        let is_call = is_call(part, goes_on);
+        let setting = setting(before, own_name, link);
+        if setting == Some(Place::Setting) {
+            return (!is_call).then_some((value, Place::Setting));
+        }
         let end = if link.trim() == ":-" {
             // `${PASSWORD:-…}`
             part.find('}')
@@ -303,22 +319,28 @@ impl Reader<'_> {
             || part.trim_end_matches('=').contains('=') && link != "="
             || part.starts_with(['|', '+', '?', ',', ';', ')'])
             || (part.starts_with(['!', '&', '*', '-', '>', ':', '=']) && link != "=");
-        if code {
+        let rest = text[whole..].trim_start_matches([' ', '\t']);
+        let ends_the_line = value.end == whole
+            && (rest.is_empty() || rest.starts_with(['\n', '\r', '"', '\'', '`', '#', '\\']));
+        // `x7}Kq2mXw9vT` is not, if it cannot be anything but the value.
+        let alone = link == "=" || setting.is_some() || (link == ": " && ends_the_line);
+        if code && (is_call || !alone || look::is_plain(part)) {
             return None;
         }
-        let rest = text[whole..].trim_start_matches([' ', '\t']);
         // `password: Type = …`
         if link.trim() == ":" && rest.starts_with('=') {
             return None;
         }
-        let ends_the_line = value.end == whole
-            && (rest.is_empty() || rest.starts_with(['\n', '\r', '"', '\'', '`', '#', '\\']));
         // `password=default)` and `config.token=value;` are code.
         let argument = own_name.contains('.') || text[value.end..].starts_with([',', ')']);
         let of_code = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
+        // `API_TOKEN = access_token`
+        let is_name = part.chars().all(of_code)
+            && (look::is_name(part) || !part.contains(|c: char| c.is_ascii_digit()));
         let place = match link {
             "=" if starts_a_line(before) && ends_the_line => Place::Env,
             "=" if !argument => Place::Assigned,
+            _ if setting.is_some() && ends_the_line && !is_name => Place::Constant,
             // `token = other_token` is code, `token: my_secret_phrase` is not.
             _ if link.trim_end().ends_with('=') && part.chars().all(of_code) => Place::Text,
             _ if ends_the_line => Place::Line,
@@ -392,6 +414,41 @@ fn starts_a_line(before: &str) -> bool {
     ["", "export", "set", "ENV", "ARG", "-e", "env"].contains(&line.trim_end())
 }
 
+/// The place of a value that follows a constant at the start of a line, if `link`
+/// sets it.
+fn setting(before: &str, name: &str, link: &str) -> Option<Place> {
+    let constant = !name.contains(|c: char| c.is_ascii_lowercase());
+    if !constant || link.trim_matches([' ', '\t']) != "=" || !starts_a_line(before) {
+        return None;
+    }
+    Some(match link {
+        "=" => Place::Setting,
+        _ => Place::Constant,
+    })
+}
+
+/// Whether `text` can be nothing but names and what stands between them in code:
+/// `+token+`, `), name]`.
+fn is_only_code(text: &str) -> bool {
+    let of_code = |c: char| c.is_alphanumeric() || " _.()[]{}+,;=-".contains(c);
+    text.chars().all(of_code) && look::is_plain(text)
+}
+
+/// Whether `value` is code: `get(…)`, `os.environ[…]`, `(a b)` in a shell. If it
+/// `goes_on` after a space or a quote, the end is not there.
+fn is_call(value: &str, goes_on: bool) -> bool {
+    static CALL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:[A-Za-z_][A-Za-z0-9_.:]*)?[(\[]").expect("a valid pattern")
+    });
+    let closed = value.trim_end_matches([';', ',']).ends_with([')', ']']);
+    // `A==b`, `A=>b`
+    let operator = value.strip_prefix(['=', '>']);
+    operator.is_some_and(is_only_code)
+        || CALL
+            .find(value)
+            .is_some_and(|call| look::is_plain(call.as_str()) && (goes_on || closed))
+}
+
 /// Whether `before` is the start of one: `Server=db;User Id=sa;`.
 fn in_connection_string(before: &str) -> bool {
     static PARTS: LazyLock<Regex> = LazyLock::new(|| {
@@ -413,17 +470,17 @@ fn meaning(name: &str) -> Option<(Meaning, bool)> {
     const HARMLESS: &[&str] = &[
         "action", "age", "alg", "algo", "algorithm", "alias", "arn", "at", "attempts", "audience",
         "auth", "aware", "based", "bound", "budget", "button", "class", "color", "column", "command",
-        "component", "cost", "count", "created", "date", "description", "digest", "dir", "directory",
+        "component", "cost", "count", "created", "date", "days", "description", "digest", "dir", "directory",
         "driven", "efficient", "email", "enabled", "encoding", "endpoint", "env", "error", "errors",
-        "estimate", "event", "exp", "expiration", "expires", "expiry",
+        "estimate", "event", "exp", "expiration", "expire", "expires", "expiry",
         "field", "file", "filename", "fingerprint", "form", "format", "group", "header", "help",
         "hint", "hook",
-        "host", "icon", "id", "ids", "index", "input", "issuer", "kind", "label", "len", "length",
+        "host", "hours", "icon", "id", "ids", "index", "input", "interval", "issuer", "kind", "label", "len", "length",
         "less", "lifetime", "limit", "line", "location", "manager", "max", "message", "method", "mgr",
-        "min", "mode", "model", "name", "names", "offset", "optimised", "optimized", "owner", "page", "param", "parameter",
+        "min", "minutes", "mode", "model", "ms", "name", "names", "offset", "optimised", "optimized", "owner", "page", "param", "parameter",
         "path", "pattern", "permissions", "placeholder", "policy", "pos", "position", "prefix",
         "prompt", "provider", "realm", "ref", "reference", "regex", "region", "required",
-        "requirements", "role", "rule", "rules", "saving", "savings", "scope", "scopes", "screen", "server", "size",
+        "requirements", "role", "rule", "rules", "saving", "savings", "scope", "scopes", "screen", "seconds", "server", "size",
         "source", "start", "state", "status", "store", "strategy", "strength", "style", "suffix",
         "table", "text", "time", "timeout", "title", "ttl", "type", "types", "uri", "url",
         "usage", "user", "username", "valid", "validation", "validator", "var", "variable",
@@ -511,6 +568,78 @@ fn words(name: &str) -> Vec<String> {
     words
 }
 
+/// Whether what the constant `name` is set to is a secret. Nearly everything is, as
+/// long as it is no blank and no variable.
+fn is_secret_setting(name: &str, meaning: Meaning, value: &str, place: Place) -> bool {
+    /// In the names of messages: `INVALID_TOKEN = "…"`.
+    const OF_MESSAGES: &[&str] = &[
+        "bad",
+        "blank",
+        "change",
+        "confirm",
+        "empty",
+        "enter",
+        "err",
+        "error",
+        "expired",
+        "forgot",
+        "incorrect",
+        "invalid",
+        "message",
+        "missing",
+        "msg",
+        "no",
+        "reset",
+        "short",
+        "show",
+        "unknown",
+        "weak",
+        "wrong",
+    ];
+    /// What says nothing about a value.
+    const OF_NAMES: &[&str] = &[
+        "access",
+        "api",
+        "auth",
+        "authorization",
+        "bearer",
+        "cookie",
+        "header",
+        "id",
+        "key",
+        "name",
+        "password",
+        "secret",
+        "token",
+        "x",
+    ];
+    let password = meaning == Meaning::Password;
+    let length = value.chars().count();
+    if length < if password { 4 } else { 6 } || look::stands_for_another(value) {
+        return false;
+    }
+    let look = look::look(value);
+    // `30days`, `v1.2.3`
+    let number = look == Look::Number && !value.bytes().all(|b| b.is_ascii_digit());
+    if number && !password {
+        return false;
+    }
+    let last = self::meaning(name).is_some_and(|(_, last)| last);
+    let phrase = value.contains(char::is_whitespace);
+    if place == Place::Setting {
+        return last || !phrase;
+    }
+    // In code, constants are also messages, and names of fields and cookies.
+    let (of_name, of_value) = (words(name), words(value));
+    let of_message = of_name.iter().any(|w| OF_MESSAGES.contains(&w.as_str()));
+    let known = |w: &String| of_name.contains(w) || OF_NAMES.contains(&w.as_str());
+    if phrase {
+        let about_secrets = of_value.iter().any(|w| OF_NAMES.contains(&w.as_str()));
+        return last && !of_message && !about_secrets && !value.ends_with(['.', ':', '?']);
+    }
+    look == Look::Random || !(of_message || of_value.iter().all(known))
+}
+
 /// Whether the value at `range` is a secret, and not a word, a name in code or a
 /// placeholder.
 fn is_secret(text: &str, name: &str, meaning: Meaning, range: Range<usize>, place: Place) -> bool {
@@ -523,23 +652,39 @@ fn is_secret(text: &str, name: &str, meaning: Meaning, range: Range<usize>, plac
     }
     // The start of one, `Xk3R9pLm2QwZ8vTn5Yb7...`, but not `sk-...`.
     let value = value.trim_end_matches("...").trim_end_matches('…');
+    let place = match (meaning, place) {
+        // These names often mean something else.
+        (Meaning::Pass | Meaning::PasswordHash | Meaning::OtherKey, Place::Setting) => Place::Env,
+        (Meaning::Pass | Meaning::PasswordHash | Meaning::OtherKey, Place::Constant) => {
+            Place::Quoted
+        }
+        (_, Place::Setting | Place::Constant) => {
+            return is_secret_setting(name, meaning, value, place);
+        }
+        _ => place,
+    };
     let length = value.chars().count();
-    if length < 4
-        || (value.contains(char::is_whitespace) && place != Place::Connection)
-        // `"--token"`, or the end of a text: `"Bearer " + token + "…"`.
-        || (place == Place::Quoted && value.starts_with(['+', ')', ',', ']', '}', ';']))
-        || value.starts_with("--")
-    {
+    // `"--token"`, or the end of a text: `"Bearer " + token + "…"`.
+    let of_code = value.starts_with("--")
+        || (place == Place::Quoted && value.starts_with(['+', ')', ',', ']', '}', ';']));
+    if length < 4 || (of_code && is_only_code(value)) {
         return false;
     }
     let look = look::look(value);
+    if value.contains(char::is_whitespace) && place != Place::Connection {
+        // `Tr0ub4dor&3 horse`, but not `Enter your password`.
+        let random = |word: &str| look::look(word) == Look::Random && !look::is_plain(word);
+        return place == Place::Quoted
+            && matches!(meaning, Meaning::Password | Meaning::Secret)
+            && look > Look::Harmless
+            && value.split_whitespace().any(random);
+    }
     // `accessTokenFromHeader` is code.
     let words = matches!(look, Look::Words | Look::Numbered) && !look::is_name(value);
     let long = look == Look::Random || (words && length >= 20);
     // `letmein2026`, but not `test-token-1`.
     let one_word = words && !value.contains(['-', '_', '.', '/', ':']);
     let number = value.bytes().all(|b| b.is_ascii_digit());
-    let constant = !name.contains(|c: char| c.is_ascii_lowercase());
     match (meaning, place) {
         (Meaning::Password, Place::Quoted | Place::Line) => {
             look >= Look::Numbered || number || long
@@ -559,8 +704,6 @@ fn is_secret(text: &str, name: &str, meaning: Meaning, range: Range<usize>, plac
         (Meaning::OtherKey, Place::Text) => false,
         (Meaning::OtherKey, _) => length >= 12 && look == Look::Random,
         (_, Place::Text) => length >= 8 && look == Look::Random,
-        // Every value in an `.env` file, but not numbers and names in code.
-        (_, Place::Env) if constant => length >= 6 && (look == Look::Random || words),
         _ => length >= 8 && (long || (look == Look::Numbered && one_word)),
     }
 }
@@ -624,6 +767,35 @@ mod tests {
             "changed the password to «Tr0ub4dor&3» today",
             "the new password: \"«hunter2»\"",
             "| user | me |\n| password | «hunter2» |",
+            // In `.env` files, everything is a value.
+            "DB_PASSWORD=«x7}Kq2mXw9vT»",
+            "DB_PASSWORD=«aB3<kd9f!Lq»",
+            "DB_PASSWORD=«x7Kq2)mXw9vT»\nA=1",
+            "DB_PASSWORD=«x7Kq2(mXw9vT»",
+            "DB_PASSWORD=«+x7Kq2mXw9»",
+            "+DB_PASSWORD=«|x7Kq2mXw9,»",
+            "DB_PASSWORD=«abc/def/ghi»",
+            "DB_PASSWORD=«secret»",
+            "DB_PASSWORD=«#Winterfell»",
+            "JWT_SECRET=«superSecretJwtSigningKey»",
+            "export JWT_SECRET=«my_secret_key» # for tests",
+            "API_TOKEN=«123456789012»",
+            "DB_PASSWORD=\"«correct horse battery»\"",
+            "JWT_SECRET='«my secret phrase»'",
+            "DB_PASSWORD = «x7}Kq2mXw9vT»",
+            "SECRET_KEY = «my-own-phrase-2026»",
+            "SECRET_KEY = '«mySuperSecretValue2026»'",
+            "SECRET_KEY = \"«the quick brown fox»\"",
+            // What only looks like something else.
+            "password = \"«P@ssw0rd.abc»\"",
+            "password = \"«&Xk3R9pLm2QwZ8vTn»\"",
+            "password = \"«aB3?.xYz9!k»\"",
+            "password = \"«x{7Kq2}mXw9»\"",
+            "password = \"«)x7Kq2mXw9»\"",
+            "password = \"«--x7Kq2mXw9»\"",
+            "password = \"«Tr0ub4dor&3 horse»\"",
+            "password=«x7}Kq2mXw9vT»",
+            "r#\"password=\"«hunter2»\"\"#",
         ] {
             let before = text.replace(['«', '»'], "");
             let start = text.find('«').unwrap();
@@ -660,6 +832,21 @@ mod tests {
             "const TOKEN_KEY = \"auth_token\"",
             "CSRF_TOKEN_HEADER = \"X-CSRF-Token\"",
             "IMAGE_REL_ARM64_TOKEN = 0x000C,",
+            "TOKENS=(a b)",
+            "API_TOKEN=get_token(name)",
+            "API_TOKEN = access_token",
+            "API_TOKEN = accessToken",
+            "API_TOKEN = shop_login",
+            "API_TOKEN = load(\"token\")",
+            "SESSION_TOKEN = \"session_token\"",
+            "AUTH_TOKEN = \"X-Auth-Token\"",
+            "INVALID_TOKEN = \"This link does not work any more\"",
+            "WRONG_PASSWORD = \"auth/wrong-password\"",
+            "ADMIN_PASSWORD = \"Password of the admin\"",
+            "\"?token=\"+token+\"&page=2\"",
+            "token.trim_start_matches(token, \"--protocol=\")",
+            "token = `)${expression})`",
+            "token is \"<prefix>_<secret>\"",
             // Names of other things.
             "tokenizer = \"cl100k_base\"",
             "max_tokens=8192",
@@ -678,7 +865,16 @@ mod tests {
             "PASS: test_login2 (12 ms)",
             "bypass = \"route53\"",
             "compass: north1",
+            "TOKEN_EXPIRE_SECONDS=604800",
+            "REFRESH_TOKEN_DAYS = 30",
+            "API_KEY=v1.2.3-beta",
             // Placeholders and references.
+            "DB_PASSWORD=${DB_PASSWORD}",
+            "DB_PASSWORD=\"$DB_PASSWORD\"",
+            "AUTHORIZATION=\"Bearer $TOKEN\"",
+            "DB_PASSWORD=/run/secrets/db_password",
+            "DB_PASSWORD=your-password",
+            "API_KEY={{api_key}}",
             "password: \"\"",
             "password: null",
             "password=********",

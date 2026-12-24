@@ -178,6 +178,14 @@ pub(super) fn find_private(text: &str, found: &mut Vec<Found>) {
 fn end_of_key(text: &str, body: usize) -> Option<usize> {
     static BASE64: LazyLock<Regex> =
         LazyLock::new(|| Regex::new("[A-Za-z0-9+/=]{4,}").expect("a valid pattern"));
+    // `DEK-Info: AES-128-CBC,…`. In a string, `\n` ends a line as well.
+    static HEADERS: LazyLock<Regex> = LazyLock::new(|| {
+        let headers = concat!(
+            r#"^(?:(?:[\s0-9"'`,+|>:-]|\\+[nr])*[A-Z][A-Za-z]+(?:-[A-Za-z]+)*: "#,
+            r"[^\n\\]{0,80}(?:\n|(?:\\+r)?\\+n))+",
+        );
+        Regex::new(headers).expect("a valid pattern")
+    });
     // Between the lines: in a patch, in quotes, or in one line with `\n`.
     let between = |c: char| c.is_whitespace() || r#"\"'`,+-|>"#.contains(c);
     let mixed = |run: &str| {
@@ -203,30 +211,46 @@ fn end_of_key(text: &str, body: usize) -> Option<usize> {
     }
 
     // Cut off. After the headers of an encrypted key, take all full lines and
-    // the shorter one at the end.
-    let mut at = body;
-    while let Some((line, _)) = rest[at - body..].split_once('\n')
-        && (line.trim().is_empty() || (line.contains(": ") && line.len() < 80))
-    {
-        at += line.len() + 1;
-    }
+    // the shorter one at the end. Numbers of lines, quotes and `\r\n` can stand
+    // between them, but no words.
+    let digits = |run: &str| run.bytes().any(|b| b.is_ascii_digit());
+    let at = body + HEADERS.find(rest).map_or(0, |headers| headers.end());
     let mut end = None;
-    for run in BASE64.find_iter(&text[at..]) {
-        let (start, stop) = (at + run.start(), at + run.end());
-        if !text[end.unwrap_or(at)..start].chars().all(between) {
-            break;
+    for run in BASE64.find_iter(&rest[at - body..]) {
+        let stop = at + run.end();
+        let line = run.as_str();
+        if line.len() >= 40 && (end.is_some() || (mixed(line) && digits(line))) {
+            end = Some(stop);
+            continue;
         }
-        let full = run.len() >= 40;
-        let last = text[stop..].trim_start();
-        let cut = last.is_empty() || last.starts_with(crate::diff::CUT.trim_start());
-        if full || end.is_some() || (cut && run.len() >= 8 && mixed(run.as_str())) {
+        if line.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let after = text[stop..].trim_start();
+        let cut = after.is_empty() || after.starts_with(crate::diff::CUT.trim_start());
+        let random = mixed(line) || digits(line) || line.contains(['=', '+', '/']);
+        if (end.is_some() && (random || cut)) || (cut && line.len() >= 8 && mixed(line)) {
             end = Some(stop);
         }
-        if !full {
-            break;
-        }
+        break;
     }
     end
+}
+
+/// The password of `mysql -phunter2`, which other programs could read as something
+/// else.
+const MYSQL: &str = "MySQL password";
+
+/// Whether `value` in `docker run --name mysql -p3306:3306` or `go test mysql
+/// -parallel 4` belongs to another option. `command` is what stands before it.
+fn is_of_another_option(command: &str, value: &str) -> bool {
+    static PORTS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[0-9.]+:[0-9]").expect("a valid pattern"));
+    let to_a_server = [" -u", " --user", " -h", " --host"]
+        .iter()
+        .any(|option| command.contains(option));
+    let long_number = value.len() >= 6 && value.bytes().all(|b| b.is_ascii_digit());
+    PORTS.is_match(value) || !(to_a_server || long_number || look::look(value) >= Look::Numbered)
 }
 
 /// Find `Authorization` headers, `curl -u name:password`, and links that hold
@@ -238,7 +262,7 @@ pub(super) fn find_in_requests(text: &str, found: &mut Vec<Found>) {
         ("authorization header", r#"(?i-u:\bauthorization(?:["'\\]*[ \t]*[:=][ \t]*["'\\]*|["'][ \t]*,[ \t]*["'])(?:basic|token|apikey)[ \t]+([a-z0-9._~+/-]{8,}=*))"#),
         ("signed link", r"(?i-u:[?&](?:(?:x-amz-|x-goog-)?signature|sig)=([a-z0-9%+/_=-]{16,}))"),
         ("password", r#"curl[^\n|;]*?[ \t](?:-u|--user|--proxy-user)[ \t=]*["']?[^\s:"']+:([^\s"']{4,})"#),
-        ("password", r#"(?:mysql|mariadb)[^\n|;]*?[ \t]-p["']?([^\s"']{4,})"#),
+        (MYSQL, r#"\b(?:mysql|mariadb)(?:-?[a-z]+)?(?:\.exe)?(?:[ \t][^\n|;]*?)?[ \t]-p["']?([^\s"']{4,})"#),
         ("password", r#"sshpass[ \t]+-p[ \t]*["']?([^\s"']{4,})"#),
         ("password", r#"docker[ \t]+login[^\n|;]*?[ \t]-p[ \t]+["']?([^\s"']{4,})"#),
         ("password", r#"redis-cli[^\n|;]*?[ \t](?:-a|--pass)[ \t]+["']?([^\s"']{4,})"#),
@@ -251,10 +275,16 @@ pub(super) fn find_in_requests(text: &str, found: &mut Vec<Found>) {
         let value = (0..FORMATS.len()).find_map(|i| Some((i, groups.get(i + 1)?)));
         let (format, value) = value.expect("one group matched");
         let kind = FORMATS[format].0;
+        let command = &text[groups.get(0).map_or(0, |all| all.start())..value.start()];
         let look = look::look(value.as_str());
         let secret = match kind {
             "password" => look != Look::Harmless,
-            _ => look >= Look::Numbered || (look == Look::Words && value.len() >= 20),
+            MYSQL => look != Look::Harmless && !is_of_another_option(command, value.as_str()),
+            _ => {
+                let number = value.as_str().bytes().all(|b| b.is_ascii_digit());
+                let several = value.len() >= 20 || value.as_str().contains(['-', '_']);
+                look >= Look::Numbered || number || (look == Look::Words && several)
+            }
         };
         if secret {
             found.push(Found {
@@ -275,7 +305,7 @@ pub(super) fn find_in_urls(text: &str, found: &mut Vec<Found>) {
         }
         let start = at + "://".len();
         let end = text[start..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\'' | '`' | '<' | '>'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '"' | '\'' | '`'))
             .map_or(text.len(), |len| start + len);
         let Some(user) = text[start..end].rfind('@') else {
             continue;
@@ -293,12 +323,15 @@ pub(super) fn find_in_urls(text: &str, found: &mut Vec<Found>) {
     }
 }
 
-/// Whether `password` is one and no placeholder, as in `user:password@host`.
+/// Whether `password` is one and no placeholder, as in `user:password@host`. Here,
+/// `secret` or `my_db_password` can be a real one.
 fn is_password_in_url(name: &str, password: &str) -> bool {
-    let placeholder = ["pass", "pw", "p", "b", "xxx"].contains(&password)
-        || name.contains(['[', '{', '$', '<'])
-        || password.is_empty();
-    !placeholder && look::look(password) != Look::Harmless
+    let placeholder = ["password", "passwd", "pass", "pwd", "pw", "p", "b"].contains(&password)
+        || password.strip_prefix(':').is_some_and(look::is_plain)
+        // `scheme://[user[:password]@]host`, or a pattern that looks for this.
+        || (name.contains('[') && look::is_plain(password))
+        || look::is_pattern(password);
+    !password.is_empty() && !placeholder && !look::is_left_open(password)
 }
 
 #[cfg(test)]
@@ -535,6 +568,32 @@ mod tests {
                     "",
                     "",
                 ),
+                (
+                    format!(
+                        "{begin}\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,00\\n\\n{line}\\n{last}"
+                    ),
+                    "\"",
+                    "",
+                ),
+                // As tools show a file, and with the ends of lines of Windows.
+                (
+                    format!("{begin}\n2\t{line}\n3\t{line}\n4\t{last}"),
+                    "1\t",
+                    "",
+                ),
+                (format!("{begin}\n     2\t{line}"), "     1\t", "\n     3\t"),
+                (
+                    format!("{begin}\n1001: {line}\n1002: {line}"),
+                    "1000: ",
+                    "\n",
+                ),
+                (format!("{begin}\\r\\n{line}\\r\\n{last}"), "", ""),
+                // Then something else.
+                (
+                    format!("{begin}\n{line}\n{line}"),
+                    "",
+                    "\nand then more words",
+                ),
             ] {
                 let text = format!("{before}{key}{after}");
                 assert_eq!(redact(&text), format!("{before}{hidden}{after}"), "{text}");
@@ -549,6 +608,7 @@ mod tests {
             "/// Starts with `-----BEGIN RSA PRIVATE KEY-----`.\nfn parse(text: &str) {}\n",
             "const BEGIN: &str = \"-----BEGIN PRIVATE KEY-----\";\nconst END: &str = \"-----END PRIVATE KEY-----\";\n",
             "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
+            "find(\"-----BEGIN PRIVATE KEY-----\");\nlet hash = \"n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=\";\n",
             "-----BEGIN CERTIFICATE-----\nMIIDXTCCAkWgAwIBAgIJAKL0UG+mRkSvMA0GCSqGSIb3DQEBCwUAMEUxCzAJBgNV\n-----END CERTIFICATE-----",
             "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu1SU1LfVLPHCozMxH2Mo\n-----END PUBLIC KEY-----",
         ] {
@@ -573,6 +633,9 @@ mod tests {
                 "\")",
             ),
             ("BEARER ", &token, "\n"),
+            ("Bearer ", "12345678901234567890", ""),
+            ("Bearer ", "HWSDANMRBVAHXHPK", ""),
+            ("\"Bearer ", "old-login-of-shop", "\""),
             ("https://a.example/file?X-Amz-Signature=", &token, "&x=1"),
             (
                 "https://a.example/file?sv=2026&sig=",
@@ -582,6 +645,9 @@ mod tests {
             ("curl -u admin:", "hunter2", " https://a.example"),
             ("curl --user \"admin:", "hunter2", "\" https://a.example"),
             ("mysql -u root -p", "hunter2", " app"),
+            ("mysql -uroot -p", "letmein", " app"),
+            ("mysqldump -p", "hunter2", " app > app.sql"),
+            ("docker exec -it mysql mysql -p", "123456", ""),
             ("sshpass -p '", "hunter2", "' ssh me@host"),
             ("docker login -u me -p ", "hunter2", " registry.example"),
             ("redis-cli -h host -a ", "hunter2", " ping"),
@@ -598,6 +664,10 @@ mod tests {
             "Bearer of bad news",
             "curl -u \"$USER:$PASSWORD\" https://a.example",
             "docker run -p 8080:8080 app",
+            "docker run --name mysql -p3306:3306 mysql",
+            "docker run -u me --name mysql -p127.0.0.1:3306:3306/tcp mysql",
+            "go test ./mysql/... -parallel 4",
+            "go test mysql -parallel 4",
             "mkdir -p some/folder && mysql -u root app",
         ] {
             assert_eq!(redact(text), text);
@@ -622,6 +692,14 @@ mod tests {
                 "https://{}@github.com/a/b",
             ),
             ("https://me:pa@ss-word@host/x", "https://{}@host/x"),
+            ("postgres://admin:secret@db/x", "postgres://{}@db/x"),
+            ("postgres://app:my_db_password@db/x", "postgres://{}@db/x"),
+            ("https://user:p{a}ss9@host", "https://{}@host"),
+            ("https://${USER}:hunter2@host", "https://{}@host"),
+            (
+                "https://x-access-token:x7Kq2mXw9vT4@github.com/a/b.git",
+                "https://{}@github.com/a/b.git",
+            ),
         ] {
             assert_eq!(redact(address), hidden.replace("{}", REDACTED));
         }
@@ -630,6 +708,12 @@ mod tests {
             "https://user:pass@example.com/path",
             "postgres://${DB_USER}:${DB_PASSWORD}@${DB_HOST}/app",
             "postgres://user:<password>@host/db",
+            "postgres://{}:{}@{}/app",
+            "postgres://{user}:{password}@host/app",
+            "https://git:$GITHUB_TOKEN@github.com/a/b",
+            "https://user:********@host",
+            "postgres://[user[:password]@]host",
+            "https://[^:]+:[^@]+@host",
             "https://user@example.com/path",
             "git@github.com:mithilgirish/traz.git",
             "ssh://git@github.com:22/mithilgirish/traz.git",

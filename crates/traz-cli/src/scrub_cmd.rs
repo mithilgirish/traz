@@ -111,6 +111,9 @@ async fn scrub(
     }
 
     let scrubbed = db.scrub(exact).await?;
+    // Before the copies, which take longer: if something goes wrong there, the next
+    // run finds nothing in the database, and would not know about these.
+    renew_vectors(db, &scrubbed.without_vectors).await;
     let copies = db.scrub_copies(exact).await?;
     let mut not_done = not_done(db.path(), &scrubbed, &copies);
     let turns = clean_open_turns(data_dir, exact, true).unwrap_or_else(|e| {
@@ -121,7 +124,6 @@ async fn scrub(
     let done = Held::new(&scrubbed.cleaned, &copies.copies, turns);
     if !done.is_empty() {
         print_success(&format!("Removed them from {}.", done.places()));
-        renew_vectors(db, &scrubbed.without_vectors).await;
         print_info(match exact.is_empty() {
             true => {
                 "Now change these secrets where they are used. They were stored as plain text, \
@@ -219,23 +221,31 @@ fn confirmed(held: &Held<'_>, dry_run: bool, confirmation: Confirmation<'_>) -> 
     Ok(yes)
 }
 
-/// Make the vectors for semantic search of the events `ids` again.
-async fn renew_vectors(db: &Db, ids: &[i64]) {
+/// Make the vectors for semantic search of the events `ids` again, whose text has
+/// lost a secret.
+pub async fn renew_vectors(db: &Db, ids: &[i64]) {
+    if let Some(missing) = try_to_renew_vectors(db, ids).await {
+        print_warning(&missing);
+    }
+}
+
+/// What to tell the user if that was not possible for all of them.
+async fn try_to_renew_vectors(db: &Db, ids: &[i64]) -> Option<String> {
     if ids.is_empty() || !db.config.embeddings_enabled {
-        return;
+        return None;
     }
     let made = match traz_embeddings::is_embedding_model_downloaded() {
         true => db.embed_events(ids).await,
         false => Ok(0),
     };
     let missing = ids.len() - made.unwrap_or(0).min(ids.len());
-    if missing > 0 {
-        print_warning(&format!(
-            "Semantic search does not find {} of these any more. `traz backfill-embeddings` \
-             changes that.",
+    (missing > 0).then(|| {
+        format!(
+            "Semantic search does not find {} without the secrets yet. \
+             `traz backfill-embeddings` changes that.",
             count(missing as u64, "event")
-        ));
-    }
+        )
+    })
 }
 
 /// What holds secrets.
@@ -371,34 +381,35 @@ async fn looked_at(db: &Db, copies: &[CopyResult]) -> Result<String> {
 }
 
 /// For `traz init` in a project that has a memory: what to do if it still holds
-/// secrets.
-pub async fn hint(db: &Db) -> Result<Option<String>> {
-    let findings = db.find_secrets(&ExactTexts::default()).await?;
-    if findings.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(format!(
+/// secrets. That a memory cannot be read is up to `traz doctor`.
+pub async fn hint(db: &Db) -> Option<String> {
+    let findings = db.find_secrets(&ExactTexts::default()).await;
+    let findings = findings.ok().filter(|findings| !findings.is_empty())?;
+    Some(format!(
         "There are still secrets in the file of this memory, in {}. traz hides them when it shows \
          them, and `traz scrub` removes them.",
         list(&in_words(&findings))
-    )))
+    ))
 }
 
-/// The lines of `traz doctor`. Returns whether the memory holds no secrets.
+/// The lines of `traz doctor`. Returns whether the memory holds no secrets. An error
+/// means that it cannot be read, and is one of these lines.
 pub async fn print_doctor_secrets(db: &Db) -> Result<bool> {
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = get_colors();
-    let findings = db.find_secrets(&ExactTexts::default()).await?;
-    if findings.is_empty() {
-        println!(
+    let findings = db.find_secrets(&ExactTexts::default()).await;
+    match &findings {
+        Ok(findings) if findings.is_empty() => println!(
             "     - Stored Secrets:   {GREEN}✓ None in the memory{RESET} {DIM}(`traz scrub` also looks \
              into its backups){RESET}"
-        );
-    } else {
-        println!(
+        ),
+        Ok(findings) => println!(
             "     - Stored Secrets:   {YELLOW}⚠ In {}. `traz scrub` removes them{RESET}",
-            list(&in_words(&findings))
-        );
+            list(&in_words(findings))
+        ),
+        Err(e) => println!(
+            "     - Stored Secrets:   {MAGENTA}✗ The memory cannot be read completely: {e:#}{RESET}"
+        ),
     }
     let (own, wrong) = (&db.config.secret_patterns, db.config.wrong_patterns());
     if !own.is_empty() {
@@ -408,7 +419,7 @@ pub async fn print_doctor_secrets(db: &Db) -> Result<bool> {
     for error in wrong {
         println!("       {MAGENTA}✗ Not used: {error}{RESET}");
     }
-    Ok(findings.is_empty())
+    findings.map(|findings| findings.is_empty())
 }
 
 #[cfg(test)]
@@ -664,21 +675,70 @@ mod tests {
         assert!(copies_only.lines()[0].starts_with("ℹ Secrets are in 1 of 2 backups"));
     }
 
+    /// Change `old` in the file of the memory, and open it again.
+    async fn change_file(db: Db, change: impl Fn(&mut Vec<u8>)) -> Db {
+        let path = db.path().to_path_buf();
+        // Everything is in the one file then.
+        db.scrub(&ExactTexts::default()).await.unwrap();
+        drop(db);
+        let mut file = std::fs::read(&path).unwrap();
+        change(&mut file);
+        std::fs::write(&path, file).unwrap();
+        Db::open(&path).await.unwrap()
+    }
+
+    fn place_of(text: &str, file: &[u8]) -> usize {
+        let mut places = file.windows(text.len());
+        places.position(|part| part == text.as_bytes()).unwrap()
+    }
+
     #[tokio::test]
     async fn init_and_doctor_know_about_old_secrets() {
         let (db, _folder) = memory().await;
-        assert_eq!(hint(&db).await.unwrap(), None);
+        assert_eq!(hint(&db).await, None);
         assert!(print_doctor_secrets(&db).await.unwrap());
+
         // Stored before traz knew this kind of secret.
-        let title = "Badge QZX-12345678".into();
-        let event = Event::new("cli".into(), "note".into(), title, None, None, None);
-        db.insert_event(&event).await.unwrap();
-        traz_core::redact::set_own_patterns(&["QZX-[0-9]{8}".to_owned()]);
-        let hint = hint(&db).await.unwrap().unwrap();
+        let stand_in = "word ".repeat(8);
+        let event = |text: &str| Event {
+            summary: Some(text.to_owned()),
+            ..Event::new("cli".into(), "note".into(), "Key".into(), None, None, None)
+        };
+        db.insert_event(&event(&stand_in)).await.unwrap();
+        let key = format!("ghp_{}", "aB3dE6gH9".repeat(4));
+        let db = change_file(db, |file| {
+            let at = place_of(&stand_in, file);
+            file[at..at + key.len()].copy_from_slice(key.as_bytes());
+        })
+        .await;
+        let hint = hint(&db).await.unwrap();
         assert!(
             hint.contains("in 1 event.") && hint.contains("`traz scrub`"),
             "{hint}"
         );
         assert!(!print_doctor_secrets(&db).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_damaged_memory_does_not_stop_init_or_doctor() {
+        let (db, _folder) = memory().await;
+        let long = "many words ".repeat(5_000);
+        let event = Event {
+            diff: Some(format!("{long} the end of it")),
+            ..Event::new("cli".into(), "note".into(), "Long".into(), None, None, None)
+        };
+        db.insert_event(&event).await.unwrap();
+        let db = change_file(db, |file| {
+            let page = usize::from(u16::from_be_bytes([file[16], file[17]]));
+            let at = place_of("the end of it", file) / page * page;
+            // The page before is not known, but all of them have this text.
+            for start in (page..at).step_by(page).skip(at / page / 2) {
+                file[start..start + page].fill(0xff);
+            }
+        })
+        .await;
+        // It opens, and only reading everything fails.
+        assert_eq!(hint(&db).await, None);
+        assert!(print_doctor_secrets(&db).await.is_err());
     }
 }

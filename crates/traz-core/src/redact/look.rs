@@ -54,6 +54,33 @@ pub(super) fn look(value: &str) -> Look {
     }
 }
 
+/// Whether `value` only stands for the secret in a line like `NAME=…`: a blank to
+/// fill in, a variable, a file. Everything else there is the value itself, also
+/// `secret`, a number, or what could be a name in code.
+pub(super) fn stands_for_another(value: &str) -> bool {
+    let value = &value[..value.floor_char_boundary(200)];
+    let starts = ["/", "~/", "./", "../"].iter();
+    let is_file = starts.clone().any(|start| value.starts_with(start))
+        || matches!(value.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+        || value.contains("://")
+        || value.starts_with("arn:");
+    is_left_open(value) || is_call(value) || (is_file && is_plain(value))
+}
+
+/// Whether there is no value yet, or it comes from somewhere else: `<token>`,
+/// `your-api-key`, `xxxx`, `none`, `$TOKEN`, `{token}`.
+pub(super) fn is_left_open(value: &str) -> bool {
+    is_blank(value) || is_template(value)
+}
+
+/// Whether `value` is made of words, and not of random letters and digits.
+pub(super) fn is_plain(value: &str) -> bool {
+    !is_salad(value)
+        && words(value)
+            .filter(|word| !word.is_technical())
+            .all(|word| !word.mixed && word.digits <= 4)
+}
+
 /// Whether `value` is a name in code, `refreshToken` or `INVALID_TOKEN`, and not
 /// words that somebody chose as a secret.
 pub(super) fn is_name(value: &str) -> bool {
@@ -65,7 +92,12 @@ pub(super) fn is_name(value: &str) -> bool {
     let constant = value.contains('_') && !value.contains(char::is_lowercase);
     // `auth.token`
     let path = value.contains('.') && !value.ends_with('.');
-    value.chars().all(of_code) && (camel || constant || path)
+    // `tokenV2`, but not `HiOcsj87`.
+    let digits: usize = words(value)
+        .filter(|word| !word.is_technical())
+        .map(|word| word.digits)
+        .sum();
+    value.chars().all(of_code) && (camel || constant || path) && digits < 2
 }
 
 /// A part of a value: letters and the digits after them.
@@ -173,11 +205,12 @@ fn words(value: &str) -> impl Iterator<Item = Word<'_>> {
             let mut starts = vec![0];
             let mut before = None;
             for (at, c) in part.char_indices() {
-                let next_is_small = part[at..].chars().nth(1).is_some_and(char::is_lowercase);
+                let small = |n: usize| part[at..].chars().nth(n).is_some_and(char::is_lowercase);
                 let starts_word = match before {
                     Some(b) if char::is_lowercase(b) => c.is_uppercase(),
-                    // `SHA256Hasher`, `APIKey`, but not `A1B2`.
-                    Some(_) => c.is_uppercase() && next_is_small,
+                    // `SHA256Hasher`, `APIKey`, but not `A1B2` or `x7Kq2`.
+                    Some(b) if b.is_ascii_digit() => c.is_uppercase() && small(1) && small(2),
+                    Some(_) => c.is_uppercase() && small(1),
                     None => false,
                 };
                 if starts_word {
@@ -211,19 +244,50 @@ fn is_salad(value: &str) -> bool {
         let words: Vec<Word> = words(part).filter(|word| !word.is_technical()).collect();
         let length: usize = words.iter().map(|word| word.letters + word.digits).sum();
         let numbers = words.iter().rev().skip(1).filter(|word| word.digits > 0);
-        // The words of a name are longer on average.
         let numbers = numbers.count();
-        let short = words.len() * if numbers > 0 { 30 } else { 26 };
-        words.len() >= 3 && (length * 10 < short || numbers >= 2)
+        // The words of a name are longer on average.
+        let has_digits = words.iter().any(|word| word.digits > 0);
+        let short = words.len() * if has_digits { 35 } else { 26 };
+        // `HWSDANMRBVAHXHPK`
+        let letters = part.chars().filter(char::is_ascii_alphabetic).count();
+        let vowels = part.matches(|c: char| "aeiouyAEIOUY".contains(c)).count();
+        (words.len() >= 3 && (length * 10 < short || numbers >= 2))
+            || (letters >= 14 && vowels * 5 < letters)
     })
 }
 
-/// `<token>`, `your-api-key`, `xxxx`, `none`, `[REDACTED]`.
+/// `secret`, `my_secret_key`, and what [`is_blank`] knows.
 fn is_placeholder(value: &str) -> bool {
     const WORDS: &[&str] = &[
+        "basic", "bearer", "pass", "passwd", "password", "secret", "token",
+    ];
+    let lower = value.to_ascii_lowercase();
+    is_blank(value)
+        || WORDS.contains(&lower.as_str())
+        || (is_about_a_secret(&lower)
+            && starts_with_word(&lower, &["my", "the", "some", "a", "add"])
+            && !value.contains(|c: char| c.is_ascii_digit()))
+}
+
+/// Whether `lower` starts with one of `words` and something that ends a word.
+fn starts_with_word(lower: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| {
+        lower
+            .strip_prefix(word)
+            .is_some_and(|rest| rest.starts_with(['-', '_', ' ']))
+    })
+}
+
+fn is_about_a_secret(lower: &str) -> bool {
+    ["key", "token", "secret", "password", "passwd", "pw", "here"]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+/// `<token>`, `your-api-key`, `xxxx`, `none`, `[REDACTED]`: certainly no value.
+fn is_blank(value: &str) -> bool {
+    const WORDS: &[&str] = &[
         "auto",
-        "basic",
-        "bearer",
         "changeme",
         "default",
         "disabled",
@@ -236,37 +300,25 @@ fn is_placeholder(value: &str) -> bool {
         "none",
         "null",
         "optional",
-        "pass",
-        "passwd",
-        "password",
         "required",
-        "secret",
         "string",
         "todo",
-        "token",
         "true",
         "undefined",
     ];
     let lower = value.to_ascii_lowercase();
-    let mut used: Vec<char> = lower.chars().filter(|c| c.is_alphanumeric()).collect();
-    used.sort_unstable();
-    used.dedup();
-    let about_a_secret = ["key", "token", "secret", "password", "passwd", "pw", "here"]
-        .iter()
-        .any(|word| lower.contains(word));
-    let to_replace = [
-        "your", "my", "the", "some", "a", "insert", "enter", "replace", "put", "add",
-    ]
-    .iter()
-    .any(|word| {
-        lower
-            .strip_prefix(word)
-            .is_some_and(|rest| *word == "your" || rest.starts_with(['-', '_', ' ']))
-    });
-    let digits = value.contains(|c: char| c.is_ascii_digit());
-    used.len() <= 2
+    // `xxxx-xxxx`, `********`, but not `!@#$%^&*`.
+    let few = |of: fn(char) -> bool| {
+        let mut used: Vec<char> = lower.chars().filter(|c| of(*c)).collect();
+        used.sort_unstable();
+        used.dedup();
+        used.len() <= 2
+    };
+    let to_fill_in = lower.starts_with("your")
+        || starts_with_word(&lower, &["insert", "enter", "replace", "put"]);
+    (few(char::is_alphanumeric) && few(|c| !c.is_alphanumeric()))
         || WORDS.contains(&lower.as_str())
-        || (about_a_secret && to_replace && (!digits || lower.starts_with("your")))
+        || (to_fill_in && is_about_a_secret(&lower))
         || ["-here", "_here"].iter().any(|end| lower.ends_with(end))
         || [
             "example",
@@ -279,45 +331,140 @@ fn is_placeholder(value: &str) -> bool {
         ]
         .iter()
         .any(|part| lower.contains(part))
-        || (value.starts_with('<') && value.contains('>'))
-        || (value.starts_with('[') && value.ends_with(']'))
+        || is_in_brackets(value)
 }
 
-/// `$TOKEN`, `${{ secrets.TOKEN }}`, `%TOKEN%`, `L-{token}`, `:password`, `%s`,
-/// `data?.token`.
-fn is_variable(value: &str) -> bool {
+/// `<token>`, `<your key>.`, `[REDACTED]`.
+fn is_in_brackets(value: &str) -> bool {
+    let rest = value
+        .strip_prefix('<')
+        .and_then(|rest| rest.split_once('>'));
+    let rest = rest.or_else(|| Some((value.strip_prefix('[')?.strip_suffix(']')?, "")));
+    let of_words = |c: char| c.is_alphanumeric() || " _-./:,|'()".contains(c);
+    rest.is_some_and(|(name, after)| {
+        name.chars().all(of_words)
+            && after.chars().all(|c| of_words(c) || matches!(c, '<' | '>'))
+            && is_plain(name)
+            && !after.contains(|c: char| c.is_ascii_digit())
+    })
+}
+
+/// Whether all of `text` can be a name in code.
+fn is_word_of_code(text: &str) -> bool {
     let of_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
-    let name = |rest: &str| !rest.is_empty() && rest.chars().all(of_name);
-    let words = |rest: &str| name(rest) && !rest.contains(|c: char| c.is_ascii_digit());
+    !text.is_empty() && text.chars().all(of_name) && is_plain(text)
+}
+
+/// `:password`, `&token`, `data?.token`, and what [`is_template`] knows.
+fn is_variable(value: &str) -> bool {
+    let has_digits = value.contains(|c: char| c.is_ascii_digit());
+    let of_chain = |c: char| c.is_ascii_alphanumeric() || "_.?!$()[]".contains(c);
+    is_template(value)
+        || value.strip_prefix(['&', '*']).is_some_and(is_word_of_code)
+        || (!has_digits
+            && (value
+                .strip_prefix([':', '@', '#'])
+                .is_some_and(is_word_of_code)
+                || (value.contains("?.") && value.chars().all(of_chain) && is_plain(value))))
+}
+
+/// `$TOKEN`, `${{ secrets.TOKEN }}`, `%TOKEN%`, `L-{token}`, `%s`.
+fn is_template(value: &str) -> bool {
+    let words = |rest: &str| is_word_of_code(rest) && !rest.contains(|c: char| c.is_ascii_digit());
     // `$ummer2026` can be a password, `$DB_PASS2` and `$pw` cannot.
     let shell = |rest: &str| {
         let lower = rest.to_ascii_lowercase();
         let about_a_secret = ["pass", "pw", "secret", "token", "key"]
             .iter()
             .any(|word| lower.contains(word));
-        name(rest)
+        is_word_of_code(rest)
             && (words(rest) || about_a_secret || !rest.contains(|c: char| c.is_ascii_lowercase()))
     };
+    // What is around a variable has to be words, too: `x{a}9Kq2` is a password.
+    let symbol = |c: char| c.is_ascii_punctuation() && !"_-./:@,='\"\\".contains(c);
     value.strip_prefix('$').is_some_and(shell)
-        || ["${", "$(", "{{", "?."]
-            .iter()
-            .any(|part| value.contains(part))
-        || (value.contains('{') && value.contains('}'))
-        || value.strip_prefix(['&', '*']).is_some_and(name)
-        || value.strip_prefix([':', '@', '#']).is_some_and(words)
-        || value
-            .strip_prefix('%')
-            .is_some_and(|rest| rest.len() <= 2 || rest.strip_suffix('%').is_some_and(name))
+        || value.strip_prefix('%').is_some_and(|rest| {
+            rest.len() <= 2 || rest.strip_suffix('%').is_some_and(is_word_of_code)
+        })
+        || around_variables(value).is_some_and(|around| {
+            !around.contains(char::is_alphanumeric)
+                || (!around.contains(symbol) && is_plain(&around))
+        })
+}
+
+/// What stands around the variables in `value`: `L-` in `L-{token}`. `None` if it
+/// has none.
+fn around_variables(value: &str) -> Option<String> {
+    static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
+        let variable = concat!(
+            // `${TOKEN:-}`, `${{ secrets.TOKEN }}`, `$(cat token)`, `{{ token }}`
+            r"\$\{\{?[^{}]*\}\}?|\$\([^()]*\)|\{\{[^{}]*\}\}",
+            // The start of one: a value ends at the first space.
+            r"|(?:\$\{\{?|\$\(|\{\{)(?P<start>[^{}()]*)$",
+            // `{token}`, `{}`, `{0}`, `{token:?}`
+            r"|\{(?P<name>[0-9]*|[A-Za-z_][A-Za-z0-9_.\[\]-]*(?:[:!][A-Za-z0-9:?#.]{0,9})?)\}",
+            // `Bearer $TOKEN`
+            r"|(?P<shell>(?:^|\s)\$[A-Za-z_][A-Za-z0-9_]*)",
+        );
+        Regex::new(variable).expect("a valid pattern")
+    });
+    if !value.contains(['{', '$']) {
+        return None;
+    }
+    let has_spaces = value.contains(char::is_whitespace);
+    let mut around = value.to_owned();
+    // They can stand in each other: `${A:-${B}}`.
+    for _ in 0..5 {
+        let less = VARIABLE.replace_all(&around, |found: &regex::Captures| {
+            let all = found.get(0).map_or(0..0, |all| all.range());
+            let beside = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+            let inside = beside(around[..all.start].chars().next_back())
+                && beside(around[all.end..].chars().next());
+            let is_one = match (found.name("start"), found.name("name"), found.name("shell")) {
+                (Some(start), ..) => is_plain(start.as_str()),
+                // `p{a}ss`, `x{7Kq2}mXw9`
+                (_, Some(name), _) => {
+                    let name = name.as_str();
+                    let letters = name.chars().filter(char::is_ascii_alphabetic).count();
+                    let is_name = !name.starts_with(|c: char| c.is_ascii_digit())
+                        && is_plain(name)
+                        && !(inside && letters < 3);
+                    name.bytes().all(|b| b.is_ascii_digit()) || is_name
+                }
+                (.., Some(_)) => has_spaces,
+                _ => true,
+            };
+            if is_one {
+                String::new()
+            } else {
+                found[0].to_owned()
+            }
+        });
+        if less == around {
+            break;
+        }
+        around = less.into_owned();
+    }
+    (around != value).then_some(around)
 }
 
 /// A path, a file, a link or an e-mail address.
 fn is_address(value: &str) -> bool {
-    if value.contains("::") || value.contains("://") || value.starts_with("arn:") {
+    if value.contains("://")
+        || value.starts_with("arn:")
+        || (value.contains("::") && is_plain(value))
+    {
         return true;
     }
     if let Some((name, host)) = value.split_once('@') {
+        // `P@ssw0rd.abc` is none.
         let end = host.rsplit_once('.').map_or("", |(_, end)| end);
-        return !name.is_empty() && end.len() >= 2 && end.bytes().all(|b| b.is_ascii_alphabetic());
+        let of_host = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b);
+        return !name.is_empty()
+            && end.len() >= 2
+            && end.bytes().all(|b| b.is_ascii_alphabetic())
+            && host.bytes().all(of_host)
+            && is_plain(value);
     }
     if let [drive, b':', b'\\' | b'/', ..] = value.as_bytes() {
         return drive.is_ascii_alphabetic();
@@ -325,16 +472,16 @@ fn is_address(value: &str) -> bool {
     // Base64 has slashes as well, but its parts are not words.
     let value = value.trim_end_matches('=');
     let folders = value.contains(['/', '\\']) && !value.contains(['=', '+']);
-    folders && !is_salad(value) && words(value).all(|word| !word.mixed && word.digits <= 4)
+    folders && is_plain(value)
 }
 
 /// A regular expression, `acme_[a-z0-9]{32}`.
-fn is_pattern(value: &str) -> bool {
-    [
-        "[a-", "[A-", "[0-", "[^", "\\d", "\\w", "\\s", "(?", ".*", ".+",
-    ]
-    .iter()
-    .any(|part| value.contains(part))
+pub(super) fn is_pattern(value: &str) -> bool {
+    static SET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\[(?:[aA0]-[zZ9f]|\^[^\]]{1,20}\])").expect("a valid pattern")
+    });
+    let parts = ["\\d", "\\w", "\\s", "(?", ".*", ".+"];
+    SET.is_match(value) || (parts.iter().any(|part| value.contains(part)) && is_plain(value))
 }
 
 /// `getToken()`, `traz_recent(format="dense")`.
@@ -347,8 +494,7 @@ fn is_call(value: &str) -> bool {
         && name.len() > 2
         && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && name.chars().all(of_name)
-        && !is_salad(name)
-        && words(name).all(|word| !word.mixed && word.digits <= 4)
+        && is_plain(name)
 }
 
 /// `4096`, `0x000C`, `^1.2.3`, `v0.1.2`, `2026-12-24T10:00:00Z`, `15m`, `10MB`.
@@ -363,7 +509,10 @@ fn is_number(value: &str) -> bool {
         );
         Regex::new(number).expect("a valid pattern")
     });
-    NUMBER.is_match(value)
+    // `3680901b` is no number of bytes.
+    let digits = value.bytes().filter(u8::is_ascii_digit).count();
+    let has_unit = value.ends_with(|c: char| c.is_ascii_lowercase());
+    NUMBER.is_match(value) && !(has_unit && digits > 6 && !value.starts_with(['v', '0']))
 }
 
 #[cfg(test)]
@@ -398,6 +547,11 @@ mod tests {
                     ":password",
                     "{token}",
                     "data?.token",
+                    "Bearer ${TOKEN}",
+                    "Bearer $TOKEN",
+                    "{}:{}",
+                    "${A:-${B}}",
+                    "&token",
                     "src/token.rs",
                     "/run/secrets/db",
                     "./certs/key.pem",
@@ -462,6 +616,18 @@ mod tests {
                     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
                     "wJalrXUtnFEMI/K7MDENG/bPxRfiCY",
                     "x7(Kq2)",
+                    // They only look like an address, a variable or a pattern.
+                    "P@ssw0rd.abc",
+                    "&Xk3R9pLm2QwZ8vTn",
+                    "aB3?.xYz9!k",
+                    "x{7Kq2}mXw9",
+                    "p{a}ss9",
+                    "x7Kq2-{name}",
+                    "aB3::xY9k",
+                    "<x7Kq2>mXw9",
+                    "[x7Kq2mXw9]",
+                    "x7Kq.*2mXw9",
+                    "!@#$%^&*()",
                     "a1b2(c3d4)",
                     "blue(whale)7",
                 ],

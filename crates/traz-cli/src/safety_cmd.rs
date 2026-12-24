@@ -11,6 +11,7 @@ use traz_db::{Backup, BackupSummary, Db, LostMemory};
 use crate::cli::Commands;
 use crate::confirm::Confirmation;
 use crate::display::{get_colors, print_info, print_success, print_warning};
+use crate::scrub_cmd::renew_vectors;
 
 /// How often a program that runs for hours looks whether a copy is due.
 const LOOK_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -191,6 +192,7 @@ async fn bring_back(db: &Db, confirmation: Confirmation<'_>) -> Result<()> {
                 restored.restored_prompts
             )
         ));
+        renew_vectors(db, &restored.without_vectors).await;
     } else {
         print_info(&format!(
             "To bring it back later: traz restore {}",

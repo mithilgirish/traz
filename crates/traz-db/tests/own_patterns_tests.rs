@@ -55,4 +55,14 @@ async fn own_patterns_are_hidden_as_soon_as_the_memory_is_open() {
         let row = rows.next().await.unwrap().unwrap();
         assert_eq!(row.get_value(0).unwrap(), Value::from("Badge [REDACTED]"));
     }
+
+    // Taken out of the file again, they do not count any more, also in a process
+    // that knew them.
+    std::fs::write(folder.path().join("config.toml"), "").unwrap();
+    let db = Db::open(&path).await.unwrap();
+    db.insert_event(&event("Badge ACME-13579246"))
+        .await
+        .unwrap();
+    let title = db.get_event(3).await.unwrap().unwrap().title;
+    assert_eq!(title, "Badge ACME-13579246");
 }
