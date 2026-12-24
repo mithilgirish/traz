@@ -205,7 +205,7 @@ traz log "Login loop fixed" --type bug_fix --diff   # attaches your uncommitted 
 
 For a rough note, an idea or a to-do that isn't part of the project's history, write an [internal note](#internal-notes) instead (from v0.1.2).
 
-`traz add` takes every field (`--tool`, `--event-type`, `--title`, `--summary`, `--files`, `--tags`, `--session`, `--metadata`, `--diff`) for scripts.
+`traz add` takes every field (`--tool`, `--event-type`, `--title`, `--summary`, `--files`, `--tags`, `--session`, `--metadata`, `--diff`) for scripts. From v0.1.2, `--supersedes <ID>` says which earlier event the new one replaces, and `traz show` names it for both.
 
 `traz capture` records the latest git commit; the git hooks from `traz init` run it for you. `traz capture --range main~30..main` and `--commit <rev>` record commits the hooks did not see.
 

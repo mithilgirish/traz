@@ -194,7 +194,8 @@ impl Db {
                 is_checkpoint BOOLEAN DEFAULT FALSE,
                 agent_id    TEXT,
                 timestamp   TEXT    NOT NULL,
-                created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                supersedes  TEXT
             );",
             )
             .await?;
@@ -218,6 +219,7 @@ impl Db {
             mark_legacy_checkpoints(&self.conn, "events").await?;
         }
         self.add_column_if_missing("agent_id", "TEXT").await?;
+        self.add_column_if_missing("supersedes", "TEXT").await?;
 
         // Step 3: Create indexes (safe now that all columns exist)
         self.conn
@@ -229,7 +231,9 @@ impl Db {
                  CREATE INDEX IF NOT EXISTS idx_events_is_checkpoint ON events(is_checkpoint);
                  CREATE INDEX IF NOT EXISTS idx_events_parent_event_id ON events(parent_event_id);
                  CREATE INDEX IF NOT EXISTS idx_events_agent_id     ON events(agent_id);
-                 CREATE INDEX IF NOT EXISTS idx_events_uuid         ON events(uuid);",
+                 CREATE INDEX IF NOT EXISTS idx_events_uuid         ON events(uuid);
+                 CREATE INDEX IF NOT EXISTS idx_events_supersedes   ON events(supersedes)
+                     WHERE supersedes IS NOT NULL;",
             )
             .await?;
 
@@ -314,6 +318,10 @@ impl Db {
     /// Add column `col` to `events` unless it is there; returns whether it
     /// was added.
     async fn add_column_if_missing(&self, col: &str, def: &str) -> Result<bool> {
+        Ok(!self.has_column(col).await? && self.add_column(col, def).await?)
+    }
+
+    async fn has_column(&self, col: &str) -> Result<bool> {
         let mut rows = self.conn.query("PRAGMA table_info(events);", ()).await?;
         let mut exists = false;
         while let Some(row) = rows.next().await? {
@@ -322,13 +330,21 @@ impl Db {
                 exists = true;
             }
         }
-        drop(rows);
+        Ok(exists)
+    }
 
-        if !exists {
-            let sql = format!("ALTER TABLE events ADD COLUMN {} {};", col, def);
-            self.conn.execute(&sql, ()).await?;
+    /// Add column `col` to `events`; returns false if another program did it
+    /// first. After an update, several AI tools can start at the same moment
+    /// and all find that the column is missing.
+    async fn add_column(&self, col: &str, def: &str) -> Result<bool> {
+        let sql = format!("ALTER TABLE events ADD COLUMN {} {};", col, def);
+        let Err(e) = self.conn.execute(&sql, ()).await else {
+            return Ok(true);
+        };
+        if self.has_column(col).await.unwrap_or(false) {
+            return Ok(false);
         }
-        Ok(!exists)
+        Err(e.into())
     }
 }
 
@@ -399,6 +415,25 @@ mod tests {
 
         // 3. Clean up
         drop(db);
+        fs::remove_dir_all(temp_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_column_that_another_program_just_added_is_no_error() {
+        let (db_path, temp_dir) = get_temp_db_path();
+        let first = Db::open(&db_path).await.unwrap();
+        let second = Db::open(&db_path).await.unwrap();
+        for db in [&first, &second] {
+            assert!(!db.has_column("late").await.unwrap());
+        }
+
+        assert!(first.add_column("late", "TEXT").await.unwrap());
+        assert!(!second.add_column("late", "TEXT").await.unwrap());
+        assert!(second.has_column("late").await.unwrap());
+        // Any other problem is still one.
+        assert!(second.add_column("bad", "TEXT (").await.is_err());
+
+        drop((first, second));
         fs::remove_dir_all(temp_dir).unwrap();
     }
 

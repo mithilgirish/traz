@@ -115,6 +115,7 @@ async fn upgrading_a_v0_1_0_database_keeps_every_memory() {
     assert_eq!(fix.branch_name, None, "v0.1.0 recorded no branch");
     assert_eq!(fix.agent_id, None);
     assert_eq!(fix.parent_event_id, None);
+    assert_eq!(fix.supersedes, None);
     let menu = db.get_event(2).await.unwrap().unwrap();
     assert_eq!(menu.title, "Menü für Café: naïve UTF-8 titles — 日本語");
 

@@ -291,7 +291,10 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
                     "summary": { "type": "string", "description": "1-3 sentences: what changed and why, and anything the next person should know" },
                     "files":   { "type": "array", "items": { "type": "string" }, "description": "The files changed (paths relative to the project root)" },
                     "diff":    { "type": "string", "description": "Unified diff or patch content for this change" },
-                    "agent_id": { "type": "string", "description": "Optional identifier for the subagent making the change" }
+                    "agent_id": { "type": "string", "description": "Optional identifier for the subagent making the change" },
+                    "tags":    { "type": "array", "items": { "type": "string" }, "description": "Short labels to find the event by, e.g. [\"auth\", \"windows\"]. traz_search can filter by one." },
+                    "session_id": { "type": "string", "description": "Optional ID of the chat or task that the event belongs to" },
+                    "supersedes": { "type": "integer", "minimum": 1, "description": "ID of the earlier event that this one replaces, e.g. a decision that has changed. Both are kept." }
                 },
                 "required": ["type", "title"]
             }
@@ -622,6 +625,19 @@ async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
     reply
 }
 
+/// The `tags` of a call, each once. They are shown as #auth, so an agent can
+/// write them like that, too.
+fn tags(args: &Arguments) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for tag in args.texts("tags").unwrap_or_default() {
+        let tag = tag.trim().trim_start_matches('#').trim_start();
+        if !tag.is_empty() && !tags.iter().any(|known| known == tag) {
+            tags.push(tag.to_owned());
+        }
+    }
+    tags
+}
+
 async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) -> Value {
     match name {
         "traz_recent" => {
@@ -675,6 +691,23 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
             if let Some(agent) = args.words("agent_id") {
                 event = event.with_agent(agent.to_owned());
             }
+            let tags = tags(args);
+            if !tags.is_empty() {
+                event = event.with_tags(tags);
+            }
+            if let Some(session_id) = args.words("session_id") {
+                event = event.with_session(session_id.trim().to_owned());
+            }
+            let mut superseded = String::new();
+            if let Some(id) = args.number("supersedes") {
+                let older = match db.event_to_supersede(id).await {
+                    Ok(older) => older,
+                    Err(e) => return tool_err(&format!("{e}{}", nothing_changed(name))),
+                };
+                // The title shows an agent that it gave the wrong ID.
+                superseded = format!(". It supersedes {}", show::reference(&older));
+                event = event.with_superseded(&older);
+            }
             let branch = traz_integrations::git::get_current_branch_normalized();
             if let Some(b) = branch {
                 event = event.with_branch(Some(b));
@@ -684,10 +717,10 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
 
             match db.insert_event(&event).await {
                 Ok(id) if event.event_type != given_type => tool_ok(&format!(
-                    "Event created with ID {id} and the type {}",
+                    "Event created with ID {id} and the type {}{superseded}",
                     event.event_type
                 )),
-                Ok(id) => tool_ok(&format!("Event created with ID {}", id)),
+                Ok(id) => tool_ok(&format!("Event created with ID {id}{superseded}")),
                 Err(e) => tool_err(&e.to_string()),
             }
         }
@@ -814,7 +847,7 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
         "traz_show" => {
             let id = args.number("id").unwrap_or_default();
             match db.get_event(id).await {
-                Ok(Some(event)) => answer(show::event(event)),
+                Ok(Some(event)) => answer(show::event(db, event).await),
                 Ok(None) => tool_err(&format!("Event {} not found.", id)),
                 Err(e) => tool_err(&e.to_string()),
             }
@@ -1582,6 +1615,88 @@ mod tests {
         let events = db.get_all_events().await.unwrap();
         assert_eq!(events[0].tool, "aider");
         assert!(events[0].metadata.is_none());
+
+        cleanup_test_env(test_dir);
+    }
+
+    #[tokio::test]
+    async fn an_event_can_have_tags_a_session_and_replace_another() {
+        let (db, test_dir) = setup_test_env("add_supersedes").await;
+        let session = initialized_session("cursor");
+        let add = |arguments: Value| {
+            let (db, session) = (&db, &session);
+            async move {
+                let mut whole = json!({ "type": "decision" });
+                let given = arguments.as_object().unwrap().clone();
+                whole.as_object_mut().unwrap().extend(given);
+                handle_tool_call(db, &call("traz_add", whole), session).await
+            }
+        };
+        let show = |id: i64| {
+            let (db, session) = (&db, &session);
+            async move {
+                let request = call("traz_show", json!({ "id": id }));
+                let shown = handle_tool_call(db, &request, session).await;
+                serde_json::from_str::<Value>(text(&shown)).unwrap()
+            }
+        };
+
+        let res = add(json!({ "title": "Use SQLite" })).await;
+        assert_eq!(text(&res), "Event created with ID 1");
+        add(json!({ "title": "Add login" })).await;
+        let res = add(json!({
+            "title": "Use libSQL",
+            "tags": ["database", " #database", "", "#Schema"],
+            "session_id": " chat-7 ",
+            "supersedes": "#1",
+        }))
+        .await;
+        assert_eq!(
+            text(&res),
+            "Event created with ID 3. It supersedes #1 Use SQLite"
+        );
+
+        let new = db.get_event(3).await.unwrap().unwrap();
+        assert_eq!(new.tags.as_deref().unwrap(), ["database", "Schema"]);
+        assert_eq!(new.session_id.as_deref(), Some("chat-7"));
+        assert_eq!(new.parent_event_id, Some(2), "the event before it");
+
+        assert_eq!(show(3).await["supersedes"], "#1 Use SQLite");
+        assert_eq!(show(1).await["superseded_by"], json!(["#3 Use libSQL"]));
+        for (id, key) in [(1, "supersedes"), (2, "supersedes"), (2, "superseded_by")] {
+            assert!(show(id).await.get(key).is_none(), "{id} {key}");
+        }
+
+        // What an agent that fills in every argument sends for "none".
+        let none = json!({ "title": "Add logout", "tags": [], "session_id": "", "supersedes": "" });
+        assert_eq!(text(&add(none).await), "Event created with ID 4");
+        let plain = db.get_event(4).await.unwrap().unwrap();
+        assert_eq!((plain.tags, plain.session_id), (None, None));
+        assert_eq!(plain.supersedes, None);
+
+        for (wrong, problem) in [
+            (json!(99), "Event #99 not found"),
+            (json!(0), "'supersedes' of traz_add must be"),
+            (json!("Use SQLite"), "'supersedes' of traz_add must be"),
+            (json!([1]), "'supersedes' of traz_add must be"),
+        ] {
+            let res = add(json!({ "title": "Wrong", "supersedes": wrong })).await;
+            assert!(is_error(&res), "{res}");
+            assert!(text(&res).contains(problem), "{}", text(&res));
+            assert!(text(&res).ends_with("Nothing was saved."), "{}", text(&res));
+        }
+        assert_eq!(db.count_events().await.unwrap(), 4);
+
+        let found = handle_tool_call(
+            &db,
+            &call(
+                "traz_search",
+                json!({ "query": "libSQL", "tag": "#database" }),
+            ),
+            &session,
+        )
+        .await;
+        assert!(text(&found).contains("Use libSQL"), "{}", text(&found));
 
         cleanup_test_env(test_dir);
     }
@@ -2841,7 +2956,7 @@ mod tests {
             (
                 json!({ "event_type": "bug_fix", "title": "a" }),
                 "traz_add has no argument \"event_type\". It takes: agent_id, diff, files, \
-                 summary, title, tool, type. Nothing was saved.",
+                 session_id, summary, supersedes, tags, title, tool, type. Nothing was saved.",
             ),
             (
                 json!({ "type": "bug_fix", "title": "a", "files": "src/a.rs" }),

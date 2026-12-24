@@ -8,6 +8,7 @@ use traz_core::{Event, estimate_tokens};
 use traz_db::Db;
 
 use crate::arguments::Arguments;
+use crate::server::truncate_on_char_boundary;
 
 /// The longest patch that `traz_show` includes, in tokens.
 const SHOW_PATCH: usize = 1000;
@@ -48,9 +49,43 @@ pub(crate) fn definitions() -> [Value; 2] {
     ]
 }
 
-/// The answer of `traz_show`: the event as JSON. Its file list has the changed
-/// lines of each file, and stands for the patch if that is long.
-pub(crate) fn event(mut event: Event) -> Result<String> {
+/// The longest title that [`reference`] shows whole, in bytes.
+const TITLE: usize = 100;
+
+/// An event as another one names it: `#5 Use SQLite`.
+pub(crate) fn reference(event: &Event) -> String {
+    let title = traz_core::note::one_line(&event.title);
+    let short = truncate_on_char_boundary(&title, TITLE);
+    let more = if short.len() < title.len() { "…" } else { "" };
+    format!("#{} {short}{more}", event.id.unwrap_or_default())
+}
+
+/// The answer of `traz_show`: the event, and which one it replaces or is
+/// replaced by.
+pub(crate) async fn event(db: &Db, mut event: Event) -> Result<String> {
+    #[derive(serde::Serialize)]
+    struct Shown {
+        #[serde(flatten)]
+        event: Event,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        superseded_by: Vec<String>,
+    }
+    let (older, newer) = db.superseded(&event).await?;
+    if event.supersedes.is_some() {
+        event.supersedes = Some(match older {
+            Some(older) => reference(&older),
+            None => "an event that was deleted".to_owned(),
+        });
+    }
+    Ok(serde_json::to_string_pretty(&Shown {
+        event: without_long_patch(event),
+        superseded_by: newer.iter().map(reference).collect(),
+    })?)
+}
+
+/// `event` with the changed lines of each file in its file list, which stands
+/// for the patch if that is long.
+fn without_long_patch(mut event: Event) -> Event {
     if let Some(patch) = event.diff.take() {
         let parts = diff::split(&patch);
         let mut files = event.files.take().unwrap_or_default();
@@ -85,7 +120,7 @@ pub(crate) fn event(mut event: Event) -> Result<String> {
         files.truncate(SHOW_FILES);
         files.push(format!("... and {more} more files"));
     }
-    Ok(serde_json::to_string_pretty(&event)?)
+    event
 }
 
 /// The answer of `traz_diff`.
@@ -222,6 +257,10 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    fn event(event: Event) -> Result<String> {
+        Ok(serde_json::to_string_pretty(&without_long_patch(event))?)
     }
 
     fn event_with(diff: String, files: &[&str]) -> Event {

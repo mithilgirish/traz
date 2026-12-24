@@ -329,6 +329,7 @@ pub fn sanitize_event(event: &mut Event) {
         &mut event.session_id,
         &mut event.branch_name,
         &mut event.agent_id,
+        &mut event.supersedes,
     ];
     for name in [&mut event.tool, &mut event.event_type]
         .into_iter()

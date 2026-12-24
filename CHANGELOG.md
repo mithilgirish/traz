@@ -28,6 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `secret_patterns` in `config.toml`: regular expressions for secrets that only you know, such as the numbers of your company's badges. What they match is hidden like any other secret (#83).
 - MCP: `traz_rollback`, `traz_rollup` and `traz_compress` accept `dry_run: true`, which lists the events they would delete and deletes nothing. Deleting more than 20 events needs `confirm: true`; without it the call is refused and says what it would delete. `confirm_above` in `config.toml` changes the limit (#38).
 - MCP: `traz_search` accepts `limit`, `format` (`markdown`, `dense` or `toon`) and `max_tokens` (#12).
+- MCP: `traz_add` accepts `tags`, `session_id` and `supersedes`, the ID of an earlier event that the new one replaces. `traz_show` and `traz show` name the other event for both, and an export keeps it. `traz add --supersedes` and `POST /events` can do it, too (#11).
 - `traz_diff` over MCP and `traz diff <id> <file>` return the change of one file or folder. `traz_diff` also accepts `max_tokens` (#78).
 - `traz init` and `traz setup` also connect **GitHub Copilot** (the CLI and VS Code), **Kiro** (the IDE and the CLI) and **Warp**. `traz setup copilot` used to print outdated instructions (#64).
 - `traz_stats` over MCP says which memory it uses, so you can see whether a tool started traz in your project (#64).
@@ -49,6 +50,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `traz setup shell` shows the line for your shell with which `traz agents` sees agents without hooks. It used to name a script that was not part of traz (#85).
 
 ### Fixed
+- A search for the tag `#auth`, as traz shows it, found nothing. It now finds the same events as `auth` (#11).
 - Some ordinary text was hidden as if it were a secret, such as all the code after a mention of `-----BEGIN PRIVATE KEY-----`, and settings like `TOKENIZER_MODEL=...` (#83).
 - TUI: what you change in the settings is there the next time, in every project, and the settings window no longer cuts off its text (#81).
 - With git's `log.showSignature` on, what git said about a commit's signature ended up in the title and the file list of its event (#81).

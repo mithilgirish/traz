@@ -98,6 +98,102 @@ mod tests {
         test_db_with_embeddings(false).await
     }
 
+    /// An event on `branch`, which replaces the event `older`.
+    async fn put_on(db: &Db, branch: &str, title: &str, older: Option<i64>) -> i64 {
+        let mut event = sample_event("cursor", "decision", title).with_branch(Some(branch.into()));
+        if let Some(id) = older {
+            event = event.with_superseded(&db.event_to_supersede(id).await.unwrap());
+        }
+        db.insert_event(&event).await.unwrap()
+    }
+
+    /// `parent_event_id` is the order of events, and says which branches belong
+    /// together. If it held the replaced event, `main` would show the memory of
+    /// a branch that was never merged.
+    #[tokio::test]
+    async fn replacing_an_event_leaves_the_order_of_events_alone() {
+        let db = test_db().await;
+        let idea = put_on(&db, "idea", "Use Redis", None).await;
+        let latest = put_on(&db, "main", "Add login", None).await;
+        let id = put_on(&db, "main", "Use libSQL", Some(idea)).await;
+
+        let new = db.get_event(id).await.unwrap().unwrap();
+        assert_eq!(new.parent_event_id, Some(latest));
+        assert_eq!(db.get_ancestor_branches("main").await.unwrap(), ["main"]);
+
+        let (older, newer) = db.superseded(&new).await.unwrap();
+        assert_eq!(older.unwrap().id, Some(idea));
+        assert!(newer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_event_knows_what_replaced_it_until_that_is_deleted() {
+        let db = test_db().await;
+        let old = put_on(&db, "main", "Use SQLite", None).await;
+        let first = put_on(&db, "main", "Use Redis", Some(old)).await;
+        let second = put_on(&db, "main", "Use libSQL", Some(old)).await;
+        let newer = |id: i64| {
+            let db = &db;
+            async move {
+                let event = db.get_event(id).await.unwrap().unwrap();
+                let (_, newer) = db.superseded(&event).await.unwrap();
+                newer.into_iter().filter_map(|e| e.id).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(newer(old).await, [first, second]);
+        assert!(newer(first).await.is_empty());
+
+        db.delete_event(first).await.unwrap();
+        assert_eq!(newer(old).await, [second]);
+
+        // The new one still says that it replaced something.
+        db.delete_event(old).await.unwrap();
+        let event = db.get_event(second).await.unwrap().unwrap();
+        assert!(event.supersedes.is_some());
+        assert!(db.superseded(&event).await.unwrap().0.is_none());
+
+        let error = db.event_to_supersede(old).await.unwrap_err().to_string();
+        assert!(error.contains(&format!("#{old} not found")), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_tag_is_found_with_and_without_its_sign() {
+        let db = test_db().await;
+        for (title, tag) in [("one", "auth"), ("two", "#auth"), ("three", "authors")] {
+            let event = sample_event("cursor", "note", title).with_tags(vec![tag.into()]);
+            db.insert_event(&event).await.unwrap();
+        }
+        for tag in ["auth", "#auth", " #auth "] {
+            let filters = crate::SearchFilters {
+                tag: Some(tag),
+                ..Default::default()
+            };
+            let found = db.search_events("Summary", &filters, 10).await.unwrap();
+            let mut titles: Vec<_> = found.iter().map(|e| e.title.as_str()).collect();
+            titles.sort_unstable();
+            assert_eq!(titles, ["one", "two"], "{tag:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn labels_have_a_limit() {
+        let db = test_db().await;
+        let event = || sample_event("cursor", "note", "labels");
+        let long = "x".repeat(501);
+        for (event, problem) in [
+            (event().with_tags(vec![long.clone()]), "tag exceeds"),
+            (event().with_tags(vec!["a".into(); 101]), "Too many tags"),
+            (event().with_session(long), "session_id exceeds"),
+        ] {
+            let error = db.insert_event(&event).await.unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
+        }
+        // As the hooks save it for a tool that sends no session.
+        db.insert_event(&event().with_session(String::new()))
+            .await
+            .unwrap();
+    }
+
     fn sample_event(tool: &str, event_type: &str, title: &str) -> Event {
         Event::new(
             tool.to_string(),

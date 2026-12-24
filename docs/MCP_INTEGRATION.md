@@ -54,12 +54,26 @@ From v0.1.2, `traz_show` and `traz_diff` keep a large commit from filling the ag
 
 Token counts are estimates (3.5 bytes per token), so treat a budget as approximate.
 
+### Tags, sessions and replaced events
+
+From v0.1.2, `traz_add` also takes:
+
+- **`tags`:** short labels, such as `["auth", "windows"]`. `traz_search` finds an event by its tags, and shows only events with a tag if you pass `tag`.
+- **`session_id`:** the ID of the chat or task that the event belongs to.
+- **`supersedes`:** the ID of an earlier event that this one replaces, such as a decision that has changed.
+
+```json
+{ "name": "traz_add", "arguments": { "type": "decision", "title": "Use libSQL", "tags": ["database"], "supersedes": 12 } }
+```
+
+The answer names the replaced event, so an agent notices a wrong ID: `Event created with ID 40. It supersedes #12 Use SQLite`. Both events are kept. `traz_show` returns `superseded_by` for the old one and `supersedes` for the new one. Lists and search results show both events as before, without a mark.
+
 ### Wrong arguments
 
 From v0.1.2, every tool checks its arguments. If a value has the wrong type or a required argument is missing, the call is an error that says what is right, and nothing is saved or deleted. Tools that save or delete something refuse an unknown name, too:
 
 ```text
-traz_add has no argument "event_type". It takes: agent_id, diff, files, summary, title, tool, type. Nothing was saved.
+traz_add has no argument "event_type". It takes: agent_id, diff, files, session_id, summary, supersedes, tags, title, tool, type. Nothing was saved.
 ```
 
 Before, such a call looked like success: `traz_add` with `files` as text said "Event created" and lost the file list.

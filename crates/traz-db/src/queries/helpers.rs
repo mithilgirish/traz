@@ -7,6 +7,7 @@ use traz_core::Event;
 pub const MAX_FIELD_LEN: usize = 500;
 pub(crate) const MAX_SUMMARY_LEN: usize = 10_000;
 pub(crate) const MAX_FILES_COUNT: usize = 100;
+pub(crate) const MAX_TAGS_COUNT: usize = 100;
 pub(crate) const MAX_RESULTS: u32 = 1000;
 
 pub(crate) fn validate_field(name: &str, value: &str, max_len: usize) -> Result<()> {
@@ -127,6 +128,7 @@ fn raw_row_to_event(row: &libsql::Row) -> Result<Event> {
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .ok()
     });
+    let supersedes: Option<String> = row.get(17)?;
 
     Ok(Event {
         id,
@@ -146,5 +148,6 @@ fn raw_row_to_event(row: &libsql::Row) -> Result<Event> {
         agent_id,
         timestamp,
         created_at,
+        supersedes,
     })
 }

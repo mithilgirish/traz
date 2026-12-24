@@ -468,6 +468,7 @@ async fn run_command(
             files,
             tags,
             session,
+            supersedes,
             diff,
             metadata,
         } => {
@@ -493,6 +494,9 @@ async fn run_command(
             }
             if let Some(s) = session {
                 event = event.with_session(s);
+            }
+            if let Some(id) = supersedes {
+                event = event.with_superseded(&db.event_to_supersede(id).await?);
             }
             if let Some(m) = metadata {
                 let parsed: serde_json::Value = serde_json::from_str(&m)
@@ -704,7 +708,8 @@ async fn run_command(
                     let j = serde_json::to_string_pretty(&event).unwrap_or_else(|_| "{}".into());
                     println!("{}", j);
                 } else {
-                    print_event_detail(&event);
+                    let (older, newer) = db.superseded(&event).await?;
+                    print_event_detail(&event, older.as_ref(), &newer);
                 }
             }
             None => {
@@ -1751,6 +1756,28 @@ mod tests {
         let (imported, skipped) = do_import(&db, &json_input).await.unwrap();
         assert_eq!(imported, 1);
         assert_eq!(skipped, 0);
+    }
+
+    /// Events get other IDs in an import, and can arrive in any order.
+    #[tokio::test]
+    async fn an_import_keeps_which_event_replaces_which() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = traz_db::Db::open(&dir.path().join("traz.db"))
+            .await
+            .unwrap();
+        let event = |title: &str| {
+            let [tool, kind, title] = ["cli", "decision", title].map(String::from);
+            Event::new(tool, kind, title, None, None, None)
+        };
+        db.insert_event(&event("Already here")).await.unwrap();
+        let old = event("Use SQLite");
+        let new = event("Use libSQL").with_superseded(&old);
+        let export = serde_json::to_string(&[&new, &old]).unwrap();
+        assert_eq!(do_import(&db, &export).await.unwrap(), (2, 0));
+
+        let old = db.get_event_by_uuid(&old.uuid).await.unwrap().unwrap();
+        let (_, newer) = db.superseded(&old).await.unwrap();
+        assert_eq!(newer[0].title, "Use libSQL");
     }
 
     #[test]
