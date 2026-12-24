@@ -51,7 +51,7 @@ This one command:
 
 1. Creates a `.traz/` folder for the project's timeline and adds it to `.gitignore`.
 2. Installs git hooks that record every commit (with its files and diff), the commits a merging `git pull` brings in (so PRs merged on GitHub are recorded), branch switches and pushes. Hooks you already have keep working.
-3. Finds your AI coding tools (Claude Code, Codex, Cursor, Antigravity, OpenCode), asks once, and connects each one: the MCP server, the rules file its agent reads, and for Claude Code the hooks that record every turn that edits files.
+3. Finds your AI coding tools (Claude Code, Codex, Cursor, Antigravity, OpenCode, and from v0.1.2 GitHub Copilot, Kiro and Warp), asks once, and connects each one: the MCP server, the rules file its agent reads, and for Claude Code the hooks that record every turn that edits files.
 
 ```
   ✓ Claude Code  MCP server added, work recording hooks added, CLAUDE.md added
@@ -61,7 +61,7 @@ This one command:
     Restart Claude Code, Codex, Cursor so they load traz. Check everything any time with traz doctor.
 ```
 
-Running `traz init` again is safe: it repairs what's missing and changes nothing else. To connect one tool later, run `traz setup <tool>` (`claude`, `codex`, `agy`, `cursor` or `opencode`, or `gemini` for Gemini CLI on a paid plan).
+Running `traz init` again is safe: it repairs what's missing and changes nothing else. To connect one tool later, run `traz setup <tool>` (`claude`, `codex`, `agy`, `cursor` or `opencode`; from v0.1.2 also `copilot`, `kiro` or `warp`; or `gemini` for Gemini CLI on a paid plan).
 
 To also search by meaning, not just words, add `--with-embeddings`. It downloads a local model (about 90 MB) once.
 

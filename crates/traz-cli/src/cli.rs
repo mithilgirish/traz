@@ -45,9 +45,9 @@ pub enum Commands {
     /// Creates the project's `.traz/` folder; in a git repository, installs
     /// hooks that record every commit, the commits a merging pull brings in
     /// (such as PRs merged on GitHub), branch switches and pushes; and connects the AI
-    /// coding tools it finds (Claude Code, Codex, Cursor, Antigravity, Gemini
-    /// CLI, OpenCode) to traz, asking first. Safe to run again: it repairs
-    /// what is missing and leaves the rest.
+    /// coding tools it finds (Claude Code, Codex, Cursor, Antigravity,
+    /// OpenCode, GitHub Copilot, Kiro, Warp) to traz, asking first. Safe to run
+    /// again: it repairs what is missing and leaves the rest.
     Init {
         /// Install the git hooks (the default; kept for older scripts)
         #[arg(long, default_value_t = false, hide = true)]
@@ -58,8 +58,8 @@ pub enum Commands {
         no_hooks: bool,
 
         /// Set up only these AI tools (comma-separated: claude, codex,
-        /// cursor, agy, opencode, or gemini for Gemini CLI on a paid plan)
-        /// instead of the ones found
+        /// cursor, agy, opencode, copilot, kiro, warp, or gemini for Gemini
+        /// CLI on a paid plan) instead of the ones found
         #[arg(long, value_name = "LIST")]
         tools: Option<String>,
 
@@ -560,9 +560,10 @@ pub enum Commands {
     /// Export all events as a JSON array to stdout
     Export,
 
-    /// Show integration setup instructions for a specific tool
+    /// Connect one AI tool to traz, or show how where traz cannot do it
     Setup {
-        /// Tool name: claude, codex, cursor, agy, opencode, gemini, copilot, aider, git
+        /// Tool name: claude, codex, cursor, agy, opencode, copilot, kiro,
+        /// warp or gemini; or for instructions aider, git or shell
         tool: String,
     },
 

@@ -648,6 +648,49 @@ pub fn hook_block(name: &str, traz_bin: &Path) -> String {
     )
 }
 
+/// Whether git tracks `file` (relative to `project_dir`), so that everybody
+/// who works on the project has it.
+pub(crate) fn is_tracked(project_dir: &Path, file: &str) -> bool {
+    git_in(
+        Some(project_dir),
+        &["ls-files", "--error-unmatch", "--", file],
+    )
+    .is_ok()
+}
+
+/// Whether git leaves `file` (relative to `project_dir`) out of commits.
+pub(crate) fn is_ignored(project_dir: &Path, file: &str) -> bool {
+    git_in(Some(project_dir), &["check-ignore", "-q", file]).is_ok()
+}
+
+/// Keep `file` (relative to `project_dir`), which holds this computer's paths,
+/// out of commits. Uses the repository's private `.git/info/exclude`, so
+/// nothing shared changes. Best effort: without git there is nothing to
+/// commit.
+pub(crate) fn keep_out_of_git(project_dir: &Path, file: &str, why: &str) {
+    let git = |args: &[&str]| git_in(Some(project_dir), args);
+    if is_ignored(project_dir, file) {
+        return;
+    }
+    let Ok(exclude) = git(&["rev-parse", "--git-path", "info/exclude"]) else {
+        return;
+    };
+    // Relative to the folder that git ran in, unless it is absolute.
+    let exclude = project_dir.join(exclude.trim());
+    let Ok(mut text) = read_existing(&exclude) else {
+        return;
+    };
+    // Tracked files are never "ignored", so check the file itself too.
+    if text.lines().any(|l| l.trim() == file) {
+        return;
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("# {why}\n{file}\n"));
+    let _ = write_atomic(&exclude, &text);
+}
+
 /// Read `path`, treating only a missing file as empty. Any other failure
 /// (no permission, not UTF-8) is an error, so a file traz cannot read is
 /// never replaced.

@@ -304,6 +304,9 @@ traz init
 | Cursor | Adds the server to `~/.cursor/mcp.json`, adds rules to `.cursorrules` |
 | Antigravity (`agy` CLI and app) | Adds the server to `~/.gemini/config/mcp_config.json` (and to an older `~/.gemini/antigravity/mcp_config.json` that is in use), adds rules to `AGENTS.md` |
 | OpenCode | Adds the server to `~/.config/opencode/opencode.jsonc`, adds rules to `AGENTS.md` |
+| GitHub Copilot (CLI and VS Code), from v0.1.2 | Registers the MCP server (`copilot mcp add`, or in `~/.copilot/mcp-config.json` without the CLI), adds rules to `AGENTS.md` |
+| Kiro (IDE and CLI), from v0.1.2 | Registers the MCP server (`kiro-cli mcp add`, or in `~/.kiro/settings/mcp.json` without the CLI), adds rules to `AGENTS.md` |
+| Warp, from v0.1.2 | Adds the server to the project's `.warp/.mcp.json`, which git ignores, and rules to `AGENTS.md` (or your `WARP.md`). You start the server in Warp's settings |
 
 Gemini CLI is not offered: Google stopped serving it to Google AI Pro, Ultra and free users on June 18, 2026; the Antigravity CLI (`agy`) replaces it. On a paid plan (Gemini Code Assist Standard or Enterprise, or a paid API key), `traz setup gemini` still connects it.
 
@@ -320,7 +323,7 @@ traz setup cursor               # set up (or repair) one tool
 
 ### Manual MCP Configuration
 
-For other MCP clients (such as GitHub Copilot, Warp or Kiro), configure your agent to execute `traz` with the `mcp` subcommand.
+For other MCP clients (and up to v0.1.1 for GitHub Copilot, Kiro and Warp), configure your agent to execute `traz` with the `mcp` subcommand.
 
 **Example `mcp.json` structure:**
 ```json

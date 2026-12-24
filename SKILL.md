@@ -40,7 +40,7 @@ Use this to figure out which tool applies to the moment you're in:
 | User points to an internal note ("look at n3") or asks what is noted | `traz_notes` |
 | User asks you to note something down or to change a note, or you finished what a note asks | `traz_save_note` |
 | User asks what they asked before, or points to an earlier prompt ("what was p12?") | `traz_prompts`, if you have it: it exists only if the user saves prompts |
-| Memory layer behaving oddly, or want a sanity check | `traz_stats` |
+| Memory layer behaving oddly, or want to know which memory is in use | `traz_stats` |
 
 All tools except `traz_add`, `traz_checkpoint` and `traz_save_note` are read-only — call them freely; there's no cost to checking first.
 
@@ -145,11 +145,13 @@ The MCP tools above are identical across agents. Only the configuration surface 
 
 | Tool | Rule file | MCP config | Setup command |
 |---|---|---|---|
-| Claude Code | `CLAUDE.md` | `~/.claude/claude_desktop_config.json` (`~/.config/Claude/claude_desktop_config.json` on Linux) | `traz setup claude` |
+| Claude Code | `CLAUDE.md` | `~/.claude.json` (written by `claude mcp add`) | `traz setup claude` |
 | OpenAI Codex | `AGENTS.md` | `~/.codex/config.toml` | `traz setup codex` |
 | OpenCode | `AGENTS.md` | `~/.config/opencode/opencode.jsonc` | `traz setup opencode` |
 | Cursor | `.cursorrules` | `~/.cursor/mcp.json` | `traz setup cursor` |
-| GitHub Copilot / VS Code | `.github/copilot-instructions.md` | VS Code MCP extension settings or `settings.json` | `traz setup copilot` |
+| GitHub Copilot (CLI and VS Code) | `AGENTS.md` | `~/.copilot/mcp-config.json` | `traz setup copilot` |
+| Kiro (IDE and CLI) | `AGENTS.md` | `~/.kiro/settings/mcp.json` | `traz setup kiro` |
+| Warp | `AGENTS.md` (or `WARP.md`) | `.warp/.mcp.json` in the project | `traz setup warp` |
 | Antigravity (agy) | `AGENTS.md` | `~/.gemini/config/mcp_config.json` | `traz setup agy` |
 | Gemini CLI | `GEMINI.md` | `~/.gemini/settings.json` | `traz setup gemini` |
 | Aider | `CONVENTIONS.md` | — | `traz setup aider` |

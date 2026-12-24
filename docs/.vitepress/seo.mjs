@@ -36,13 +36,13 @@ const pages = {
     name: 'MCP integration',
     title: 'MCP memory server setup for AI coding tools | traz',
     description:
-      'Connect the traz MCP server to Claude Code, Codex, Cursor, Antigravity, Gemini CLI or OpenCode by hand, and see what each of its memory tools does.',
+      'Connect the traz MCP server to Claude Code, Codex, Cursor, GitHub Copilot, Kiro, Warp and others by hand, and see what each of its memory tools does.',
   },
   'AGENT_INTEGRATION.md': {
     name: 'Agent integration',
     title: 'Give your AI coding agents a memory | traz',
     description:
-      'How Claude Code, Codex, Cursor, Antigravity and OpenCode use traz: rules for your agent, checkpoints between chats, subagents, and spending fewer tokens.',
+      'How Claude Code, Codex, Cursor, GitHub Copilot and others use traz: rules for your agent, checkpoints between chats, subagents, and spending fewer tokens.',
   },
   'ARCHITECTURE.md': {
     name: 'Architecture',

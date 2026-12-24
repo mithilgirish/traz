@@ -20,7 +20,7 @@ traz keeps that history in your project instead, in `.traz/traz.db`, and gives i
 traz init
 ```
 
-It finds Claude Code, Codex, Cursor, Antigravity and OpenCode, asks once, and connects them. Restart your tools afterwards. For one tool, or to do it by hand, see [Connect your tool](./MCP_INTEGRATION.md#connect-your-tool).
+It finds Claude Code, Codex, Cursor, Antigravity and OpenCode (from v0.1.2 also GitHub Copilot, Kiro and Warp), asks once, and connects them. Restart your tools afterwards. For one tool, or to do it by hand, see [Connect your tool](./MCP_INTEGRATION.md#connect-your-tool).
 
 ---
 
