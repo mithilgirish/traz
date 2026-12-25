@@ -720,7 +720,7 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
                     Some(bn) => db
                         .get_ancestor_branches(&bn)
                         .await
-                        .unwrap_or_else(|_| vec!["main".to_string()]),
+                        .unwrap_or_else(|_| vec![bn.clone()]),
                     None => Vec::new(),
                 };
             let branch_refs: Vec<&str> = branch_names.iter().map(|s| s.as_str()).collect();

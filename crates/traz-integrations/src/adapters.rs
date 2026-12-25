@@ -233,7 +233,7 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
                traz mcp\n\n\
              Or use the REST API:\n\n\
                traz serve\n\n\
-             Then point your tool at http://localhost:4000/events\n\n\
+             Then point your tool at the address that it prints, with /events at the end.\n\n\
              Tools traz sets up (or run `traz init` for every one it finds):\n\
                traz setup claude    → Claude Code\n\
                traz setup codex     → OpenAI Codex CLI\n\

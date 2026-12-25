@@ -767,7 +767,7 @@ fn full_path(path: &Path) -> PathBuf {
 
 /// The repository that `dir` is in, and the folder that git keeps it in. Without
 /// running git, because the agents wait for it.
-fn repository_of(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn repository_of(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     dir.ancestors().find_map(|root| {
         let git = root.join(".git");
         if git.is_dir() {

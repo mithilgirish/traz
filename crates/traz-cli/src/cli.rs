@@ -593,9 +593,10 @@ pub enum Commands {
 
     /// Start the local REST API server for tool integrations
     Serve {
-        /// Port to listen on
-        #[arg(short, long, default_value_t = 4000)]
-        port: u16,
+        /// Port to listen on, instead of `api_port` in config.toml or `$TRAZ_PORT`
+        /// (4000 if nothing is set)
+        #[arg(short, long)]
+        port: Option<u16>,
     },
 
     /// Record git commits as traz events
@@ -1011,6 +1012,20 @@ mod tests {
         // Catches clashing flags (such as two `-n`) in every build, not only
         // when a debug build happens to parse that subcommand.
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn serve_takes_the_port_of_the_settings_unless_one_is_given() {
+        for (args, given) in [
+            (&["traz", "serve"][..], None),
+            (&["traz", "serve", "--port", "7474"], Some(7474)),
+            (&["traz", "serve", "-p", "7474"], Some(7474)),
+        ] {
+            let Some(Commands::Serve { port }) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("{args:?}");
+            };
+            assert_eq!(port, given, "{args:?}");
+        }
     }
 
     #[test]

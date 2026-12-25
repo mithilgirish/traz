@@ -48,6 +48,11 @@ pub struct TrazConfig {
     /// whole computer, those of a project for that project.
     #[serde(default = "default_live_agents")]
     pub live_agents: bool,
+    /// The branch that others start from, if it is not `main` or `master`: a new
+    /// branch has the memory of that one, too. Without it, what the remote of the
+    /// repository says counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_branch: Option<String>,
     /// The name of this project's Cuby, if somebody gave it one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cuby_name: Option<String>,
@@ -302,6 +307,7 @@ impl TrazConfig {
             secret_patterns: Vec::new(),
             git_hooks: true,
             live_agents: true,
+            main_branch: None,
             cuby_name: None,
             cuby_color: None,
             safety_dir: None,

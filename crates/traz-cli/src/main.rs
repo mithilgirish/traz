@@ -93,7 +93,7 @@ async fn run() -> Result<()> {
             }
 
             let db_existed = config.db_path.exists();
-            let db = Arc::new(Db::open(&config.db_path).await?);
+            let db = open_memory(&config).await?;
             safety_cmd::warn_about_loss(Some(&command), &config);
             if safety_cmd::runs_for_hours(&command) {
                 safety_cmd::save_meanwhile(&db);
@@ -110,6 +110,15 @@ async fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Open the memory for the repository of the current directory.
+async fn open_memory(config: &TrazConfig) -> Result<Arc<Db>> {
+    let mut db = Db::open(&config.db_path).await?;
+    if db.config.main_branch.is_none() {
+        db.config.main_branch = traz_integrations::git::main_branch();
+    }
+    Ok(Arc::new(db))
 }
 
 async fn run_command(
@@ -409,7 +418,7 @@ async fn run_command(
             let branch_refs_owned: Vec<String> = if let Some(ref bn) = branch_name {
                 db.get_ancestor_branches(bn)
                     .await
-                    .unwrap_or_else(|_| vec!["main".to_string()])
+                    .unwrap_or_else(|_| vec![bn.clone()])
             } else {
                 Vec::new()
             };
@@ -796,7 +805,7 @@ async fn run_command(
                     Some(bn) => db
                         .get_ancestor_branches(&bn)
                         .await
-                        .unwrap_or_else(|_| vec!["main".to_string()]),
+                        .unwrap_or_else(|_| vec![bn.clone()]),
                     None => Vec::new(),
                 };
             let branch_refs: Vec<&str> = branch_names.iter().map(|s| s.as_str()).collect();
@@ -1219,8 +1228,10 @@ async fn run_command(
             let token = traz_api::token::load_or_create(&token_path)?;
             let app = traz_api::create_router(db, &token);
 
-            let addr = format!("127.0.0.1:{}", port);
-            let listener = TcpListener::bind(&addr).await?;
+            let addr = format!("127.0.0.1:{}", port.unwrap_or(config.api_port));
+            let listener = TcpListener::bind(&addr).await.with_context(|| {
+                format!("Cannot listen on {addr}. Choose another port with `traz serve --port`")
+            })?;
 
             eprintln!("🚀 traz API server listening on http://{}", addr);
             eprintln!(
@@ -1274,13 +1285,13 @@ async fn run_typed(command: Commands) -> Result<()> {
     // Read anew each time: `prompts on` changes the settings, and so can another
     // traz meanwhile.
     let config = TrazConfig::resolve();
-    let db = Arc::new(Db::open(&config.db_path).await?);
+    let db = open_memory(&config).await?;
     run_command(command, &config, db, true).await
 }
 
 async fn run_interactive() -> Result<()> {
     let config = TrazConfig::resolve();
-    let db = Arc::new(Db::open(&config.db_path).await?);
+    let db = open_memory(&config).await?;
     safety_cmd::warn_about_loss(None, &config);
     safety_cmd::save_meanwhile(&db);
 

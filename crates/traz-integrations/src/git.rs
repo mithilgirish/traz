@@ -247,6 +247,46 @@ pub fn branch_name_in(dir: &Path) -> Option<String> {
         .and_then(|scope| scope.branch_name())
 }
 
+/// The branch that others start from in the repository of the current directory, if
+/// its remote names one: `trunk` if `origin/HEAD` is `origin/trunk`.
+pub fn main_branch() -> Option<String> {
+    main_branch_in(&std::env::current_dir().ok()?)
+}
+
+/// Every command asks for it, also those that an AI tool waits for. So git runs only
+/// if there is no other way.
+fn main_branch_in(dir: &Path) -> Option<String> {
+    let (_, git) = crate::live::repository_of(dir)?;
+    // All worktrees of a repository share its remotes.
+    let shared = match std::fs::read_to_string(git.join("commondir")) {
+        Ok(folder) => git.join(folder.trim()),
+        Err(_) => git,
+    };
+    if shared.join("reftable").is_dir() {
+        // Then git keeps them in a format of its own.
+        let args = ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"];
+        let head = git_in(Some(dir), &args).ok()?;
+        let branch = head.trim().strip_prefix("refs/remotes/origin/")?;
+        return Some(branch.to_owned());
+    }
+    let remotes = shared.join("refs").join("remotes");
+    let named_by = |remote: &str| {
+        let head = std::fs::read_to_string(remotes.join(remote).join("HEAD")).ok()?;
+        let branch = head.trim().strip_prefix("ref: refs/remotes/")?;
+        let branch = branch.strip_prefix(remote)?.strip_prefix('/')?;
+        Some(branch.to_owned())
+    };
+    named_by("origin").or_else(|| {
+        // `git clone -o` gives the remote another name.
+        let folders = std::fs::read_dir(&remotes).ok()?.flatten();
+        let mut names: Vec<_> = folders
+            .filter_map(|folder| folder.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        names.iter().find_map(|name| named_by(name))
+    })
+}
+
 /// The short ID of the commit checked out in the repository at `dir`.
 pub fn commit_in(dir: &Path) -> Option<String> {
     let id = git_in(Some(dir), &["rev-parse", "--short", "HEAD"]).ok()?;
@@ -1356,6 +1396,42 @@ mod tests {
             "{upgraded:?}"
         );
         assert!(!upgraded.contains("2>/dev/null || true"));
+    }
+
+    #[test]
+    fn the_remote_names_the_main_branch() {
+        let dir = repo();
+        assert_eq!(main_branch_in(&dir.0), None, "no remote");
+        run_git(&dir.0, &["checkout", "-q", "-b", "release/next"]);
+        commit(&dir.0, "a.txt", "one\n", "first");
+
+        let from = dir.0.to_str().unwrap();
+        for (name, options) in [
+            ("usual", &[][..]),
+            ("named", &["-o", "company"][..]),
+            ("table", &["--ref-format=reftable"][..]),
+        ] {
+            let clones = TempDir::new("clones");
+            let args = [&["clone", "-q"][..], options, &[from, name]].concat();
+            let cloned = Command::new("git")
+                .args(&args)
+                .current_dir(&clones.0)
+                .output();
+            let cloned = cloned.unwrap().status.success();
+            // An older git has only one format.
+            assert!(cloned || name == "table", "{name}");
+            if !cloned {
+                continue;
+            }
+            let clone = clones.0.join(name);
+            run_git(&clone, &["checkout", "-q", "-b", "feature"]);
+            let main = Some("release/next".to_owned());
+            assert_eq!(main_branch_in(&clone), main, "{name}");
+            std::fs::create_dir_all(clone.join("src")).unwrap();
+            assert_eq!(main_branch_in(&clone.join("src")), main, "{name}");
+            run_git(&clone, &["worktree", "add", "-q", "../tree", "-b", "more"]);
+            assert_eq!(main_branch_in(&clones.0.join("tree")), main, "{name}");
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::claude_settings::{Live, installed_live_hooks};
 use crate::settings_file::edit;
-use crate::setup::{Env, Outcome, Tool, combine, opencode_dir};
+use crate::setup::{Env, Outcome, Tool, combine};
 
 /// How long a tool waits for one of these hooks at most, in seconds. They need a
 /// small part of one.
@@ -92,7 +92,7 @@ fn place(env: &Env, tool: Tool) -> Option<PathBuf> {
         Tool::Kiro if cfg!(windows) => return None,
         Tool::Kiro => env.kiro_folder().join("hooks").join("traz.json"),
         Tool::Antigravity => env.home.join(".gemini").join("config").join("hooks.json"),
-        Tool::OpenCode => opencode_dir(&env.home).join("plugins").join("traz.js"),
+        Tool::OpenCode => env.opencode_folder().join("plugins").join("traz.js"),
         // Claude Code has them in the project. Google serves the Gemini CLI only
         // to some companies now, and the shell can tell about it (see
         // `crate::shell`). Warp's agent has no hooks, and is no program of its own.
