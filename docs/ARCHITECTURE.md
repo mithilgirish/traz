@@ -46,7 +46,7 @@ traz runs entirely on your machine. There is no account or cloud service, and no
 
 **Shell hook.** Agents without hooks are seen by the shell, with the functions that it calls before and after a command (`preexec` and `precmd` in zsh, their counterparts in bash, fish and PowerShell). `traz shell-hook <shell>` prints them. They look at the name of the program only, and start `traz hook shell start` and `end` in the background for the ones that are agents.
 
-**MCP.** Each AI tool starts its own `traz mcp` process and talks to it over stdin and stdout. The tool calls `traz_recent` to catch up and `traz_add` to record work.
+**MCP.** Each AI tool starts its own `traz mcp` process and talks to it over stdin and stdout. The tool calls `traz_recent` to catch up (from v0.1.2, `traz_boot` first) and `traz_add` to record work.
 
 **REST API.** `traz serve` listens on `127.0.0.1:4000` for tools that don't speak MCP. It accepts only loopback `Host` and `Origin` headers, and every route except `/health` needs the bearer token from `api-token` next to the database, compared in constant time.
 

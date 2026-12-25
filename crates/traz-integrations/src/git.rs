@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use std::path::Path;
 use std::process::Command;
 use traz_core::Event;
@@ -39,7 +40,12 @@ pub(crate) fn git_in(dir: Option<&Path>, args: &[&str]) -> Result<String> {
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
-    let out = cmd
+    output_of(cmd, args)
+}
+
+/// Run `git` with `args` and return its stdout.
+fn output_of(mut git: Command, args: &[&str]) -> Result<String> {
+    let out = git
         .args(args)
         .output()
         .with_context(|| format!("Failed to run `git {}`. Is git installed?", args.join(" ")))?;
@@ -247,6 +253,79 @@ pub fn commit_in(dir: &Path) -> Option<String> {
     Some(id.trim().to_owned()).filter(|id| !id.is_empty())
 }
 
+/// The branch that another one follows, as git knew it at the last fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Followed {
+    /// Such as `origin/main`.
+    pub name: String,
+    /// Whether it is on a remote, and not in this repository.
+    pub is_remote: bool,
+    /// Whether it was deleted.
+    pub is_gone: bool,
+    /// How many of its commits the other branch does not have.
+    pub behind: u64,
+    /// How many commits the other branch has that it does not.
+    pub ahead: u64,
+    /// When git last asked a remote for news, if that is known.
+    pub fetched: Option<DateTime<Utc>>,
+}
+
+/// The branch that `branch` follows in the repository at `dir`, if it follows
+/// one. This asks no remote, so it knows only what was fetched.
+pub fn followed_in(dir: &Path, branch: &str) -> Result<Option<Followed>> {
+    let git = |args: &[&str]| {
+        let mut cmd = git_command();
+        // A partial clone would get missing objects from its remote.
+        cmd.env("GIT_NO_LAZY_FETCH", "1").current_dir(dir);
+        output_of(cmd, args)
+    };
+    let format = "--format=%(upstream)%00%(upstream:track,nobracket)";
+    let state = git(&["for-each-ref", format, &format!("refs/heads/{branch}")])?;
+    // A branch without commits is not there yet.
+    let (full, state) = state.trim_end().split_once('\0').unwrap_or_default();
+    if full.is_empty() {
+        return Ok(None);
+    }
+    // Such as "gone" or "ahead 1, behind 14", or nothing if they are the same.
+    let count = |word: &str| {
+        let mut parts = state.split(", ");
+        parts.find_map(|part| part.strip_prefix(word)?.trim().parse::<u64>().ok())
+    };
+    let (is_gone, behind, ahead) = (state == "gone", count("behind"), count("ahead"));
+    let is_known = is_gone || state.is_empty() || behind.is_some() || ahead.is_some();
+    anyhow::ensure!(is_known, "`git for-each-ref` said {state:?}");
+    let remote = full.strip_prefix("refs/remotes/");
+    let fetched = match remote {
+        Some(_) => last_fetch(&dir.join(git(&["rev-parse", "--git-common-dir"])?.trim_end())),
+        None => None,
+    };
+    let local = full.strip_prefix("refs/heads/").unwrap_or(full);
+    Ok(Some(Followed {
+        name: remote.unwrap_or(local).to_owned(),
+        is_remote: remote.is_some(),
+        is_gone,
+        behind: behind.unwrap_or(0),
+        ahead: ahead.unwrap_or(0),
+        fetched,
+    }))
+}
+
+/// When git last fetched into the repository that it keeps in the folder `git`.
+fn last_fetch(git: &Path) -> Option<DateTime<Utc>> {
+    // Each worktree has its own file, but what was fetched is there for all.
+    let worktrees = std::fs::read_dir(git.join("worktrees"));
+    let worktrees = worktrees.into_iter().flatten().flatten();
+    let folders = worktrees
+        .map(|worktree| worktree.path())
+        .chain([git.to_owned()]);
+    let fetched = folders.filter_map(|folder| {
+        let file = std::fs::metadata(folder.join("FETCH_HEAD")).ok()?;
+        // Git empties it first, so it stays empty if the remote did not answer.
+        (file.len() > 0).then(|| file.modified().ok()).flatten()
+    });
+    fetched.max().map(DateTime::from)
+}
+
 /// The uncommitted changes to `files` (relative to `root`) against `HEAD`,
 /// including new files git does not track yet, at most [`MAX_COMMIT_DIFF`]
 /// bytes, or `None` if there are none.
@@ -416,17 +495,19 @@ pub fn get_current_branch() -> Result<String> {
     get_current_branch_normalized().context("Not on a git branch (not a git repository?)")
 }
 
-fn branch_scope_in(
+pub(crate) fn branch_scope_in(
     dir: Option<&Path>,
     git_program: &str,
 ) -> std::result::Result<BranchScope, BranchDetectionError> {
     let fail = |msg: String| Err(BranchDetectionError(msg));
+    // The folders above a relative path are not in it.
     let start = match dir {
-        Some(dir) => dir.to_path_buf(),
-        None => match std::env::current_dir() {
-            Ok(dir) => dir,
-            Err(e) => return fail(format!("cannot read the current directory: {e}")),
-        },
+        Some(dir) => std::path::absolute(dir),
+        None => std::env::current_dir(),
+    };
+    let start = match start {
+        Ok(dir) => dir,
+        Err(e) => return fail(format!("cannot read the current directory: {e}")),
     };
     // Decided without git, so a missing or broken git can't make a
     // repository look like "no repository".
@@ -1043,6 +1124,13 @@ mod tests {
             Ok(BranchScope::NotARepository)
         );
         assert_eq!(BranchScope::NotARepository.branch_name(), None);
+    }
+
+    /// The tests run in the folder of a crate, below the one with `.git`.
+    #[test]
+    fn a_relative_path_is_in_the_same_repository() {
+        let here = branch_scope_in(Some(Path::new(".")), "git");
+        assert_eq!(here, branch_scope_in(None, "git"));
     }
 
     #[test]

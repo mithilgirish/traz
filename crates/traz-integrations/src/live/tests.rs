@@ -1161,6 +1161,57 @@ async fn an_agent_hears_who_else_works_in_its_project() {
 }
 
 #[test]
+fn an_agent_is_not_told_about_itself() {
+    let agent = |name: &str, pid: u32| LiveAgent {
+        process: Some(program(pid, name).into()),
+        ..busy(name, Path::new("chat"), None)
+    };
+    let mut done = agent("cursor", 40);
+    done.status = LiveStatus::Completed;
+    let elsewhere = LiveAgent {
+        project: Some("/other".into()),
+        ..agent("cursor", 50)
+    };
+    let mut agents = vec![
+        agent("claude-code", 10),
+        agent("codex", 30),
+        done,
+        elsewhere,
+    ];
+    let others = |agents: &[LiveAgent], me: &[Process]| {
+        let others = others_among(agents, "/work", me, Utc::now());
+        let names = others.lines.iter().map(|line| line.split(':').next());
+        let names: Vec<_> = names.map(|name| name.unwrap().to_owned()).collect();
+        (names.join(", "), others.maybe_me)
+    };
+    let me = [program(20, "bash"), program(10, "claude")];
+    assert_eq!(others(&agents, &me), ("Codex".into(), false));
+    // Codex was started by Claude Code, and asks.
+    let codex = [program(30, "codex"), program(20, "bash"), me[1].clone()];
+    assert_eq!(others(&agents, &codex), ("Claude Code".into(), false));
+    // A person asks.
+    assert_eq!(others(&agents, &[]), ("Claude Code, Codex".into(), false));
+    // Two chats of one program: who knows which of them asks.
+    agents.push(agent("claude-code", 10));
+    let all = "Claude Code, Codex, Claude Code";
+    assert_eq!(others(&agents, &me), (all.into(), true));
+}
+
+/// The files say more about where it is in the way.
+#[test]
+fn a_long_task_does_not_hide_the_files_of_another_agent() {
+    let mut agent = busy("codex", Path::new("chat"), None);
+    agent.task = Some("Fix the cart. ".repeat(20));
+    agent.files = vec!["src/cart.rs".into()];
+    let others = others_among(&[agent], "/work", &[], Utc::now());
+    let line = &others.lines[0];
+    assert!(
+        line.len() < 160 && line.ends_with(", changed src/cart.rs"),
+        "{line}"
+    );
+}
+
+#[test]
 fn an_agent_is_described_for_others() {
     let mut agent = busy("codex", Path::new("chat"), None);
     let now = agent.updated_at + TimeDelta::seconds(75);

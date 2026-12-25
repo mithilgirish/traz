@@ -18,6 +18,7 @@ pub const LISTED_PROMPTS: usize = 20;
     version,
     after_help = "Examples:\n  \
                   traz add --tool cursor --event-type bug_fix --title \"Fixed reconnect\"\n  \
+                  traz boot\n  \
                   traz recent --limit 5\n  \
                   traz search \"memory leak\"\n  \
                   traz recap\n  \
@@ -76,6 +77,18 @@ pub enum Commands {
         /// Initialize with semantic search embeddings (fastembed model)
         #[arg(long, default_value_t = false)]
         with_embeddings: bool,
+    },
+
+    /// Show what an AI agent should know before it starts
+    ///
+    /// Whether your files are behind the remote branch, which coding agents are
+    /// at work in this project, where the work stopped, what was done last, and
+    /// how many internal notes are open. AI tools get the same from `traz_boot`.
+    /// It only reads: it never fetches or pulls.
+    Boot {
+        /// Maximum token budget (what to check first is always shown)
+        #[arg(long, default_value_t = traz_integrations::boot::MAX_TOKENS)]
+        budget: usize,
     },
 
     /// Show recent engineering events (newest first)

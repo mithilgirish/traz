@@ -293,6 +293,13 @@ async fn run_command(
         }
 
         // ── Read commands ───────────────────────────────────────────
+        Commands::Boot { budget } => {
+            let dir = std::env::current_dir()?;
+            let others = agents_cmd::others_at_work(config, &dir).await;
+            let boot = traz_integrations::boot::Boot::read(&db, &dir, others).await;
+            print!("{}", boot.text(budget));
+        }
+
         Commands::Recent {
             limit,
             tool,

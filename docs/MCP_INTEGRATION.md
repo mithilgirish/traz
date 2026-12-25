@@ -10,13 +10,14 @@ traz mcp
 
 Your AI tool starts this itself once it's configured; you don't run it by hand. It talks over stdin and stdout and uses the project's `.traz/traz.db` when the tool starts it in your project folder.
 
-When a tool connects, traz sends it short instructions: read the latest events at the start of a session, log decisions and fixes with `traz_add`, and save a checkpoint when the chat gets long. Tools that support server instructions follow them without extra setup. `traz init` also adds the same rules to each tool's rules file (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `GEMINI.md`).
+When a tool connects, traz sends it short instructions: read the latest events at the start of a session (from v0.1.2, call `traz_boot`), log decisions and fixes with `traz_add`, and save a checkpoint when the chat gets long. Tools that support server instructions follow them without extra setup. `traz init` also adds the same rules to each tool's rules file (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `GEMINI.md`).
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `traz_recent` | The latest events. Start a session with this. |
+| `traz_boot` | From v0.1.2: what to know [at the start of a chat](#the-start-of-a-chat). Start a session with this. |
+| `traz_recent` | The latest events. Before v0.1.2, start a session with this. |
 | `traz_recap` | What happened in the last N hours |
 | `traz_context` | A summary of recent work, or only what relates to a `query` |
 | `traz_search` | Events matching words, and by meaning when embeddings are on |
@@ -35,6 +36,38 @@ When a tool connects, traz sends it short instructions: read the latest events a
 Three more are off by default because they may change: `traz_timeline`, `traz_delete` and `traz_compress`. Set `TRAZ_EXPERIMENTAL=1` in the server's environment to turn them on.
 
 From v0.1.2, the tools that only read are marked as such (`readOnlyHint`). Codex asks you before it calls any other tool, and `codex exec`, which can't ask, doesn't call it.
+
+### The start of a chat
+
+From v0.1.2, `traz_boot` tells an agent in one call whether it is safe to start, and where the work stopped:
+
+```text
+traz · branch main
+
+CHECK FIRST
+- Your files are 14 commits behind origin/main (last fetch 2h ago). Work listed below may be missing from them: pull, or ask the user, before you change code.
+- At work in this project, on tasks that are not yours:
+  - Codex: running for 4m 12s, "Improve traz doctor", branch feat/doctor, PID 4711, changed src/doctor.rs
+
+WHERE IT STOPPED
+- #157 checkpoint, 3d ago, claude-code, 38 newer events: Login works, logout does not.
+
+LATEST WORK
+- 2 newer commits (git log)
+- #192 bug_fix, 1d ago, claude-code: Fix the token refresh race
+
+OPEN NOTES: 2 (traz_notes lists them)
+
+traz_show with an ID shows all of an event, and traz_recent more of them.
+```
+
+- **Your files.** The memory can say that a pull request is merged while your branch doesn't have it yet. traz compares the branch with the one it follows, as of the last `git fetch`, and warns if that was more than a day ago or if the remote branch was deleted. If nothing is wrong, the first line says what the branch was compared with, or that it follows no other. traz never fetches, pulls or changes anything itself.
+- **Other agents** are the ones besides the one that asks. In a program with several chats, traz can't always tell which of them asks, and then says that one of them may be the reader.
+- **The latest checkpoint** is named however old it is: the one of the current branch, or else of the branches it came from, or else the latest of any branch. `traz_recent` shows it only while it is among the latest events. Checkpoints of subagents are left out.
+- **The latest work** is from all branches, because work on a merged branch belongs to `main` as well. Commits are only counted. For a turn that Claude Code saved by itself, it shows the start of the reply, and such turns don't push out what was saved on purpose.
+- **Size.** The answer has about 400 tokens at most, or `max_tokens`. What to check first is always there, even if that takes more. A part with nothing to say is left out, and the answer says so if something did not fit or can't be read (`COULD NOT BE READ`).
+
+Claude Code gets the first line, the warnings and the checkpoint by itself at the start of a session, above the latest events. `traz boot` prints the whole text, so you can see what your agents see.
 
 ### Shorter output
 
@@ -108,7 +141,7 @@ What can only mean one thing is accepted:
 
 ### Checkpoints
 
-When a chat gets long, the agent calls `traz_checkpoint` with a summary of where things stand, and you start a new chat. The new session calls `traz_recent`, finds the checkpoint, and carries on from it.
+When a chat gets long, the agent calls `traz_checkpoint` with a summary of where things stand, and you start a new chat. The new session calls `traz_recent`, finds the checkpoint, and carries on from it. From v0.1.2, `traz_boot` finds it however many events came after it.
 
 ### Internal notes
 

@@ -153,6 +153,87 @@ impl Db {
         collect_events(rows).await
     }
 
+    /// The latest checkpoint on one of these branches, or on any if `branches` is
+    /// `None`, and how many events are newer.
+    ///
+    /// Not those of subagents: they say where a part of the work stopped, and
+    /// only their own rollbacks need them.
+    pub async fn latest_checkpoint(
+        &self,
+        branches: Option<&[String]>,
+    ) -> Result<Option<(Event, u64)>> {
+        let branches = branches.map(serde_json::to_string).transpose()?;
+        let stmt = self.conn.prepare(
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
+             FROM events
+             WHERE COALESCE(is_checkpoint, 0) <> 0 AND TRIM(COALESCE(agent_id, '')) = ''
+               AND (?1 IS NULL OR branch_name IN (SELECT value FROM json_each(?1)))
+             ORDER BY timestamp DESC, id DESC LIMIT 1",
+        ).await?;
+        let rows = stmt.query(libsql::params![branches]).await?;
+        let Some(checkpoint) = collect_events(rows).await?.pop() else {
+            return Ok(None);
+        };
+        let newer = self.count_newer(checkpoint.id, None).await?;
+        Ok(Some((checkpoint, newer)))
+    }
+
+    /// The `limit` latest events that say what was done, newest first, and how
+    /// many commits are newer than all of them.
+    ///
+    /// Checkpoints are left out, and so is what the git hooks record: `git log`
+    /// shows it, and it would hide the rest. If nobody has saved anything else,
+    /// these are the commits.
+    pub async fn latest_work(&self, limit: u32) -> Result<(Vec<Event>, u64)> {
+        /// Most turns of Claude Code among them, as long as there is something
+        /// else. It saves one for each prompt, and few of them matter later.
+        const TURNS: usize = 2;
+        let saved = "COALESCE(is_checkpoint, 0) = 0
+                     AND type NOT IN ('commit', 'branch_switch', 'pre_push', 'task')";
+        let turns = "COALESCE(is_checkpoint, 0) = 0 AND type = 'task'";
+        let mut work = self.latest_where(saved, limit).await?;
+        let turns = self.latest_where(turns, limit).await?;
+        let room = (limit as usize).saturating_sub(work.len());
+        work.extend(turns.into_iter().take(room.max(TURNS)));
+        work.sort_by_key(|event| std::cmp::Reverse((event.timestamp, event.id)));
+        work.truncate(limit as usize);
+        let Some(newest) = work.first() else {
+            return Ok((self.latest_where("type = 'commit'", limit).await?, 0));
+        };
+        let commits = self.count_newer(newest.id, Some("commit")).await?;
+        Ok((work, commits))
+    }
+
+    /// The `limit` latest events for which `predicate` holds, newest first. It
+    /// must be constant SQL.
+    async fn latest_where(&self, predicate: &str, limit: u32) -> Result<Vec<Event>> {
+        let sql = format!(
+            "SELECT id, uuid, tool, type, title, summary, files, metadata, tags, session_id, diff, branch_name, parent_event_id, is_checkpoint, agent_id, timestamp, created_at, supersedes
+             FROM events WHERE {predicate} ORDER BY timestamp DESC, id DESC LIMIT ?1"
+        );
+        let stmt = self.conn.prepare(&sql).await?;
+        let rows = stmt.query(libsql::params![limit]).await?;
+        collect_events(rows).await
+    }
+
+    /// How many events are newer than the event `id`: all, or those of a type.
+    async fn count_newer(&self, id: Option<i64>, event_type: Option<&str>) -> Result<u64> {
+        let mut rows = self
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM events
+                 WHERE (timestamp, id) > (SELECT timestamp, id FROM events WHERE id = ?1)
+                   AND (?2 IS NULL OR type = ?2)",
+                libsql::params![id, event_type],
+            )
+            .await?;
+        let count = match rows.next().await? {
+            Some(row) => row.get::<i64>(0)?,
+            None => 0,
+        };
+        Ok(count.max(0) as u64)
+    }
+
     /// The event that recorded the commit with full hash `full_hash`, if
     /// any: one whose metadata has that `commit`, or an older `commit`
     /// event that stored only a short hash of it (any length, since git
