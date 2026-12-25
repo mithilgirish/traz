@@ -12,8 +12,9 @@ use anyhow::Result;
 use crate::database::Db;
 
 /// How many texts the model reads at once. It fills them up to the length of the
-/// longest, so large groups do not help.
-const GROUP: usize = 8;
+/// longest, so large groups do not help: 32 texts took longer for each than 4 did, and
+/// three to four times as long if they were not sorted.
+const GROUP: usize = 4;
 
 /// How many events are in memory at once, to put those of like length in a group.
 const CHUNK: usize = 128;
