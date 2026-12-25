@@ -13,7 +13,10 @@ use traz_core::redact::{Cleaner, ExactTexts, sanitize_text};
 use traz_db::{Db, NewPrompt, PromptAnswer};
 
 use crate::boot::Boot;
-use crate::live::{Others, is_grok_in_terminal, runs_hook_of_claude};
+use crate::live::{
+    Others, has_grok_changed_nothing, is_grok_in_terminal, is_own_prompt_of_grok,
+    runs_hook_of_claude,
+};
 use crate::setup::Tool;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -142,12 +145,16 @@ pub async fn handle_hook_with(
             let message = sent["lastAssistantMessage"].as_str();
             input.last_assistant_message = message.map(str::to_owned);
         }
+        if is_own_prompt_of_grok(&sent) {
+            input.prompt = None;
+        }
         // In a terminal, a subagent of Grok Build has a chat of its own, whose
         // prompt is not the user's, and no hook that says when it ends.
         let is_turn = sent["subagentType"].is_null();
         match event_type {
             "file-edit" | "summarize" => {
-                if is_turn {
+                let is_nothing = event_type == "file-edit" && has_grok_changed_nothing(&sent);
+                if is_turn && !is_nothing {
                     claude_turn(db, event_type, &input, who).await?;
                 }
                 return Ok(serde_json::to_string(&HookOutput {
@@ -1893,6 +1900,37 @@ mod tests {
             let title = format!("{name} edited 1 file(s)");
             assert!(events.iter().any(|event| event.title == title), "{title}");
         }
+
+        // It goes on by itself when a workflow has ended, and says of an edit, too,
+        // that did not work.
+        let (db, _dir) = saving_db().await;
+        for (event, more) in [
+            (
+                "session-init",
+                serde_json::json!({ "promptId": "p1", "prompt": "Rename it" }),
+            ),
+            (
+                "session-init",
+                serde_json::json!({ "promptId": "workflow-completed-1-2", "prompt": "A background workflow stopped." }),
+            ),
+            (
+                "file-edit",
+                serde_json::json!({
+                    "tool_input": { "file_path": "/repo/a.rs" },
+                    "toolResult": { "type": "SearchReplace", "NoMatchesFound": {} },
+                }),
+            ),
+            ("summarize", serde_json::json!({})),
+        ] {
+            let mut input = grok.clone();
+            let more = more.as_object().unwrap().clone();
+            input.as_object_mut().unwrap().extend(more);
+            handle_hook(&db, "claude", event, &claude("s", input))
+                .await
+                .unwrap();
+        }
+        assert_eq!(db.count_prompts().await.unwrap(), 1);
+        assert_eq!(db.count_events().await.unwrap(), 0);
 
         // What a subagent of Grok Build is asked is not the user's prompt.
         let (db, dir) = saving_db().await;

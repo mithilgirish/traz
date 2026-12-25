@@ -423,6 +423,37 @@ pub(crate) fn is_grok_in_terminal(input: &Value) -> bool {
     !input["workspaceRoot"].is_null()
 }
 
+/// How the ID of a prompt starts that Grok Build gives itself in a terminal: when
+/// something in the background is done, for a goal or a plan, and when it is time to
+/// repeat a prompt.
+const OWN_PROMPTS: [&str; 8] = [
+    "task-completed-",
+    "subagent-completed-",
+    "workflow-completed-",
+    "notifications-",
+    "goal-summary-",
+    "goal-classifier-nudge-",
+    "scheduler-fired-",
+    "plan-resume-",
+];
+
+/// Whether Grok Build goes on by itself with the prompt that a hook was called for.
+/// The words alone do not tell.
+pub(crate) fn is_own_prompt_of_grok(input: &Value) -> bool {
+    let id = text(input, &["promptId"]).filter(|_| is_grok_in_terminal(input));
+    id.is_some_and(|id| OWN_PROMPTS.iter().any(|start| id.starts_with(start)))
+}
+
+/// Whether Grok Build did not change the file that a hook in a terminal is about,
+/// say because the text to replace is not there. It runs the hook all the same.
+pub(crate) fn has_grok_changed_nothing(input: &Value) -> bool {
+    // A long result is only a text, but one that says what is wrong is short.
+    let result = &input["toolResult"];
+    is_grok_in_terminal(input)
+        && result["type"] == "SearchReplace"
+        && result["EditsApplied"].is_null()
+}
+
 /// Which tool has run a hook of Claude Code with `input`: Grok Build and Copilot do
 /// that as well.
 pub(crate) fn runs_hook_of_claude(input: &Value) -> Tool {
@@ -495,6 +526,7 @@ fn news_in(event: &str, input: &Value, prompt: Option<&str>) -> Vec<LiveNews> {
         // first of these for one after every tool, and after a question it does not
         // say when the user has answered.
         "afterfileedit" | "notification" if in_terminal => return vec![],
+        "posttooluse" | "file-edit" if has_grok_changed_nothing(input) => return vec![],
         // It runs this one, too, when the chat is closed.
         "stop" | "summarize"
             if in_terminal && text(input, &["reason"]).is_some_and(|why| why != "end_turn") =>
@@ -509,7 +541,10 @@ fn news_in(event: &str, input: &Value, prompt: Option<&str>) -> Vec<LiveNews> {
         | "userpromptsubmitted"
         | "beforesubmitprompt"
         | "beforeagent" => LiveNews::Asked {
-            task: text(input, &["prompt"]).or(prompt).and_then(task_in),
+            task: text(input, &["prompt"])
+                .or(prompt)
+                .filter(|_| !is_own_prompt_of_grok(input))
+                .and_then(task_in),
         },
         "preinvocation" => LiveNews::Works {
             task: text(input, &["lastUserInput"]).and_then(task_in),

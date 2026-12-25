@@ -292,15 +292,30 @@ fn in_terminal(bin: &Path) -> Value {
     json!({ "hooks": Map::from_iter(hooks) })
 }
 
-/// The [`command`] for a tool that takes Git Bash or PowerShell on Windows, whichever
-/// it finds.
+/// The [`command`] for Grok Build in a terminal. On Windows, it takes Git Bash or
+/// PowerShell, whichever it finds.
+///
+/// It runs no command with a `$NAME` in it that is not set, even if it is in single
+/// quotes, where it is a part of the path.
 fn command_in_any_shell(bin: &Path, tool: Tool, event: &str) -> String {
     let command = command(bin, Runner::USUAL, tool, event);
-    // They have no way in common to write a path with a space in it.
-    if cfg!(windows) && command.starts_with('&') {
-        return format!("powershell -NoProfile -Command \"{command}\"");
+    if !cfg!(windows) {
+        // The quotes end and start again, so that no name follows.
+        return command.replace('$', "$''");
     }
-    command
+    let end = format!(" hook {} {event}", tool.id());
+    let path = command
+        .strip_prefix("& ")
+        .and_then(|c| c.strip_suffix(&end));
+    let Some(path) = path else {
+        return command;
+    };
+    // The shells have no way in common to write a path with a space in it. What
+    // means something in the outer quotes is put in by its number.
+    let path = path
+        .replace('$', "'+[char]36+'")
+        .replace('`', "'+[char]96+'");
+    format!("powershell -NoProfile -Command \"& ({path}){end}\"")
 }
 
 fn copilot(bin: &Path) -> Value {

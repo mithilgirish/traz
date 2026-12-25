@@ -749,6 +749,14 @@ fn grok_build_says_in_a_terminal_what_it_is_doing() {
     let project = Project::new();
     let file = project.dir().join("src/cart.rs");
     let edit = json!({ "tool_name": "search_replace", "tool_input": { "file_path": file } });
+    let edited = LiveNews::Edited {
+        file: "src/cart.rs".into(),
+    };
+    let with_result = |result: Value| {
+        let mut input = edit.clone();
+        input["toolResult"] = result;
+        input
+    };
     let task = |kind: &str| json!({ "id": "b1", "type": kind, "status": "running" });
     let stop = |more: Value| {
         let mut input = json!({ "reason": "end_turn", "backgroundTasks": [] });
@@ -771,12 +779,22 @@ fn grok_build_says_in_a_terminal_what_it_is_doing() {
             json!({ "prompt": "Fix the cart" }),
             Some(asked("Fix the cart")),
         ),
+        ("PostToolUse", edit.clone(), Some(edited.clone())),
         (
             "PostToolUse",
-            edit.clone(),
-            Some(LiveNews::Edited {
-                file: "src/cart.rs".into(),
-            }),
+            with_result(json!({ "type": "SearchReplace", "EditsApplied": {} })),
+            Some(edited.clone()),
+        ),
+        // It is only a text if it is long.
+        (
+            "PostToolUse",
+            with_result(json!("{\"type\":\"SearchReplace\",\"Edi")),
+            Some(edited.clone()),
+        ),
+        (
+            "PostToolUse",
+            with_result(json!({ "type": "SearchReplace", "NoMatchesFound": {} })),
+            None,
         ),
         ("Stop", stop(json!({})), Some(done())),
         (
@@ -855,18 +873,29 @@ fn grok_build_says_in_a_terminal_what_it_is_doing() {
             json!({ "prompt": "Fix it" }),
             asked("Fix it"),
         ),
-        (
-            "file-edit",
-            edit,
-            LiveNews::Edited {
-                file: "src/cart.rs".into(),
-            },
-        ),
+        ("file-edit", edit.clone(), edited.clone()),
         ("summarize", stop(json!({})), done()),
     ] {
         let reports = project.reports("claude", event, grok(more));
         assert_eq!((reports.len(), &*reports[0].agent), (1, "cursor"));
         assert_eq!(reports[0].news, news);
+    }
+    let failed = with_result(json!({ "type": "SearchReplace", "NoMatchesFound": {} }));
+    assert_eq!(project.reports("claude", "file-edit", grok(failed)), []);
+
+    // It also gives itself prompts, which do not always look like that.
+    for (id, task) in [
+        ("0199-ab", Some("Look at the result".to_owned())),
+        ("workflow-completed-1-2", None),
+        ("notifications-0199", None),
+        ("scheduler-fired-0199", None),
+    ] {
+        let input = grok(json!({ "promptId": id, "prompt": "Look at the result" }));
+        for (platform, event) in [("cursor", "UserPromptSubmit"), ("claude", "session-init")] {
+            let reports = project.reports(platform, event, input.clone());
+            let news = LiveNews::Asked { task: task.clone() };
+            assert_eq!(reports[0].news, news, "{id}");
+        }
     }
 }
 

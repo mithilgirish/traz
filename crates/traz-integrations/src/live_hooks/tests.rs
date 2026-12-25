@@ -337,7 +337,7 @@ fn every_shell_finds_traz_in_any_folder() {
         &[("sh", &["-c"], Runner::Posix)]
     };
     let home = Home::new();
-    for folder in ["plain", "it's my folder"] {
+    for folder in ["plain", "it's my folder", "a$b `c` $HOME"] {
         let dir = home.0.path().join(folder);
         let traz = fake_traz(&dir);
         let mut cases = Vec::new();
@@ -346,6 +346,9 @@ fn every_shell_finds_traz_in_any_folder() {
             cases.push((*shell, *args, command));
         }
         let command = command_in_any_shell(&traz, Tool::Codex, "Stop");
+        // Grok Build looks for the names of variables in it, whatever is around them.
+        let has_name = |rest: &str| rest.starts_with(|c: char| c.is_alphabetic() || c == '{');
+        assert!(!command.split('$').skip(1).any(has_name), "{command}");
         cases.push((shells[0].0, shells[0].1, command.clone()));
         // Without its path, this can be the one of WSL.
         let git_bash = "C:/Program Files/Git/bin/bash.exe";
