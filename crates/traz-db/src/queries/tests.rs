@@ -27,6 +27,7 @@ mod tests {
                 secret_patterns: Vec::new(),
                 git_hooks: true,
                 live_agents: true,
+                main_branch: None,
                 cuby_name: None,
                 cuby_color: None,
                 safety_dir: None,
@@ -192,6 +193,54 @@ mod tests {
             save("feature").await;
         }
         assert_eq!(latest().await, [17, 16, 15, 14], "older turns are no news");
+    }
+
+    #[tokio::test]
+    async fn a_new_branch_has_the_memory_of_the_main_one() {
+        for (named, main) in [
+            (None, "main"),
+            (None, "master"),
+            (Some("trunk"), "trunk"),
+            // One that is not used is not the main one, whatever is said.
+            (Some("trunk"), "main"),
+        ] {
+            let mut db = test_db().await;
+            db.config.main_branch = named.map(str::to_owned);
+            let latest = put_on(&db, main, "Use libSQL", None).await;
+            put_on(&db, "other", "Try Redis", None).await;
+            let id = put_on(&db, "feature", "Add login", None).await;
+            let event = db.get_event(id).await.unwrap().unwrap();
+            assert_eq!(event.parent_event_id, Some(latest), "{main}");
+            let branches = db.get_ancestor_branches("feature").await.unwrap();
+            assert_eq!(branches, ["feature", main]);
+        }
+
+        // It comes first where an older one is still there.
+        let mut db = test_db().await;
+        db.config.main_branch = Some("trunk".into());
+        let trunk = put_on(&db, "trunk", "Use libSQL", None).await;
+        put_on(&db, "master", "Moved to trunk", None).await;
+        let id = put_on(&db, "feature", "Add login", None).await;
+        let event = db.get_event(id).await.unwrap().unwrap();
+        assert_eq!(event.parent_event_id, Some(trunk));
+
+        // Where `main` holds the releases, it does not have what is only on the
+        // branch that others start from.
+        let mut db = test_db().await;
+        db.config.main_branch = Some("develop".into());
+        put_on(&db, "main", "Release 1", None).await;
+        put_on(&db, "develop", "Use libSQL", None).await;
+        let branches = db.get_ancestor_branches("main").await.unwrap();
+        assert_eq!(branches, ["main"]);
+        let branches = db.get_ancestor_branches("develop").await.unwrap();
+        assert_eq!(branches, ["develop", "main"]);
+
+        // Without a word, no other name counts as the main one.
+        let db = test_db().await;
+        put_on(&db, "trunk", "Use libSQL", None).await;
+        put_on(&db, "feature", "Add login", None).await;
+        let branches = db.get_ancestor_branches("feature").await.unwrap();
+        assert_eq!(branches, ["feature"]);
     }
 
     /// `parent_event_id` is the order of events, and says which branches belong

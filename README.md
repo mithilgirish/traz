@@ -202,7 +202,7 @@ $ traz recent --limit 5
 ```
 
 **Search Engineering History:**
-Full-text search (SQLite FTS5, stemmed) over titles, summaries, tools, types and files, merged with semantic search when embeddings are enabled. Results cover the current branch, the branches it came from, and `main`.
+Full-text search (SQLite FTS5, stemmed) over titles, summaries, tools, types and files, merged with semantic search when embeddings are enabled. Results cover the current branch, the branches it came from, and the main one.
 ```console
 $ traz search auth
 

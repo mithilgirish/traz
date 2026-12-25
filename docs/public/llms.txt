@@ -19,7 +19,7 @@ traz (v0.1.1) is a local-first engineering memory layer and MCP server. It keeps
 
 ## Core commands
 - `traz recent` / `traz timeline` / `traz recap`: the latest events / the whole timeline / the last 24 hours.
-- `traz search "auth bug"`: full-text search (SQLite FTS5), merged with semantic search when embeddings are enabled. Search and context cover the current branch, the branches it came from, and `main`.
+- `traz search "auth bug"`: full-text search (SQLite FTS5), merged with semantic search when embeddings are enabled. Search and context cover the current branch, the branches it came from, and the main one (`main` or `master`; from v0.1.2 also the one that the remote names, or `main_branch` in config.toml).
 - `traz log "Use WAL mode"`: record a note or decision.
 - `traz show <id>` / `traz diff <id> [file]`: one event / its patch (one file of it from v0.1.2).
 - `traz context`: a markdown summary for an AI chat.

@@ -146,7 +146,7 @@ pub(crate) async fn search(db: &Db, args: &Arguments) -> Result<String> {
         Some(branch) => db
             .get_ancestor_branches(branch)
             .await
-            .unwrap_or_else(|_| vec!["main".to_owned()]),
+            .unwrap_or_else(|_| vec![branch.clone()]),
         None => Vec::new(),
     };
     let filters = SearchFilters {

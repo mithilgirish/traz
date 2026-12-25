@@ -181,15 +181,6 @@ pub struct Env {
     pub wants_live: bool,
 }
 
-/// Where Warp keeps its data on macOS, Windows and Linux. (`warp-cli` on the
-/// PATH is no sign of it: that is Cloudflare's.)
-const WARP_FOLDERS: [&str; 4] = [
-    ".warp",
-    "AppData/Local/warp/Warp",
-    ".config/warp-terminal",
-    ".local/state/warp-terminal",
-];
-
 impl Env {
     /// The real environment: the home directory, `project`, this binary and
     /// the PATH.
@@ -227,15 +218,51 @@ impl Env {
         (self.find_command)(command).is_some()
     }
 
+    /// The folder that the environment variable `name` names, or else `usual` in the
+    /// home directory.
+    fn folder(&self, name: &str, usual: &str) -> PathBuf {
+        (self.folder_variable)(name).unwrap_or_else(|| self.home.join(usual))
+    }
+
+    /// The settings folder of Claude Code.
+    fn claude_folder(&self) -> PathBuf {
+        self.folder("CLAUDE_CONFIG_DIR", ".claude")
+    }
+
+    /// The settings folder of OpenCode, which is the same on every system.
+    pub(crate) fn opencode_folder(&self) -> PathBuf {
+        self.folder("XDG_CONFIG_HOME", ".config").join("opencode")
+    }
+
+    /// The settings folder of Gemini CLI. The variable names what it takes for the
+    /// home directory.
+    fn gemini_folder(&self) -> PathBuf {
+        self.folder("GEMINI_CLI_HOME", "").join(".gemini")
+    }
+
+    /// Where Warp keeps its data on macOS, Windows and Linux. (`warp-cli` on the
+    /// PATH is no sign of it: that is Cloudflare's.)
+    fn warp_folders(&self) -> [PathBuf; 4] {
+        [
+            self.home.join(".warp"),
+            self.folder("LOCALAPPDATA", "AppData/Local")
+                .join("warp/Warp"),
+            self.folder("XDG_CONFIG_HOME", ".config")
+                .join("warp-terminal"),
+            self.folder("XDG_STATE_HOME", ".local/state")
+                .join("warp-terminal"),
+        ]
+    }
+
     /// The settings folder of Codex.
     pub(crate) fn codex_folder(&self) -> PathBuf {
-        (self.folder_variable)("CODEX_HOME").unwrap_or_else(|| self.home.join(".codex"))
+        self.folder("CODEX_HOME", ".codex")
     }
 
     /// The settings folder of Grok Build in a terminal. The app still has
     /// `~/.cursor`.
     pub(crate) fn grok_folder(&self) -> PathBuf {
-        (self.folder_variable)("GROK_HOME").unwrap_or_else(|| self.home.join(".grok"))
+        self.folder("GROK_HOME", ".grok")
     }
 
     /// Whether Grok Build looks installed for the terminal.
@@ -245,12 +272,12 @@ impl Env {
 
     /// The settings folder of GitHub Copilot.
     pub(crate) fn copilot_folder(&self) -> PathBuf {
-        (self.folder_variable)("COPILOT_HOME").unwrap_or_else(|| self.home.join(".copilot"))
+        self.folder("COPILOT_HOME", ".copilot")
     }
 
     /// The settings folder of Kiro.
     pub(crate) fn kiro_folder(&self) -> PathBuf {
-        (self.folder_variable)("KIRO_HOME").unwrap_or_else(|| self.home.join(".kiro"))
+        self.folder("KIRO_HOME", ".kiro")
     }
 
     /// Whether `tool` looks installed: its command is on the PATH or its
@@ -258,7 +285,7 @@ impl Env {
     pub fn detects(&self, tool: Tool) -> bool {
         let home = &self.home;
         match tool {
-            Tool::ClaudeCode => self.has("claude") || home.join(".claude").is_dir(),
+            Tool::ClaudeCode => self.has("claude") || self.claude_folder().is_dir(),
             Tool::Codex => self.has("codex") || self.codex_folder().is_dir(),
             Tool::Cursor => {
                 self.has("cursor") || home.join(".cursor").is_dir() || self.has_grok_in_terminal()
@@ -272,11 +299,11 @@ impl Env {
                         .any(|dir| gemini.join(dir).is_dir())
             }
             Tool::GeminiCli => self.has("gemini"),
-            Tool::OpenCode => self.has("opencode") || opencode_dir(home).is_dir(),
+            Tool::OpenCode => self.has("opencode") || self.opencode_folder().is_dir(),
             Tool::Copilot => self.has("copilot") || self.copilot_folder().is_dir(),
             Tool::Kiro => self.has("kiro-cli") || self.has("kiro") || self.kiro_folder().is_dir(),
             Tool::Warp => {
-                self.has("warp-terminal") || WARP_FOLDERS.iter().any(|dir| home.join(dir).is_dir())
+                self.has("warp-terminal") || self.warp_folders().iter().any(|dir| dir.is_dir())
             }
         }
     }
@@ -383,13 +410,9 @@ pub(crate) fn combine(a: Outcome, b: Outcome) -> Outcome {
     }
 }
 
-pub(crate) fn opencode_dir(home: &Path) -> PathBuf {
-    home.join(".config").join("opencode")
-}
-
 /// OpenCode's config file: the existing `.jsonc` or `.json`, else `.jsonc`.
-fn opencode_config(home: &Path) -> PathBuf {
-    let dir = opencode_dir(home);
+fn opencode_config(env: &Env) -> PathBuf {
+    let dir = env.opencode_folder();
     let json = dir.join("opencode.json");
     let jsonc = dir.join("opencode.jsonc");
     if !jsonc.exists() && json.exists() {
@@ -790,12 +813,12 @@ pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
             |outcome, legacy| combine(outcome, put_entry(legacy, "mcpServers", mcp_entry(env))),
         ),
         Tool::GeminiCli => put_entry(
-            &env.home.join(".gemini").join("settings.json"),
+            &env.gemini_folder().join("settings.json"),
             "mcpServers",
             mcp_entry(env),
         ),
         Tool::OpenCode => put_entry(
-            &opencode_config(&env.home),
+            &opencode_config(env),
             "mcp",
             json!({
                 "type": "local",
@@ -1135,6 +1158,36 @@ mod tests {
             assert!(!f.env.home.join(".copilot/mcp-config.json").exists());
             assert!(!f.env.home.join(".kiro/settings").exists());
         }
+    }
+
+    #[test]
+    fn others_are_found_where_their_settings_moved_to() {
+        let mut f = fixture();
+        MOVED.set(f.root.clone());
+        f.env.folder_variable = moved;
+        // The usual folders are not in use.
+        for folder in [".claude", ".config/opencode", ".config/warp-terminal"] {
+            std::fs::create_dir_all(f.env.home.join(folder)).unwrap();
+        }
+        assert!(f.env.detected().is_empty());
+        for (folder, tool) in [
+            ("CLAUDE_CONFIG_DIR", Tool::ClaudeCode),
+            ("XDG_CONFIG_HOME/opencode", Tool::OpenCode),
+            ("XDG_CONFIG_HOME/warp-terminal", Tool::Warp),
+        ] {
+            std::fs::create_dir_all(f.root.join(folder)).unwrap();
+            assert!(f.env.detects(tool), "{tool:?}");
+        }
+
+        for (tool, file) in [
+            (Tool::OpenCode, "XDG_CONFIG_HOME/opencode/opencode.jsonc"),
+            (Tool::GeminiCli, "GEMINI_CLI_HOME/.gemini/settings.json"),
+        ] {
+            assert_eq!(setup(&f.env, tool)[0].outcome, Outcome::Done);
+            assert!(f.root.join(file).is_file(), "{file}");
+        }
+        assert!(!f.env.home.join(".config/opencode/opencode.jsonc").exists());
+        assert!(!f.env.home.join(".gemini").exists());
     }
 
     #[test]
@@ -1659,7 +1712,7 @@ mod tests {
     #[test]
     fn files_with_comments_or_bad_json_are_not_rewritten() {
         let f = fixture();
-        let path = opencode_config(&f.env.home);
+        let path = opencode_config(&f.env);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let commented = "{\n  // my settings\n  \"theme\": \"dark\"\n}\n";
         std::fs::write(&path, commented).unwrap();
@@ -1691,7 +1744,7 @@ mod tests {
         let f = fixture();
         setup(&f.env, Tool::OpenCode);
         let v: Value =
-            serde_json::from_str(&std::fs::read_to_string(opencode_config(&f.env.home)).unwrap())
+            serde_json::from_str(&std::fs::read_to_string(opencode_config(&f.env)).unwrap())
                 .unwrap();
         assert_eq!(v["mcp"]["traz"]["type"], "local");
         assert_eq!(v["mcp"]["traz"]["command"][1], "mcp");

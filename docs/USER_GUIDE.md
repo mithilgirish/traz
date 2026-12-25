@@ -59,7 +59,7 @@ Outside a project, traz uses a shared database in your system's data folder:
 ### Settings
 
 - `TRAZ_DB=/path/to/traz.db` uses that database instead.
-- `TRAZ_PORT=7474` changes the port `traz serve` listens on (default `4000`).
+- `TRAZ_PORT=7474` changes the port `traz serve` listens on (default `4000`). In v0.1.1 only `traz serve --port 7474` does.
 - `TRAZ_SAFETY_DIR=/another/folder` (from v0.1.2) is where the [safety copies](#safety-copies) go. It has to be a full path.
 - `TRAZ_LIVE_DB=/another/folder/live.db` (from v0.1.2) is the file that holds what your [coding agents](#coding-agents) are doing. It has to be a full path.
 - `TRAZ_CLIENT_NAME=claude` sets the name `traz mcp` records as the author of every event it writes, instead of the name the MCP client reports. `traz_rollback` and `traz_rollup` need a client name: set this for clients that send none. See [Event ownership](./MCP_INTEGRATION.md#event-ownership).
@@ -76,12 +76,17 @@ confirm_above = 20            # from v0.1.2: AI tools must confirm deleting more
 save_prompts = false          # from v0.1.2: true saves the prompts you give Claude Code
 secret_patterns = []          # from v0.1.2: regular expressions for secrets that only you know
 live_agents = true            # from v0.1.2: false doesn't keep what coding agents do in this project
+main_branch = "trunk"         # from v0.1.2: the branch that others start from, if traz cannot know it (see below)
 git_hooks = true              # from v0.1.2: false (after traz init --no-hooks) if you don't want them, so that nothing says they are missing
 cuby_name = "Cosmo"           # from v0.1.2: the name of this project's Cuby, if you gave it one
 cuby_color = "blue"           # from v0.1.2: its colour: blue, peach, green, mauve, pink or teal
 ```
 
 From v0.1.2 every setting is optional, and those you leave out keep their defaults. v0.1.1 ignores the file unless it sets both `db_path` (the database file) and `api_port`.
+
+A new branch has the memory of the main one, too. That is `main` or `master`, and from v0.1.2 also the one that the remote of your repository names, such as `trunk` or `develop`. `traz doctor` shows which one it is.
+
+Git knows that name in a repository that you cloned. In one that you started with `git init` and pushed later, or cloned with `--bare`, it can be missing. Then set `main_branch`, or let git ask the remote with `git remote set-head origin --auto`, which does not work in a bare one.
 
 What you change in the settings window of `traz tui` (press `s`) counts for all your projects. From v0.1.2 traz remembers it in `tui.toml`, in the folder of the shared database (see the table above):
 
@@ -142,7 +147,7 @@ What they match is hidden like any other secret, and `traz scrub` removes it fro
 
 ### The REST API
 
-`traz serve` listens on `127.0.0.1` only (port 4000, or `TRAZ_PORT`). Every route except `/health` needs the token traz creates in `api-token` next to the database:
+`traz serve` listens on `127.0.0.1` only (port 4000, or the one from `traz serve --port`, `TRAZ_PORT` or `api_port`). Every route except `/health` needs the token traz creates in `api-token` next to the database:
 
 ```bash
 curl -H "Authorization: Bearer $(cat .traz/api-token)" http://127.0.0.1:4000/events

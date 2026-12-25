@@ -101,7 +101,7 @@ Google stopped serving Gemini CLI to Google AI Pro, Ultra and free users on June
 traz setup gemini
 ```
 
-Adds traz to `~/.gemini/settings.json` and the rules to `GEMINI.md`.
+Adds traz to `~/.gemini/settings.json` (from v0.1.2 in the folder that `GEMINI_CLI_HOME` names, if it is set) and the rules to `GEMINI.md`.
 
 ## OpenCode
 
@@ -109,7 +109,7 @@ Adds traz to `~/.gemini/settings.json` and the rules to `GEMINI.md`.
 traz setup opencode
 ```
 
-Adds traz to `~/.config/opencode/opencode.jsonc` (or your existing `opencode.json`) and the rules to `AGENTS.md`.
+Adds traz to `~/.config/opencode/opencode.jsonc` (or your existing `opencode.json`; from v0.1.2 in the folder that `XDG_CONFIG_HOME` names, if it is set) and the rules to `AGENTS.md`.
 
 ## GitHub Copilot
 

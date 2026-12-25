@@ -133,10 +133,18 @@ impl Db {
 
                 if let Some(row) = rows.next().await? {
                     final_parent_event_id = row.get::<i64>(0).ok();
-                } else if branch != "main" && branch != "master" {
+                } else if !["main", "master"].contains(&branch)
+                    && self.config.main_branch.as_deref() != Some(branch)
+                {
                     // Fallback to main branch as ancestor if this is a new branch
-                    let stmt_main = tx.prepare("SELECT id FROM events WHERE branch_name IN ('main', 'master') ORDER BY timestamp DESC LIMIT 1").await?;
-                    let mut rows_main = stmt_main.query(libsql::params![]).await?;
+                    let stmt_main = tx
+                        .prepare(
+                            "SELECT id FROM events WHERE branch_name IN (?1, 'main', 'master')
+                             ORDER BY branch_name IS ?1 DESC, timestamp DESC LIMIT 1",
+                        )
+                        .await?;
+                    let main_branch = self.config.main_branch.clone();
+                    let mut rows_main = stmt_main.query(libsql::params![main_branch]).await?;
                     if let Some(row) = rows_main.next().await? {
                         final_parent_event_id = row.get::<i64>(0).ok();
                     }

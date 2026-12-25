@@ -60,6 +60,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 - Agents were told that `traz_recent` returns the latest checkpoint, but it returns the latest events: a checkpoint with ten newer ones was never shown. They are now told to call `traz_boot`, which finds it (#14).
+- `traz serve` listens on the port that `api_port` in `config.toml` or `TRAZ_PORT` names. It always took 4000, unless you gave it `--port`, while `traz doctor` looked at the other one. If the port is in use, it says how to choose another.
+- A new branch has the memory of the main one also where that is not called `main` or `master`. traz takes the name from the remote of the repository, or from `main_branch` in `config.toml`. Before, in a project with `trunk` or `develop`, agents on a new branch lost sight of everything older as soon as something was recorded there.
+- `traz init` and `traz setup` find OpenCode, Gemini CLI, Claude Code and Warp also where `XDG_CONFIG_HOME`, `GEMINI_CLI_HOME`, `CLAUDE_CONFIG_DIR` or another variable moved their settings. For OpenCode and Gemini CLI, traz was added to a file that they did not read.
 - GitHub Copilot, and Grok Build in the terminal, also run the hooks that traz adds to a project for Claude Code. What they did was saved as the work of Claude Code, and `traz agents` showed Grok Build as Copilot. Both now have their own name.
 - A search for the tag `#auth`, as traz shows it, found nothing. It now finds the same events as `auth` (#11).
 - Some ordinary text was hidden as if it were a secret, such as all the code after a mention of `-----BEGIN PRIVATE KEY-----`, and settings like `TOKENIZER_MODEL=...` (#83).
