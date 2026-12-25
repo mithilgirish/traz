@@ -138,7 +138,8 @@ pub async fn run(db: &Db, config: &TrazConfig, db_existed: bool, init: Init) -> 
         prompt_cmd::offer(db, &env.project, Confirmation::from_yes(init.yes))?;
     }
     if init.git_hooks && matches!(db.count_events().await, Ok(0)) {
-        next.extend(earlier_commits(git::newest_commits(EARLIER_COMMITS + 1)));
+        let commits = git::newest_commits(Path::new("."), EARLIER_COMMITS + 1);
+        next.extend(earlier_commits(commits));
     }
     print_next(&next);
     Ok(())
@@ -194,10 +195,11 @@ fn install_git_hooks() {
     match git::install_hooks(Path::new("."), &bin) {
         Ok(paths) => {
             let dir = paths.first().and_then(|p| p.parent());
+            let dir = dir.unwrap_or(Path::new(""));
             print_success(&format!(
                 "Git hooks installed in {}: commits, merges and pulls (including PRs merged \
                  on GitHub), branch switches and pushes are recorded.",
-                dir.unwrap_or(Path::new("")).display()
+                dir.strip_prefix(".").unwrap_or(dir).display()
             ));
         }
         Err(_) if git::get_current_branch_normalized().is_none() => {
@@ -212,19 +214,19 @@ fn install_git_hooks() {
 // ── The AI tools ────────────────────────────────────────────────────
 
 /// Connect `tools` to traz, and return what the user has to do then.
-fn connect(env: &Env, tools: Tools, yes: bool) -> Result<Option<String>> {
+fn connect(env: &Env, tools: Tools, yes: bool) -> Result<Vec<String>> {
     let (chosen, agreed, list) = match tools {
-        Tools::None => return Ok(None),
+        Tools::None => return Ok(Vec::new()),
         Tools::Found => (env.detected(), yes, None),
         Tools::Named(list) => (named(&list)?, yes, Some(list)),
         Tools::Agreed(tools) => (tools, true, None),
     };
     if chosen.is_empty() {
-        return Ok(Some(
+        return Ok(vec![
             "Install an AI coding tool, since traz found none, and run `traz init` again. Or name \
              yours: `traz init --tools claude`."
                 .to_owned(),
-        ));
+        ]);
     }
     let names = joined(&chosen.iter().map(|t| t.full_name()).collect::<Vec<_>>());
     let goes_ahead = match Confirmation::usually_yes(agreed) {
@@ -233,15 +235,15 @@ fn connect(env: &Env, tools: Tools, yes: bool) -> Result<Option<String>> {
         // A script or an AI agent runs this.
         Confirmation::Unavailable => {
             let tools = list.map(|list| format!(" --tools {list}"));
-            return Ok(Some(format!(
+            return Ok(vec![format!(
                 "Run `traz init --yes{}` to connect traz to {names}.",
                 tools.unwrap_or_default()
-            )));
+            )]);
         }
     };
     Ok(match goes_ahead {
-        true => restart(&set_up(env, &chosen)),
-        false => None,
+        true => set_up(env, &chosen).next_steps(),
+        false => Vec::new(),
     })
 }
 
@@ -261,15 +263,47 @@ fn named(list: &str) -> Result<Vec<Tool>> {
         .collect()
 }
 
+/// The names of the tools that need the user after [`set_up`].
+#[derive(Default)]
+pub struct SetUp {
+    /// They load traz from their next start on.
+    restart: Vec<&'static str>,
+    /// traz could not add itself to them.
+    unfinished: Vec<&'static str>,
+}
+
+impl SetUp {
+    pub fn next_steps(&self) -> Vec<String> {
+        let mut steps = Vec::new();
+        if !self.unfinished.is_empty() {
+            let (names, whose) = match self.unfinished.as_slice() {
+                [name] => ((*name).to_owned(), "its name"),
+                names => (joined(names), "their names"),
+            };
+            steps.push(format!(
+                "Connect {names} yourself, as the lines below {whose} say."
+            ));
+        }
+        if !self.restart.is_empty() {
+            let load = match self.restart.len() {
+                1 => "it loads",
+                _ => "they load",
+            };
+            let names = joined(&self.restart);
+            steps.push(format!("Restart {names}, so that {load} traz."));
+        }
+        steps
+    }
+}
+
 /// Set up each of `tools` and print one line per tool saying what was done, with any
-/// step it could not do and what to do instead. Returns the names of those that have to
-/// be restarted.
-pub fn set_up(env: &Env, tools: &[Tool]) -> Vec<&'static str> {
+/// step it could not do and what to do instead.
+pub fn set_up(env: &Env, tools: &[Tool]) -> SetUp {
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
     println!();
     let width = tools.iter().map(|t| t.name().len()).max().unwrap_or(0);
-    let mut restart = Vec::new();
+    let mut all = SetUp::default();
     for &tool in tools {
         let steps = setup::setup(env, tool);
         let mark = if steps
@@ -310,21 +344,17 @@ pub fn set_up(env: &Env, tools: &[Tool]) -> Vec<&'static str> {
         }
         // One with a hint about the server has its own way to start traz.
         let has_own_way = |s: &Step| s.hint.is_some() && s.what == SERVER_STEP;
-        if steps.iter().any(|s| s.outcome == Outcome::Done) && !steps.iter().any(has_own_way) {
-            restart.push(tool.name());
+        let is_open = |s: &Step| {
+            s.what == SERVER_STEP && matches!(s.outcome, Outcome::Manual(_) | Outcome::Failed(_))
+        };
+        if steps.iter().any(is_open) {
+            all.unfinished.push(tool.name());
+        } else if steps.iter().any(|s| s.outcome == Outcome::Done) && !steps.iter().any(has_own_way)
+        {
+            all.restart.push(tool.name());
         }
     }
-    restart
-}
-
-/// What to do with the tools `names`, which are connected from their next start on.
-pub fn restart(names: &[&str]) -> Option<String> {
-    let load = match names.len() {
-        0 => return None,
-        1 => "it loads",
-        _ => "they load",
-    };
-    Some(format!("Restart {}, so that {load} traz.", joined(names)))
+    all
 }
 
 /// "Claude Code, Codex and Kiro".
@@ -423,9 +453,9 @@ pub fn first_start() -> Result<First> {
     Ok(First::GoOn)
 }
 
-/// What to do in a folder that is in no git repository, or is somebody's home folder.
+/// What to do in a folder that is in no git repository, or in one of the home folder.
 fn in_no_project() -> &'static str {
-    "  traz keeps a memory for each project, and this folder is not in a git repository.\n\n  \
+    "  traz keeps a memory for each project, and this folder does not look like one.\n\n  \
      Go to your project, and start traz there:\n\n    \
      cd <your project>\n    \
      traz\n\n  \
@@ -436,24 +466,23 @@ fn in_no_project() -> &'static str {
 fn offer(project: &Path, tools: &[Tool]) -> String {
     let name = project.file_name().unwrap_or(project.as_os_str());
     let tools = if tools.is_empty() {
-        "traz found no AI coding tool. You can connect one later.".to_owned()
+        "connects no AI coding tool yet, because traz found none".to_owned()
     } else {
         let names: Vec<_> = tools.iter().map(|t| t.full_name()).collect();
         let mut rules: Vec<_> = tools.iter().map(|t| t.rules_file()).collect();
         rules.sort_unstable();
         rules.dedup();
         format!(
-            "{} {} connected. That adds traz to {} settings, and a few rules to {}.",
+            "connects {}: adds traz to {} settings, and a few rules to {}",
             joined(&names),
-            if names.len() == 1 { "is" } else { "are" },
             if names.len() == 1 { "its" } else { "their" },
             joined(&rules)
         )
     };
     format!(
-        "  Set up traz for {}?\n\n  \
-         - Its memory goes into `.traz/` and stays on this computer.\n  \
-         - Git hooks record your commits, branch switches and pushes.\n  \
+        "  Set up traz for {}? This\n\n  \
+         - keeps its memory in `.traz/`, on this computer only\n  \
+         - records your commits, branch switches and pushes with git hooks\n  \
          - {tools}\n\n  \
          Go ahead?",
         name.to_string_lossy()
@@ -549,25 +578,43 @@ mod tests {
         for part in [
             "Set up traz for shop?",
             "`.traz/`",
-            "Git hooks",
-            "Claude Code, Codex and OpenCode are connected",
-            "to their settings, and a few rules to AGENTS.md and CLAUDE.md.",
+            "git hooks",
+            "connects Claude Code, Codex and OpenCode: adds traz to their settings",
+            "a few rules to AGENTS.md and CLAUDE.md",
         ] {
             assert!(text.contains(part), "{part} in {text}");
         }
         let text = offer(&project, &[Tool::Codex]);
-        assert!(text.contains("Codex is connected. That adds traz to its settings"));
+        assert!(text.contains("connects Codex: adds traz to its settings"));
         assert!(offer(&project, &[]).contains("no AI coding tool"));
     }
 
     #[test]
     fn the_next_steps_fit_what_there_is() {
-        assert_eq!(restart(&[]), None);
-        let one = restart(&["Codex"]).unwrap();
-        assert_eq!(one, "Restart Codex, so that it loads traz.");
-        let more = restart(&["Claude Code", "Codex", "Kiro"]).unwrap();
-        let expected = "Restart Claude Code, Codex and Kiro, so that they load traz.";
-        assert_eq!(more, expected);
+        let steps = |restart: &[&'static str], unfinished: &[&'static str]| {
+            let [restart, unfinished] = [restart, unfinished].map(<[_]>::to_vec);
+            SetUp {
+                restart,
+                unfinished,
+            }
+            .next_steps()
+        };
+        assert!(steps(&[], &[]).is_empty());
+        assert_eq!(
+            steps(&["Codex"], &["Kiro"]),
+            [
+                "Connect Kiro yourself, as the lines below its name say.",
+                "Restart Codex, so that it loads traz.",
+            ]
+        );
+        assert_eq!(
+            steps(&["Claude Code", "Codex", "Kiro"], &[]),
+            ["Restart Claude Code, Codex and Kiro, so that they load traz."]
+        );
+        assert_eq!(
+            steps(&[], &["Claude Code", "Codex"]),
+            ["Connect Claude Code and Codex yourself, as the lines below their names say."]
+        );
 
         assert_eq!(earlier_commits(0), None);
         for (commits, command) in [

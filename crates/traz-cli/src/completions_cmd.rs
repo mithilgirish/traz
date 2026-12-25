@@ -63,8 +63,29 @@ fn script(shell: Shell) -> String {
     match shell {
         // The first line has to stay the first, for those who save this in a file.
         Shell::Zsh => script.replacen('\n', LOAD_COMPINIT, 1),
+        Shell::Fish => script.into_owned() + &values_for_fish(),
         _ => script.into_owned(),
     }
+}
+
+/// The known values that follow a command, such as the tools after `traz setup`.
+/// `clap_complete` adds them for bash and zsh, but not for fish.
+fn values_for_fish() -> String {
+    let mut lines = String::new();
+    for command in Cli::command().get_subcommands() {
+        let values = command
+            .get_positionals()
+            .flat_map(|arg| arg.get_possible_values());
+        let values: Vec<_> = values.map(|value| value.get_name().to_owned()).collect();
+        if !values.is_empty() {
+            lines.push_str(&format!(
+                "complete -c traz -n \"__fish_seen_subcommand_from {}\" -f -a \"{}\"\n",
+                command.get_name(),
+                values.join(" ")
+            ));
+        }
+    }
+    lines
 }
 
 #[cfg(test)]

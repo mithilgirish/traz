@@ -926,11 +926,12 @@ async fn run_command(
                 let project = traz_integrations::git::repo_root_of_cwd()
                     .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                 let env = traz_integrations::setup::Env::new(project)?;
-                let restart = init_cmd::restart(&init_cmd::set_up(&env, &[known]));
-                if let Some(restart) = restart {
+                let next = init_cmd::set_up(&env, &[known]).next_steps();
+                if !next.is_empty() {
                     println!();
                     print_info(&format!(
-                        "{restart} Check everything any time with `traz doctor`."
+                        "{} Check everything any time with `traz doctor`.",
+                        next.join(" ")
                     ));
                 }
             } else if tool_lower == "model" || tool_lower == "onnx" || tool_lower == "embeddings" {
