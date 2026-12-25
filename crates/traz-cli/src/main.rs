@@ -11,6 +11,7 @@ mod note_cmd;
 mod prompt_cmd;
 mod safety_cmd;
 mod scrub_cmd;
+mod vectors_cmd;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -18,7 +19,7 @@ use cli::{Cli, Commands, Shown};
 use confirm::Confirmation;
 use display::{
     print_context, print_diff, print_empty, print_event_detail, print_events, print_events_json,
-    print_header, print_success, print_warning,
+    print_header, print_info, print_success, print_warning,
 };
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -92,8 +93,8 @@ async fn run() -> Result<()> {
 
     match command {
         Some(command) => {
-            let needs_tracing = matches!(&command, Commands::Serve { .. } | Commands::Mcp);
-            if needs_tracing {
+            let is_server = matches!(&command, Commands::Serve { .. } | Commands::Mcp);
+            if is_server {
                 // Logs MUST go to stderr: for `traz mcp`, stdout is the JSON-RPC channel
                 // and any log line written there corrupts the protocol stream.
                 tracing_subscriber::fmt()
@@ -106,6 +107,9 @@ async fn run() -> Result<()> {
             safety_cmd::warn_about_loss(Some(&command), &config);
             if safety_cmd::runs_for_hours(&command) {
                 safety_cmd::save_meanwhile(&db);
+            }
+            if is_server || matches!(&command, Commands::Tui) {
+                vectors_cmd::add_meanwhile(&db, is_server);
             }
             let saves_a_copy = safety_cmd::saves_a_copy(&command);
             run_command(command, &config, db.clone(), db_existed)
@@ -462,7 +466,17 @@ async fn run_command(
                 ..traz_db::SearchFilters::written_by(tool.as_deref(), agent_id.as_deref())
             };
 
-            let results = db.hybrid_search(&query, &filters, limit).await?;
+            db.catch_up(traz_db::ADDED_BY_A_SEARCH).await;
+            let found = db.search(&query, &filters, limit).await?;
+            if let Some(trouble) = found.trouble {
+                // The output of `--json` is for a program.
+                let warning = format!("Only searched for the words. {trouble}");
+                match json {
+                    true => eprintln!("Warning: {warning}"),
+                    false => print_warning(&warning),
+                }
+            }
+            let results = found.events;
 
             if results.is_empty() {
                 print_empty(&format!("No events matching \"{}\".", query));
@@ -506,17 +520,7 @@ async fn run_command(
             }
         }
 
-        Commands::BackfillEmbeddings => {
-            #[allow(non_snake_case, unused_variables)]
-            let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
-            println!("{BOLD}Backfilling embeddings for missing events...{RESET}");
-            match db.backfill_missing_embeddings().await {
-                Ok(count) => println!(
-                    "  {GREEN}✓{RESET} Generated embeddings for {BOLD}{count}{RESET} events."
-                ),
-                Err(e) => eprintln!("  {MAGENTA}✗{RESET} Error: {}", e),
-            }
-        }
+        Commands::BackfillEmbeddings => vectors_cmd::backfill(&db).await?,
 
         // ── Write commands ──────────────────────────────────────────
         Commands::Add {
@@ -842,6 +846,9 @@ async fn run_command(
                 Some(branch_refs)
             };
 
+            if query.is_some() {
+                db.catch_up(traz_db::ADDED_BY_A_SEARCH).await;
+            }
             let ctx = db
                 .get_context_optimized(
                     query.as_deref(),
@@ -1062,6 +1069,22 @@ async fn run_command(
                         "Imported {} events ({} skipped).",
                         imported, skipped
                     ));
+                    let has_model = traz_embeddings::is_embedding_model_downloaded();
+                    let is_wanted = imported > 0 && config.embeddings_enabled;
+                    if is_wanted && !has_model {
+                        print_warning(
+                            "The search by meaning does not find them yet, because its model is \
+                             missing. `traz init --with-embeddings` downloads it.",
+                        );
+                    } else if is_wanted {
+                        print_info(
+                            "Preparing them for the search by meaning. If you stop this with \
+                             Ctrl+C, traz does the rest later.",
+                        );
+                        if let Err(e) = vectors_cmd::backfill(&db).await {
+                            print_warning(&format!("The events are saved, but: {e:#}"));
+                        }
+                    }
                 }
                 Err(e) => {
                     return Err(e);

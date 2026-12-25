@@ -26,6 +26,9 @@ struct Pragma {
     expected: &'static str,
 }
 
+/// How long a connection waits for others that write, as `busy_timeout` below.
+pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5000);
+
 const CONNECTION_PRAGMAS: [Pragma; 4] = [
     Pragma {
         name: "journal_mode",

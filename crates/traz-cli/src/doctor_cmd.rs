@@ -331,6 +331,14 @@ async fn look_at_model(config: &TrazConfig, db: Option<&Db>, findings: &mut Find
             "Embeddings",
             &format!("{GREEN}✓ Every event has one{RESET}"),
         ),
+        // Nothing waits for those of new events.
+        Ok(missing) if missing <= traz_db::ADDED_BY_A_SEARCH as u64 => {
+            let missing = count(missing, "new event");
+            line(
+                "Embeddings",
+                &format!("{GREEN}✓{RESET} The next search makes those of {missing}"),
+            );
+        }
         Ok(missing) => {
             let missing = count(missing, "event");
             line(
@@ -353,7 +361,8 @@ async fn look_at_model(config: &TrazConfig, db: Option<&Db>, findings: &mut Find
 /// What to do about `missing`, such as "3 events", that have no embedding.
 pub fn hint_to_backfill(missing: &str) -> String {
     format!(
-        "Search by meaning does not find {missing} yet. `traz backfill-embeddings` changes that."
+        "Search by meaning does not find {missing} yet. traz changes that bit by bit while an AI \
+         tool uses it, and `traz backfill-embeddings` at once."
     )
 }
 

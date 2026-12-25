@@ -61,6 +61,16 @@ pub struct Headline {
     pub timestamp: DateTime<Utc>,
 }
 
+/// What [`Db::search`] found.
+#[derive(Debug)]
+pub struct Found {
+    /// The best match first, each with its score.
+    pub events: Vec<(Event, f32)>,
+    /// Why it only looked for the words although the search by meaning is on, and
+    /// what to do about it.
+    pub trouble: Option<String>,
+}
+
 /// Minimum cosine similarity required for a semantic match to be included in
 /// hybrid search results. Values below this are considered noise for the
 /// AllMiniLML6V2 model (384-dim). Tune if switching embedding models.
@@ -737,13 +747,28 @@ impl Db {
         Ok(results)
     }
 
-    /// Combines keyword search and semantic search using Reciprocal Rank Fusion (RRF).
+    /// What [`Self::search`] finds. If the model does not work, only the log says so.
     pub async fn hybrid_search(
         &self,
         query: &str,
         filters: &SearchFilters<'_>,
         limit: u32,
     ) -> Result<Vec<(Event, f32)>> {
+        let found = self.search(query, filters, limit).await?;
+        if let Some(trouble) = found.trouble {
+            tracing::warn!("The search only looked for the words. {trouble}");
+        }
+        Ok(found.events)
+    }
+
+    /// Combines keyword search and semantic search using Reciprocal Rank Fusion (RRF).
+    pub async fn search(
+        &self,
+        query: &str,
+        filters: &SearchFilters<'_>,
+        limit: u32,
+    ) -> Result<Found> {
+        let mut trouble = None;
         let mut results = std::collections::HashMap::new();
         let rrf_k = 60.0;
         let fetch_limit = (limit * 3).max(100);
@@ -756,11 +781,14 @@ impl Db {
         }
 
         // 2. Semantic search (Dense)
-        if self.config.embeddings_enabled
-            && let Ok(sem_events) = self
+        if self.config.embeddings_enabled {
+            let sem_events = self
                 .semantic_search(query, filters, fetch_limit as usize)
                 .await
-        {
+                .unwrap_or_else(|e| {
+                    trouble = Some(format!("{e:#}"));
+                    Vec::new()
+                });
             let mut sem_rank = 1;
             for (event, similarity) in sem_events {
                 if similarity < SEMANTIC_MIN_SIMILARITY {
@@ -790,7 +818,10 @@ impl Db {
         });
 
         all_results.truncate(limit as usize);
-        Ok(all_results)
+        Ok(Found {
+            events: all_results,
+            trouble,
+        })
     }
 
     /// The best matches for a question in a person's words, the best first. If

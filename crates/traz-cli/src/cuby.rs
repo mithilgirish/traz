@@ -166,6 +166,7 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
             }
 
             let query = args.join(" ");
+            db.catch_up(traz_db::ADDED_BY_A_SEARCH).await;
             let results = db.ask(&query, 5).await?;
 
             if results.is_empty() {

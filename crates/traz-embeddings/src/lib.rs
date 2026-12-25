@@ -1,7 +1,7 @@
 use anyhow::Result;
 use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 const MODEL: EmbeddingModel = EmbeddingModel::AllMiniLML6V2;
 
@@ -10,9 +10,28 @@ pub const MODEL_NAME: &str = "all-MiniLM-L6-v2";
 
 static EMBEDDER: OnceLock<Mutex<TextEmbedding>> = OnceLock::new();
 
+/// Whether this program has loaded the model.
+pub fn is_loaded() -> bool {
+    EMBEDDER.get().is_some()
+}
+
+/// How many threads the model uses: half of the processor's, so that the computer stays
+/// usable meanwhile. Many processors have two for each core, and the model gains little
+/// from the second: two of four took about as long as all four.
+fn threads() -> usize {
+    let all = std::thread::available_parallelism().map_or(1, |all| all.get());
+    all.div_ceil(2)
+}
+
 /// Retrieve or initialize the shared fastembed TextEmbedding model.
 /// Downloads the model if it is not there (see [`model_dir`]).
 pub fn get_embedder() -> Result<&'static Mutex<TextEmbedding>> {
+    if let Some(emb) = EMBEDDER.get() {
+        return Ok(emb);
+    }
+    // A search and the server's own work can both be the first.
+    static LOADING: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = LOADING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(emb) = EMBEDDER.get() {
         return Ok(emb);
     }
@@ -21,7 +40,8 @@ pub fn get_embedder() -> Result<&'static Mutex<TextEmbedding>> {
 
     let options = InitOptions::new(MODEL)
         .with_cache_dir(cache_dir)
-        .with_show_download_progress(false);
+        .with_show_download_progress(false)
+        .with_intra_threads(threads());
 
     let embedder = TextEmbedding::try_new(options)?;
     let _ = EMBEDDER.set(Mutex::new(embedder));
@@ -30,17 +50,18 @@ pub fn get_embedder() -> Result<&'static Mutex<TextEmbedding>> {
 
 /// Generate a vector embedding for a single string.
 pub fn embed_text(text: &str) -> Result<Vec<f32>> {
-    let embedder_mutex = get_embedder()?;
-    let mut embedder = match embedder_mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let embeddings = embedder.embed(vec![text], None)?;
-    if let Some(embedding) = embeddings.into_iter().next() {
-        Ok(embedding)
-    } else {
-        anyhow::bail!("Failed to generate embedding: empty result")
+    match embed_texts(&[text])?.pop() {
+        Some(embedding) => Ok(embedding),
+        None => anyhow::bail!("Failed to generate embedding: empty result"),
     }
+}
+
+/// Generate a vector embedding for each of `texts`, which the model reads together. It
+/// fills them up to the length of the longest.
+pub fn embed_texts<T: AsRef<str> + Send + Sync>(texts: &[T]) -> Result<Vec<Vec<f32>>> {
+    let embedder = get_embedder()?;
+    let mut embedder = embedder.lock().unwrap_or_else(PoisonError::into_inner);
+    embedder.embed(texts, None)
 }
 
 /// Compute cosine similarity between two vector slices.
@@ -141,6 +162,12 @@ mod tests {
         std::fs::write(files.join("model.onnx"), "").unwrap();
         assert!(has_onnx_file(&model));
         std::fs::remove_dir_all(&models).unwrap();
+    }
+
+    #[test]
+    fn the_model_leaves_threads_for_others() {
+        let all = std::thread::available_parallelism().unwrap().get();
+        assert!(threads() >= 1 && (all == 1 || threads() < all));
     }
 
     #[test]

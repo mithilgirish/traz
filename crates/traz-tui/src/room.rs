@@ -1146,14 +1146,11 @@ async fn feed(app: &mut App, text: String) {
     let branch = traz_integrations::git::get_current_branch_normalized();
     let event = Event::new("cuby".into(), "note".into(), text, None, None, None);
     let event = event.with_branch(branch);
-    let (id, warning) = match app.db.insert_event_quietly(&event).await {
-        Ok(saved) => saved,
+    let id = match app.db.insert_event(&event).await {
+        Ok(id) => id,
         // What was typed stays, to try again.
         Err(e) => return app.set_status(&format!("✗ {}", in_one_line(&e))),
     };
-    if let Some(warning) = warning {
-        app.set_status(&format!("✗ {warning}"));
-    }
     (app.room.typing, app.room.answer) = (None, None);
     let total = app.room.facts.total;
     let counted = match app.refresh(true).await {

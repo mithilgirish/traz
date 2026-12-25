@@ -440,10 +440,17 @@ impl App {
 
         match self
             .db
-            .hybrid_search(&self.search_query, &traz_db::SearchFilters::default(), 50)
+            .search(&self.search_query, &traz_db::SearchFilters::default(), 50)
             .await
         {
-            Ok(results) => {
+            Ok(found) => {
+                if found.trouble.is_some() {
+                    self.set_status(
+                        "Only searched for the words: the model for the search by meaning does \
+                         not work. `traz doctor` says more.",
+                    );
+                }
+                let results = found.events;
                 self.events = results.iter().map(|(e, _)| e.clone()).collect();
                 self.search_scores = results.into_iter().map(|(_, s)| s).collect();
             }

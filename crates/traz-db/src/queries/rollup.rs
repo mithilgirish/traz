@@ -249,13 +249,6 @@ impl Db {
         validate_target(scope, branch, author)?;
         check_rollup_summary(summary)?;
 
-        // Computed before taking the write lock: model inference can take a
-        // while and must not block other writers. The deleted-event count is
-        // left out of the text because it is only known inside the transaction.
-        let embedding = self
-            .rollup_embedding(&format!("Subagent Rollup {summary}"))
-            .await?;
-
         let _write_guard = self.write_lock.lock().await;
         // IMMEDIATE takes SQLite's write lock up front, so no other process
         // can change the target between selecting and deleting it.
@@ -282,24 +275,10 @@ impl Db {
                 branch,
                 doomed,
             };
-            rollup_in_tx(self, &tx, target, summary, author, embedding).await
+            rollup_in_tx(self, &tx, target, summary, author).await
         }
         .await;
         self.finish_delete(tx, result, "rollup", None).await
-    }
-
-    async fn rollup_embedding(&self, text: &str) -> Result<Option<Vec<u8>>> {
-        if !self.config.embeddings_enabled {
-            return Ok(None);
-        }
-        let text = text.to_owned();
-        match tokio::task::spawn_blocking(move || traz_embeddings::embed_text(&text))
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("Task failed: {}", e)))
-        {
-            Ok(vec) => Ok(Some(vec.iter().flat_map(|f| f.to_le_bytes()).collect())),
-            Err(e) => anyhow::bail!(traz_embeddings::explain(&e)),
-        }
     }
 }
 
@@ -391,7 +370,6 @@ async fn rollup_in_tx(
     target: Target<'_>,
     summary: &str,
     author: &EventOwner,
-    embedding: Option<Vec<u8>>,
 ) -> Result<RollupOutcome> {
     let Target {
         tool: target_tool,
@@ -453,20 +431,6 @@ async fn rollup_in_tx(
     )
     .await?;
     let summary_event_id = tx.last_insert_rowid();
-
-    if let Some(bytes) = embedding {
-        tx.execute(
-            "INSERT INTO event_embeddings (event_id, vector, model_version, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            libsql::params![
-                summary_event_id,
-                bytes,
-                "all-MiniLM-L6-v2",
-                chrono::Utc::now().to_rfc3339()
-            ],
-        )
-        .await?;
-    }
 
     Ok(RollupOutcome {
         summary_event_id,

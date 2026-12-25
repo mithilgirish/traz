@@ -745,6 +745,9 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
                 Some(branch_refs)
             };
 
+            if args.text("query").is_some() {
+                db.catch_up(traz_db::ADDED_BY_A_SEARCH).await;
+            }
             match db
                 .get_context_optimized(
                     args.text("query"),

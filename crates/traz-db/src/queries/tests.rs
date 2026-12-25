@@ -7,6 +7,10 @@ mod tests {
     use traz_core::Event;
 
     async fn test_db_with_embeddings(embeddings_enabled: bool) -> Db {
+        if embeddings_enabled {
+            // `Db::catch_up` does not download it.
+            traz_embeddings::get_embedder().unwrap();
+        }
         let db_builder = libsql::Builder::new_local(":memory:")
             .build()
             .await
@@ -833,6 +837,7 @@ mod tests {
         .await
         .unwrap();
 
+        db.catch_up(10).await;
         let ctx = db
             .get_context_summary(Some("auth login"), 10)
             .await
@@ -922,6 +927,7 @@ mod tests {
         let id1 = db.insert_event(&e1).await.unwrap();
         let id2 = db.insert_event(&e2).await.unwrap();
 
+        db.catch_up(10).await;
         // Search for something related to auth
         let results = db
             .semantic_search(
@@ -1242,6 +1248,7 @@ mod tests {
             ..Default::default()
         };
 
+        db.catch_up(10).await;
         let results = db.hybrid_search("login", &filters, 2).await.unwrap();
 
         assert!(
@@ -2074,6 +2081,8 @@ mod tests {
                     rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
                 }
             };
+            assert_eq!(vectors(&db).await, 0);
+            db.catch_up(10).await;
             assert_eq!(vectors(&db).await, 3);
 
             let out = db
@@ -2085,9 +2094,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // Two vectors cascaded away with their events; the summary got one.
-            assert_eq!(vectors(&db).await, 2);
+            // Two vectors cascaded away with their events.
+            assert_eq!(vectors(&db).await, 1);
 
+            db.catch_up(10).await;
+            assert_eq!(vectors(&db).await, 2);
             let hits = db
                 .hybrid_search(
                     "login authentication session",

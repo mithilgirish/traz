@@ -156,6 +156,7 @@ pub(crate) async fn search(db: &Db, args: &Arguments) -> Result<String> {
         ..writer.filters()
     };
 
+    db.catch_up(traz_db::ADDED_BY_A_SEARCH).await;
     // One more than asked for tells whether the limit hides any match.
     let results = db.hybrid_search(query, &filters, limit as u32 + 1).await?;
     if results.is_empty() {

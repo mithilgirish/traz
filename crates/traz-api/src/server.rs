@@ -330,6 +330,7 @@ async fn search_events(
 
     let limit = filter.limit.unwrap_or(50).min(500);
     let db_clone = state.db.clone();
+    db_clone.catch_up(traz_db::ADDED_BY_A_SEARCH).await;
     let result = db_clone
         .hybrid_search(query, &filter.filters(), limit)
         .await
@@ -406,6 +407,9 @@ async fn context_summary(
 ) -> impl IntoResponse {
     let limit = filter.limit.unwrap_or(10).min(100);
     let db_clone = state.db.clone();
+    if filter.search.is_some() {
+        db_clone.catch_up(traz_db::ADDED_BY_A_SEARCH).await;
+    }
     let result = db_clone
         .get_context_optimized(
             filter.search.as_deref(),

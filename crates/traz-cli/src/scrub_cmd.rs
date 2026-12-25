@@ -254,7 +254,7 @@ async fn try_to_renew_vectors(db: &Db, ids: &[i64]) -> Option<String> {
         return None;
     }
     let made = match traz_embeddings::is_embedding_model_downloaded() {
-        true => db.embed_events(ids).await,
+        true => db.embed_events(ids).await.map(|done| done.made),
         false => Ok(0),
     };
     let missing = ids.len() - made.unwrap_or(0).min(ids.len());
