@@ -225,7 +225,7 @@ impl Env {
     }
 
     /// The settings folder of Claude Code.
-    fn claude_folder(&self) -> PathBuf {
+    pub(crate) fn claude_folder(&self) -> PathBuf {
         self.folder("CLAUDE_CONFIG_DIR", ".claude")
     }
 
@@ -388,7 +388,7 @@ fn antigravity_config(home: &Path) -> PathBuf {
 /// Where older Antigravity versions kept their MCP servers. traz keeps a
 /// file here in step only when it already lists servers (an empty one is
 /// not in use).
-fn antigravity_legacy_configs(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn antigravity_legacy_configs(home: &Path) -> Vec<PathBuf> {
     ["antigravity", "antigravity-ide"]
         .iter()
         .map(|dir| home.join(".gemini").join(dir).join("mcp_config.json"))
@@ -443,7 +443,7 @@ const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// Run `program args`, and stop it if it does not come to an end: an old or
 /// half installed tool can wait for a login that nobody sees. Returns what it
 /// printed, which must be short, or `None` if it was stopped.
-fn run_for_a_while(program: &Path, args: &[&str], dir: &Path) -> Option<String> {
+pub(crate) fn run_for_a_while(program: &Path, args: &[&str], dir: &Path) -> Option<String> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -526,7 +526,7 @@ fn mcp_via_cli_or_file(
 }
 
 /// Where Warp looks for the servers of a project.
-const WARP_SERVERS: &str = ".warp/.mcp.json";
+pub(crate) const WARP_SERVERS: &str = ".warp/.mcp.json";
 
 /// Warp never starts the servers of a project by itself.
 const WARP_HINT: &str = "Start it in Warp: Settings > Agents > MCP servers > Detected from Warp.\n\
@@ -612,11 +612,21 @@ fn why_it_cannot_start(env: &Env, file: &str, entry: &Value) -> Option<String> {
 /// Whether `text` mentions `bin`, ignoring slash direction and (on Windows)
 /// case.
 fn mentions(text: &str, bin: &Path) -> bool {
-    let norm = |s: &str| {
-        let s = s.replace('\\', "/");
-        if cfg!(windows) { s.to_lowercase() } else { s }
-    };
-    norm(text).contains(&norm(&bin.display().to_string()))
+    normal(text).contains(&normal(&bin.display().to_string()))
+}
+
+/// Whether `text` is the path `path`, compared like that.
+pub(crate) fn same_path(text: &str, path: &Path) -> bool {
+    normal(text).trim_end_matches('/') == normal(&path.display().to_string()).trim_end_matches('/')
+}
+
+fn normal(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path
+    }
 }
 
 /// Register traz with a tool that has an `mcp add/get/remove` command
@@ -791,34 +801,41 @@ fn has_old_cursor_rules(project: &Path) -> bool {
     std::fs::read_to_string(project.join(CURSOR_RULES)).is_ok_and(|text| text.contains("traz_add"))
 }
 
+/// The file in which traz writes the server for `tool`, for every project. `None` for
+/// Claude Code and Codex, whose own commands do it, and for Warp, which has a file in
+/// each project.
+pub(crate) fn servers_file(env: &Env, tool: Tool) -> Option<PathBuf> {
+    Some(match tool {
+        // The app and `grok` in a terminal both read this one.
+        Tool::Cursor => env.home.join(".cursor").join("mcp.json"),
+        Tool::Antigravity => antigravity_config(&env.home),
+        Tool::GeminiCli => env.gemini_folder().join("settings.json"),
+        Tool::OpenCode => opencode_config(env),
+        Tool::Copilot => env.copilot_folder().join("mcp-config.json"),
+        Tool::Kiro => env.kiro_folder().join("settings").join("mcp.json"),
+        Tool::ClaudeCode | Tool::Codex | Tool::Warp => return None,
+    })
+}
+
 /// Set up `tool`: connect it to traz's MCP server, install the hooks that say
 /// what it is doing (and for Claude Code those that record its work), and add
 /// the project rules.
 pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
     let mut steps = Vec::new();
     let bin = env.traz_bin.display().to_string();
+    let file = servers_file(env, tool).unwrap_or_default();
     let mcp = match tool {
         // User scope: one registration serves every project (the server
         // finds each project's memory from the folder it starts in).
         Tool::ClaudeCode => mcp_via_cli(env, "claude", &["mcp", "add", "-s", "user", "traz"]),
         Tool::Codex => mcp_via_cli(env, "codex", &["mcp", "add", "traz"]),
-        // The app and `grok` in a terminal both read this one.
-        Tool::Cursor => put_entry(
-            &env.home.join(".cursor").join("mcp.json"),
-            "mcpServers",
-            mcp_entry(env),
-        ),
+        Tool::Cursor | Tool::GeminiCli => put_entry(&file, "mcpServers", mcp_entry(env)),
         Tool::Antigravity => antigravity_legacy_configs(&env.home).iter().fold(
-            put_entry(&antigravity_config(&env.home), "mcpServers", mcp_entry(env)),
+            put_entry(&file, "mcpServers", mcp_entry(env)),
             |outcome, legacy| combine(outcome, put_entry(legacy, "mcpServers", mcp_entry(env))),
         ),
-        Tool::GeminiCli => put_entry(
-            &env.gemini_folder().join("settings.json"),
-            "mcpServers",
-            mcp_entry(env),
-        ),
         Tool::OpenCode => put_entry(
-            &opencode_config(env),
+            &file,
             "mcp",
             json!({
                 "type": "local",
@@ -830,7 +847,7 @@ pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
             env,
             "copilot",
             &["mcp", "add", "traz", "--", &bin, "mcp"],
-            &env.copilot_folder().join("mcp-config.json"),
+            &file,
             json!({ "type": "local", "command": bin, "args": ["mcp"], "tools": ["*"] }),
         ),
         Tool::Kiro => mcp_via_cli_or_file(
@@ -848,7 +865,7 @@ pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
                 "--args",
                 "mcp",
             ],
-            &env.kiro_folder().join("settings").join("mcp.json"),
+            &file,
             mcp_entry(env),
         ),
         Tool::Warp => warp_server(env),

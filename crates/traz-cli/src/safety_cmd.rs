@@ -60,7 +60,7 @@ pub fn save_meanwhile(db: &Arc<Db>) {
 
 /// The project whose memory should be here, but is gone from its folder. traz
 /// uses another one then, as in any folder that is not a project.
-fn lost_memory(config: &TrazConfig) -> Option<LostMemory> {
+pub fn lost_memory(config: &TrazConfig) -> Option<LostMemory> {
     if std::env::var_os("TRAZ_DB").is_some() {
         return None;
     }
@@ -96,7 +96,7 @@ pub fn notice_of_loss(config: &TrazConfig) -> Option<String> {
 
 /// What to know and do about a lost memory, for people and AI agents. It does
 /// not say how to delete the copies: an agent could do that.
-fn describe_loss(lost: &LostMemory) -> String {
+pub fn describe_loss(lost: &LostMemory) -> String {
     format!(
         "The memory of {} is missing. Run `traz init` there to bring back its safety copy \
          from {}.",

@@ -2,6 +2,7 @@
 //! whether one that was seen before still runs.
 
 use chrono::{DateTime, Utc};
+use std::path::PathBuf;
 use traz_core::LiveProcess;
 
 /// A running program.
@@ -81,6 +82,22 @@ pub fn lives(processes: &[LiveProcess]) -> Vec<Life> {
     system::lives(processes)
 }
 
+/// The other programs that have one of `files` open, as far as this user may see it.
+pub fn users_of(files: &[PathBuf]) -> Vec<Process> {
+    let files = files.iter().filter(|file| file.exists());
+    let files: Vec<PathBuf> = files
+        .filter_map(|file| std::path::absolute(file).ok())
+        .collect();
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let mut pids = system::users_of(&files);
+    pids.sort_unstable();
+    pids.dedup();
+    pids.retain(|pid| *pid != std::process::id());
+    pids.into_iter().filter_map(find).collect()
+}
+
 /// `C:\Tools\Claude.exe` is `claude`, and the login shell `-zsh` is `zsh`.
 fn short_name(file: &str) -> String {
     let name = file.rsplit(['/', '\\']).next().unwrap_or(file).trim();
@@ -93,17 +110,28 @@ mod system {
     use super::{Child, DEEPEST, Life, Process, short_name};
     use chrono::DateTime;
     use std::collections::HashMap;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::ptr::null;
     use traz_core::LiveProcess;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FILETIME, GetLastError,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::RestartManager::{
+        CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
+        RmStartSession,
+    };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+
+    /// Most programs that have a file open. With more, Windows names none of them.
+    const MOST_USERS: usize = 64;
 
     /// What `GetExitCodeProcess` says about a program that has not ended.
     const STILL_ACTIVE: u32 = 259;
@@ -216,6 +244,38 @@ mod system {
             .collect()
     }
 
+    /// Windows tells it to setup programs, which must know what to close.
+    pub fn users_of(files: &[PathBuf]) -> Vec<u32> {
+        let wide = |file: &PathBuf| file.as_os_str().encode_wide().chain([0]).collect();
+        let files: Vec<Vec<u16>> = files.iter().map(wide).collect();
+        let names: Vec<*const u16> = files.iter().map(|file| file.as_ptr()).collect();
+        let mut found = Vec::new();
+        // SAFETY: every name ends with a zero and lives longer than the session, the key
+        // has the room that Windows asks for, and `count` is the length of `programs`. The
+        // session is ended once, after its last use.
+        unsafe {
+            let mut session = 0;
+            let mut key = [0; CCH_RM_SESSION_KEY as usize + 1];
+            if RmStartSession(&mut session, 0, key.as_mut_ptr()) != ERROR_SUCCESS {
+                return found;
+            }
+            let count = names.len() as u32;
+            let known = RmRegisterResources(session, count, names.as_ptr(), 0, null(), 0, null());
+            if known == ERROR_SUCCESS {
+                let mut programs = [RM_PROCESS_INFO::default(); MOST_USERS];
+                let (mut needed, mut count, mut reasons) = (0, MOST_USERS as u32, 0);
+                let list = programs.as_mut_ptr();
+                if RmGetList(session, &mut needed, &mut count, list, &mut reasons) == ERROR_SUCCESS
+                {
+                    let programs = programs.iter().take(count as usize);
+                    found.extend(programs.map(|program| program.Process.dwProcessId));
+                }
+            }
+            RmEndSession(session);
+        }
+        found
+    }
+
     pub fn lives(processes: &[LiveProcess]) -> Vec<Life> {
         let life = |process: &LiveProcess| match created(process.pid) {
             Ok(started) if started.to_string() == process.started => Life::Running,
@@ -231,7 +291,28 @@ mod system {
     use super::{Child, DEEPEST, Life, Process, short_name};
     use chrono::{TimeDelta, Utc};
     use std::fs;
+    use std::path::PathBuf;
     use traz_core::LiveProcess;
+
+    /// The files that a program has open are links in its folder.
+    pub fn users_of(files: &[PathBuf]) -> Vec<u32> {
+        let real = files.iter().filter_map(|file| fs::canonicalize(file).ok());
+        let files: Vec<PathBuf> = real.collect();
+        let uses_one = |pid: &u32| {
+            let open = fs::read_dir(format!("/proc/{pid}/fd"))
+                .into_iter()
+                .flatten();
+            let mut open = open
+                .flatten()
+                .filter_map(|link| fs::read_link(link.path()).ok());
+            open.any(|file| files.contains(&file))
+        };
+        let programs = fs::read_dir("/proc").into_iter().flatten().flatten();
+        programs
+            .filter_map(|folder| folder.file_name().to_str()?.parse().ok())
+            .filter(uses_one)
+            .collect()
+    }
 
     struct Stat {
         file: String,
@@ -352,6 +433,7 @@ mod ps {
     use super::{Child, DEEPEST, Life, Process, short_name};
     use chrono::NaiveDateTime;
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::process::Command;
     use traz_core::LiveProcess;
 
@@ -446,6 +528,21 @@ mod ps {
             .collect()
     }
 
+    /// `ps` does not know the files, but `lsof` does.
+    pub fn users_of(files: &[PathBuf]) -> Vec<u32> {
+        let ask = |lsof: &str| {
+            let mut lsof = Command::new(lsof);
+            lsof.args(["-n", "-P", "-w", "-F", "p", "--"]).args(files);
+            lsof.output()
+        };
+        // Not every program has the folder with the tools of the system on its PATH.
+        let output = ask("lsof").or_else(|_| ask("/usr/sbin/lsof"));
+        let output = output.map(|output| output.stdout).unwrap_or_default();
+        let output = String::from_utf8_lossy(&output);
+        let pid = |line: &str| line.strip_prefix('p')?.parse().ok();
+        output.lines().filter_map(pid).collect()
+    }
+
     pub fn lives(processes: &[LiveProcess]) -> Vec<Life> {
         let pids: Vec<u32> = processes.iter().map(|process| process.pid).collect();
         // This one is always there. Without it, `ps` did not work.
@@ -492,6 +589,14 @@ mod ps {
             super::super::tests::knows_this_program(ancestors, find, lives);
             super::super::tests::knows_its_children(children);
         }
+
+        #[test]
+        fn lsof_knows_who_has_a_file_open() {
+            // Not every Linux has it.
+            if Command::new("lsof").arg("-v").output().is_ok() {
+                super::super::tests::knows_who_has_a_file_open(users_of);
+            }
+        }
     }
 }
 
@@ -502,6 +607,10 @@ pub(crate) mod tests {
 
     /// A program that waits until its input is closed.
     pub(crate) fn waiting() -> Child {
+        waiting_with(Stdio::null())
+    }
+
+    fn waiting_with(output: Stdio) -> Child {
         let mut command = if cfg!(windows) {
             let mut command = Command::new("cmd");
             command.args(["/d", "/c", "set /p line="]);
@@ -511,9 +620,38 @@ pub(crate) mod tests {
         };
         command
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(output)
             .spawn()
             .unwrap()
+    }
+
+    pub(super) fn knows_who_has_a_file_open(users_of: fn(&[PathBuf]) -> Vec<u32>) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a file.db");
+        let output = std::fs::File::create(&file).unwrap();
+        let mut child = waiting_with(output.into());
+        let found = users_of(std::slice::from_ref(&file));
+        drop(child.stdin.take());
+        let _ = child.wait();
+        assert!(found.contains(&child.id()), "{found:?}");
+        assert!(!users_of(std::slice::from_ref(&file)).contains(&child.id()));
+    }
+
+    #[test]
+    fn those_that_have_a_file_open_are_found() {
+        knows_who_has_a_file_open(system::users_of);
+        knows_who_has_a_file_open(|files| {
+            let users = users_of(files);
+            assert!(users.iter().all(|user| !user.name.is_empty()));
+            users.iter().map(|user| user.pid).collect()
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mine.db");
+        assert!(users_of(std::slice::from_ref(&file)).is_empty());
+        let _open = std::fs::File::create(&file).unwrap();
+        let me = std::process::id();
+        assert!(users_of(&[file]).iter().all(|user| user.pid != me));
     }
 
     pub(super) fn knows_this_program(

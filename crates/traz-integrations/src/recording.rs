@@ -3,13 +3,16 @@
 //! When a hook goes missing, nothing says so: no new events come in, and that
 //! looks like a quiet day. [`stopped`] finds out, so that `traz tui` can say it.
 
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
+use anyhow::Result;
+use chrono::{DateTime, Local, TimeZone, Utc};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use traz_core::TrazConfig;
+use traz_db::{BackupKind, Db};
 
 use crate::claude_settings::installed_claude_hooks;
-use crate::git::{custom_hooks_path, git_in, git_runs};
+use crate::git::{custom_hooks_path, failure, git_in, git_runs};
 
 /// What traz does not record any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +40,20 @@ pub struct Recorded {
 }
 
 impl Recorded {
+    /// What `db` says, or `None` if its project does not want its commits recorded.
+    pub async fn of(db: &Db) -> Result<Option<Self>> {
+        if !TrazConfig::load(db.path().to_path_buf())?.git_hooks {
+            return Ok(None);
+        }
+        // There is a backup from before each deletion.
+        let backups = db.backups()?;
+        let last = backups.iter().find(|b| b.kind == BackupKind::Automatic);
+        Ok(Some(Self {
+            commits: db.recorded_commits(COMMITS).await?,
+            deleted: last.map(|backup| backup.created_at),
+        }))
+    }
+
     /// Whether the commit with this full hash is in the memory.
     fn has(&self, hash: &str) -> bool {
         // Old versions stored a short hash.
@@ -57,6 +74,9 @@ const WRITTEN: [&str; 2] = ["COMMIT_EDITMSG", "logs/HEAD"];
 /// editor for its message was opened, so it is up to so many seconds later.
 const RIGHT_AFTER: i64 = 60 * 60;
 
+/// The newest commits in the memory that are looked at.
+const COMMITS: u32 = 500;
+
 /// Commits to look for in a repository. More would not say more.
 const SAMPLE: usize = 50;
 
@@ -75,6 +95,12 @@ pub fn stopped(dir: &Path, recorded: Option<&Recorded>) -> Option<Stopped> {
     let hooks = installed_claude_hooks(repository.as_ref().map_or(dir, |r| &r.root));
     let installed = hooks.iter().filter(|(_, installed)| *installed).count();
     (installed > 0 && installed < hooks.len()).then_some(Stopped::ClaudeCode)
+}
+
+/// Whether the commits that are made in the repository of `dir` get into the memory,
+/// whoever sees to that: the hooks of another program can run traz.
+pub fn records_commits(dir: &Path, recorded: &Recorded) -> bool {
+    Repository::of(dir).is_some_and(|it| it.was_recorded(recorded) && !it.misses_a_commit(recorded))
 }
 
 struct Repository {
@@ -187,10 +213,8 @@ impl Repository {
         let log = std::fs::read(self.git_dir.join("traz-hooks.log")).ok()?;
         let log = String::from_utf8_lossy(&log);
         let time = log.lines().rev().find_map(|line| {
-            // "2026-12-23 09:41:00 post-commit: what went wrong"
-            let (time, what) = line.split_at_checked(19)?;
-            let failed = what.strip_prefix(' ')?.strip_prefix(HOOK)?.starts_with(':');
-            let time = NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S").ok()?;
+            let (time, what) = failure(line)?;
+            let failed = what.strip_prefix(HOOK)?.starts_with(':');
             failed.then_some(time)
         })?;
         let time = Local.from_local_datetime(&time).earliest()?;

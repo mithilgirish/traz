@@ -570,6 +570,10 @@ pub(crate) async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession)
         Err(e) => return tool_err(&format!("{e}{}", nothing_changed(name))),
     };
     let mut reply = call_tool(db, name, &args, session).await;
+    // What the agents are doing is in another file.
+    if name != "traz_active" {
+        add_advice(&mut reply, db.path());
+    }
     // First, because a filter that was ignored changes what the answer means.
     if let Some(ignored) = args.ignored()
         && let Some(Value::String(text)) = reply.pointer_mut("/content/0/text")
@@ -577,6 +581,17 @@ pub(crate) async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession)
         text.insert_str(0, &format!("Ignored: {ignored}\n\n"));
     }
     reply
+}
+
+/// If a call failed because of the memory itself, say what the user can do about it.
+fn add_advice(reply: &mut Value, memory: &std::path::Path) {
+    if reply["isError"] == true
+        && let Some(Value::String(text)) = reply.pointer_mut("/content/0/text")
+        && let Some(advice) = traz_integrations::trouble::advice(text, memory)
+    {
+        text.push_str("\n\n");
+        text.push_str(&advice);
+    }
 }
 
 /// The `tags` of a call, each once. They are shown as #auth, so an agent can
@@ -1086,6 +1101,26 @@ mod tests {
 
     fn cleanup_test_env(unique_dir: std::path::PathBuf) {
         let _ = std::fs::remove_dir_all(unique_dir);
+    }
+
+    #[test]
+    fn an_error_of_the_memory_says_what_to_do() {
+        let memory = std::path::Path::new("traz.db");
+        let error = "SQLite failure: `file is not a database`";
+        let mut reply = tool_err(error);
+        add_advice(&mut reply, memory);
+        let text = reply["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(&format!("{error}\n\n")), "{text}");
+        assert!(text.contains("`traz restore`"), "{text}");
+
+        // An event can have the same words, and other errors have nothing to do with it.
+        let event = json!({ "content": [{ "type": "text", "text": error }] });
+        let refusal = format!("Nothing was deleted. The newest:\n- #7 Fix {error}\nCall it again.");
+        for other in [event, tool_err(&refusal), tool_err("Event 7 not found.")] {
+            let mut reply = other.clone();
+            add_advice(&mut reply, memory);
+            assert_eq!(reply, other);
+        }
     }
 
     #[test]

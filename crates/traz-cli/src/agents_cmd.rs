@@ -287,15 +287,17 @@ fn why_off(config: &TrazConfig) -> &'static str {
     }
 }
 
-/// The lines of `traz doctor` about what the agents are doing.
-pub async fn print_doctor(config: &TrazConfig) {
+/// The lines of `traz doctor` about what the agents are doing. Returns what is wrong with
+/// the file that keeps it, if anything is.
+pub async fn print_doctor(config: &TrazConfig) -> Option<String> {
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = get_colors();
     let label = "     - Live Agents:     ";
     let Some(store) = config.live_store() else {
         println!("{label} {DIM}Off. {}{RESET}", why_off(config));
-        return;
+        return None;
     };
+    let mut wrong = None;
     let known = match live::known(Some(&store)).await {
         Ok(known) => {
             let busy = known.iter().filter(|agent| agent.is_busy()).count();
@@ -306,21 +308,20 @@ pub async fn print_doctor(config: &TrazConfig) {
             known
         }
         Err(e) => {
-            println!(
-                "{label} {MAGENTA}✗ Could not read {}: {e:#}{RESET}",
-                store.display()
-            );
+            let e = format!("Could not read {}: {e:#}", store.display());
+            println!("{label} {MAGENTA}✗ {e}{RESET}");
+            wrong = Some(e);
             Vec::new()
         }
     };
     let project = traz_integrations::git::repo_root_of_cwd()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    let Ok(env) = Env::new(project) else {
-        return;
-    };
-    for line in hook_lines(&env, &known) {
-        println!("{line}");
+    if let Ok(env) = Env::new(project) {
+        for line in hook_lines(&env, &known) {
+            println!("{line}");
+        }
     }
+    wrong
 }
 
 /// Which of the tools on this computer say what they are doing.

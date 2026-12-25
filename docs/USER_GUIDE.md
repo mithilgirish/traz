@@ -205,6 +205,8 @@ A search for "database connection limits" can then find an event titled "pgbounc
 traz backfill-embeddings
 ```
 
+From v0.1.2, `traz init --with-embeddings` and `traz doctor` say how many events still need this. The model is in `traz/models` in your user data folder, or in the folder that `HF_HOME` names.
+
 ### Record something yourself
 
 ```bash
@@ -321,7 +323,7 @@ The shared memory for work outside of projects has no safety copies, and neither
 | `traz checkpoint` | Mark where you are, so `traz rollback` can return to it |
 | `traz rollback` | Forget one tool's events since its own last checkpoint (see [Rollbacks](./MCP_INTEGRATION.md#rollbacks)) |
 | `traz rollup` | Fold a subagent's events into one summary (see [Rollups](./MCP_INTEGRATION.md#rollups)) |
-| `traz doctor` | Checks the database, embedding model, git hooks, Claude Code recording and backups, and says what to fix. From v0.1.2 it also looks for stored secrets, and says which coding agents tell traz what they do |
+| `traz doctor` | Checks the database, embedding model, git hooks, Claude Code recording and backups, and says what to fix. From v0.1.2 it also looks for stored secrets, and says which AI tools start traz and which tell it what they do. See [Troubleshooting](#troubleshooting) |
 | `traz setup <tool>` | Connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode`, and from v0.1.2 `grok` (the new name of Cursor), `copilot`, `kiro` or `warp` (and `gemini` for Gemini CLI on a paid plan) |
 | `traz setup shell` | From v0.1.2: shows the line with which your shell tells traz about [agents without hooks](#agents-without-hooks) |
 | `traz hook` | Run by the hooks of Claude Code, and from v0.1.2 of other coding agents; you don't run it yourself |
@@ -680,3 +682,32 @@ traz cuby feed "Fixed login bug"       # records a note, and Cuby is happy about
 traz cuby talk                         # a line from Cuby
 traz cuby pet | sing | dance           # just for fun
 ```
+
+---
+
+## Troubleshooting
+
+```bash
+traz doctor
+```
+
+It changes no settings, and says what to do about what it finds. From v0.1.2, all of that is in a list at the end, and the exit code is 1 if traz doesn't work.
+
+From v0.1.2, errors about the memory also say what to do:
+
+| What it says | What to do |
+|---|---|
+| `database is locked` | Another program is writing to the memory and did not finish within 5 seconds. traz names the programs that have it open, with their process IDs. Try again, and close the one that hangs. |
+| `attempt to write a readonly database` | You may read the file, but not change it. Check the permissions of the file and of its folder. |
+| `database or disk is full` | Free some room on the disk. |
+| `file is not a database`, `database disk image is malformed` | The file is damaged. Move `traz.db`, `traz.db-wal` and `traz.db-shm` to another folder. Then bring back a [backup](#backups-and-restoring) with `traz restore`, or run `traz init` in the project, which offers the latest [safety copy](#safety-copies). |
+
+If an AI tool doesn't know traz, look at “AI Tools on This Computer” in `traz doctor`:
+
+| What it says | What to do |
+|---|---|
+| Connected | Nothing. If the tool still doesn't see traz, restart it. |
+| Connected, but not to the traz that runs now | The tool starts another copy of traz, maybe an older one. `traz setup <tool>` changes that. If the command is in a file of the project, traz names the file: set the command there to `traz`. |
+| Starts a file which is not there | traz was moved or removed. The way to repair it is the same as above. |
+| Switched off in the tool | Turn it on in the settings of the tool. |
+| Not connected | `traz setup <tool>` connects it. |

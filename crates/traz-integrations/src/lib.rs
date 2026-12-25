@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod boot;
 pub mod claude_settings;
+pub mod connection;
 pub mod git;
 pub mod hooks;
 pub mod live;
@@ -10,3 +11,4 @@ pub mod recording;
 mod settings_file;
 pub mod setup;
 pub mod shell;
+pub mod trouble;

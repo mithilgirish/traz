@@ -27,6 +27,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **Cuby's room** (`traz cuby play`, or `Shift+Tab` in `traz tui`): a page that shows what your project did, with a book for every decision, a firefly for every fixed bug, a plant that grows with the features and your notes on a board. `←` `→` walk to a thing, and `Enter` shows what it stands for. While Claude Code works, Cuby types along and says which files it has edited; what any tool saves flies to its place; and when you come back, Cuby says what happened while you were away. It also finds answers (`a`), saves a note (`f`) and makes a backup (`b`). Each project has its own Cuby, with a name and a colour that you can change (#82).
 - **`traz scrub`** removes secrets that an older traz stored. They were hidden whenever traz showed them, but still in the files. It cleans the database with its notes, prompts and search index, the backups and the safety copies, and nothing else in them changes. It lists what holds secrets, without showing them, and asks first; `--dry-run` only lists. `traz scrub --secret` asks for a text of your own and removes that, too, such as a password that nothing marks as one. **After updating, run it once in each project**: `traz doctor` and `traz init` say if a memory still holds secrets (#40, #83).
 - `secret_patterns` in `config.toml`: regular expressions for secrets that only you know, such as the numbers of your company's badges. What they match is hidden like any other secret (#83).
+- **`traz doctor` looks at more** (#42):
+  - which of your AI tools start traz. It names one that would start a traz that is no longer there, or another one than the one you run.
+  - whether the memory can be saved to, and whether a newer traz has used it.
+  - whether the model for the search by meaning works, not only whether its files are there, and how many events that search cannot find yet.
+  - At the end, it lists everything there is to do, with the command for it. If traz does not work, the exit code is 1.
+- Errors about the memory say what to do: which programs have it open if it is locked, how to bring back a damaged one, and what to check if traz may not change the file or the disk is full. AI agents get this over MCP, too (#42).
+- `traz init --with-embeddings` says how many older events need `traz backfill-embeddings` (#42).
 - MCP: `traz_rollback`, `traz_rollup` and `traz_compress` accept `dry_run: true`, which lists the events they would delete and deletes nothing. Deleting more than 20 events needs `confirm: true`; without it the call is refused and says what it would delete. `confirm_above` in `config.toml` changes the limit (#38).
 - MCP: `traz_search` accepts `limit`, `format` (`markdown`, `dense` or `toon`) and `max_tokens` (#12).
 - MCP: `traz_add` accepts `tags`, `session_id` and `supersedes`, the ID of an earlier event that the new one replaces. `traz_show` and `traz show` name the other event for both, and an export keeps it. `traz add --supersedes` and `POST /events` can do it, too (#11).
@@ -60,6 +67,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 - Agents were told that `traz_recent` returns the latest checkpoint, but it returns the latest events: a checkpoint with ten newer ones was never shown. They are now told to call `traz_boot`, which finds it (#14).
+- `traz doctor` ended with an error before it said anything if the memory could not be opened, which is when you need it most (#42).
+- With the environment variable `HF_HOME` set, the model for the search by meaning was downloaded to that folder and used, but `traz doctor` and `traz setup model` said that it was missing (#42).
+- `traz doctor` shows the last error of a git hook with its time, and no longer calls the hooks of husky and others missing if they run `traz capture` (#42).
+- `traz backfill-embeddings` without a working model said the same error once for each event, and then that all went well. It now says once what is wrong (#42).
 - `traz serve` listens on the port that `api_port` in `config.toml` or `TRAZ_PORT` names. It always took 4000, unless you gave it `--port`, while `traz doctor` looked at the other one. If the port is in use, it says how to choose another.
 - A new branch has the memory of the main one also where that is not called `main` or `master`. traz takes the name from the remote of the repository, or from `main_branch` in `config.toml`. Before, in a project with `trunk` or `develop`, agents on a new branch lost sight of everything older as soon as something was recorded there.
 - `traz init` and `traz setup` find OpenCode, Gemini CLI, Claude Code and Warp also where `XDG_CONFIG_HOME`, `GEMINI_CLI_HOME`, `CLAUDE_CONFIG_DIR` or another variable moved their settings. For OpenCode and Gemini CLI, traz was added to a file that they did not read.

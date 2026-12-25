@@ -653,26 +653,14 @@ impl Db {
         // TODO v0.2: use sqlite-vec extension for ANN search
 
         let text = query.to_string();
-        let query_vec = match tokio::task::spawn_blocking(move || {
-            traz_embeddings::embed_text(&text)
-        })
-        .await
-        .unwrap_or_else(|e| Err(anyhow::anyhow!("Task failed: {}", e)))
-        {
-            Ok(vec) => vec,
-            Err(e) => {
-                if !traz_embeddings::is_embedding_model_downloaded() {
-                    anyhow::bail!(
-                        "Embedding model is not downloaded.\nRun `traz init --with-embeddings` to enable semantic search."
-                    );
-                } else {
-                    anyhow::bail!(
-                        "Failed to generate query embedding: {}. If the model files are corrupted, run `traz init --with-embeddings` to download them again.",
-                        e
-                    );
-                }
-            }
-        };
+        let query_vec =
+            match tokio::task::spawn_blocking(move || traz_embeddings::embed_text(&text))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("Task failed: {}", e)))
+            {
+                Ok(vec) => vec,
+                Err(e) => anyhow::bail!(traz_embeddings::explain(&e)),
+            };
 
         let mut top_matches = Vec::new();
         {
