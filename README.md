@@ -281,7 +281,7 @@ traz scrub --secret    # also remove a text that traz asks you for
 ```
 
 **Backfill Embeddings:**
-Generate missing vector embeddings for older events ingested prior to vector support or during offline periods.
+Generate all missing vector embeddings now, for example those of events from before you turned semantic search on. From v0.1.2, the MCP server also adds missing ones while it runs.
 ```bash
 traz backfill-embeddings
 ```
@@ -363,7 +363,7 @@ Once configured, the AI tool will automatically query the `traz` server on initi
 
 ### Semantic Vector Search
 
-Semantic search is opt-in. After `traz init --with-embeddings` (one-time ~90MB model download), `traz` generates local embeddings for ingested events using an ONNX-accelerated MiniLM model (`fastembed-rs`), and `traz backfill-embeddings` covers older events. Results from keyword (FTS5) and semantic search are merged with Reciprocal Rank Fusion and listed in rank order. Similarity is computed by a linear scan, which is fast for typical personal timelines (thousands of events) but is not an ANN index.
+Semantic search is opt-in. After `traz init --with-embeddings` (one-time ~90MB model download), `traz` generates local embeddings for ingested events using an ONNX-accelerated MiniLM model (`fastembed-rs`), and `traz backfill-embeddings` covers older events. From v0.1.2, saving an event does not wait for the model: the MCP server or the next search adds its embedding. Results from keyword (FTS5) and semantic search are merged with Reciprocal Rank Fusion and listed in rank order. Similarity is computed by a linear scan, which is fast for typical personal timelines (thousands of events) but is not an ANN index.
 
 ```bash
 $ traz search "database connection pooling"

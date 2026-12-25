@@ -7,18 +7,9 @@ use anyhow::Result;
 use traz_core::Event;
 
 impl Db {
-    /// Insert an event and return its auto-generated ID.
+    /// Insert an event and return its auto-generated ID. Its vector for the search by
+    /// meaning is made later (see [`Db::add_missing_vectors`]).
     pub async fn insert_event(&self, event: &Event) -> Result<i64> {
-        let (id, warning) = self.insert_event_quietly(event).await?;
-        if let Some(warning) = warning {
-            eprintln!("Warning: {warning}");
-        }
-        Ok(id)
-    }
-
-    /// The same for a program that has the whole screen, such as `traz tui`:
-    /// what would be a warning on stderr comes back beside the ID.
-    pub async fn insert_event_quietly(&self, event: &Event) -> Result<(i64, Option<String>)> {
         // Secrets and terminal control characters are never stored, from
         // any source (CLI, MCP, hooks, REST, import).
         let mut clean = event.clone();
@@ -78,30 +69,6 @@ impl Db {
             .map(serde_json::to_string)
             .transpose()?;
         let tags_json = event.tags.as_ref().map(serde_json::to_string).transpose()?;
-
-        let mut warning = None;
-        let embedding_bytes = if self.config.embeddings_enabled {
-            let text = format!(
-                "{} {}",
-                event.title,
-                event.summary.as_deref().unwrap_or_default()
-            );
-            match tokio::task::spawn_blocking(move || traz_embeddings::embed_text(&text))
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("Task failed: {}", e)))
-            {
-                Ok(vec) => {
-                    let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
-                    Some(bytes)
-                }
-                Err(e) => {
-                    warning = Some(traz_embeddings::explain(&e));
-                    None
-                }
-            }
-        } else {
-            None
-        };
 
         let _write_guard = self.write_lock.lock().await;
         let tx = self.conn.transaction().await?;
@@ -185,23 +152,7 @@ impl Db {
         let event_id = tx.last_insert_rowid();
         tx.commit().await?;
 
-        if let Some(bytes) = embedding_bytes {
-            let model_version = "all-MiniLM-L6-v2";
-            let created_at = chrono::Utc::now().to_rfc3339();
-            if let Err(e) = self
-                .conn
-                .execute(
-                    "INSERT INTO event_embeddings (event_id, vector, model_version, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                    libsql::params![event_id, bytes, model_version, created_at],
-                )
-                .await
-            {
-                warning = Some(format!("Failed to insert event embedding: {e}"));
-            }
-        }
-
-        Ok((event_id, warning))
+        Ok(event_id)
     }
 
     /// Delete an event by its ID. Returns true if the event existed.
@@ -275,106 +226,5 @@ impl Db {
         event.is_checkpoint = Some(true);
 
         self.insert_event(&event).await
-    }
-
-    pub async fn backfill_missing_embeddings(&self) -> Result<usize> {
-        if !self.config.embeddings_enabled {
-            anyhow::bail!("Search by meaning is off. `traz init --with-embeddings` turns it on.");
-        }
-
-        let mut missing_ids = Vec::new();
-        {
-            let stmt = self
-                .conn
-                .prepare(
-                    "SELECT id FROM events 
-                 WHERE id NOT IN (SELECT event_id FROM event_embeddings)",
-                )
-                .await?;
-            let mut rows = stmt.query(()).await?;
-            while let Some(row) = rows.next().await? {
-                let id: i64 = row.get(0)?;
-                missing_ids.push(id);
-            }
-        }
-
-        // Say what is wrong with the model once, not for each event.
-        if !missing_ids.is_empty() {
-            tokio::task::spawn_blocking(traz_embeddings::get_embedder)
-                .await?
-                .map_err(|e| anyhow::anyhow!(traz_embeddings::explain(&e)))?;
-        }
-
-        self.embed_events(&missing_ids).await
-    }
-
-    /// Make the vectors for semantic search of the events `ids`, which have none.
-    /// Returns how many were made.
-    pub async fn embed_events(&self, ids: &[i64]) -> Result<usize> {
-        let mut count = 0;
-        let model_version = "all-MiniLM-L6-v2";
-        let chunk_size = 100;
-
-        for chunk in ids.chunks(chunk_size) {
-            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-            let sql = format!(
-                "SELECT id, title, summary FROM events WHERE id IN ({})",
-                placeholders
-            );
-
-            let mut batch = Vec::new();
-            {
-                let stmt = self.conn.prepare(&sql).await?;
-                let params: Vec<libsql::Value> =
-                    chunk.iter().map(|&id| libsql::Value::from(id)).collect();
-                let mut rows = stmt.query(params).await?;
-                while let Some(row) = rows.next().await? {
-                    let id: i64 = row.get(0)?;
-                    let title: String = row.get(1)?;
-                    let summary: Option<String> = row.get(2)?;
-                    batch.push((id, title, summary));
-                }
-            }
-
-            let mut embeddings_batch = Vec::new();
-            for (id, title, summary) in batch {
-                let text = format!("{} {}", title, summary.as_deref().unwrap_or_default());
-                let text = traz_core::redact::sanitize_text(&text).into_owned();
-                match tokio::task::spawn_blocking(move || traz_embeddings::embed_text(&text))
-                    .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("Task failed: {}", e)))
-                {
-                    Ok(vec) => {
-                        let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
-                        embeddings_batch.push((id, bytes));
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "Warning: Failed to generate event embedding for id {}: {}",
-                            id, e
-                        );
-                    }
-                }
-            }
-
-            if !embeddings_batch.is_empty() {
-                let _write_guard = self.write_lock.lock().await;
-                let tx = self.conn.transaction().await?;
-                let created_at = chrono::Utc::now().to_rfc3339();
-                for (id, bytes) in embeddings_batch {
-                    if let Err(e) = tx.execute(
-                        "INSERT INTO event_embeddings (event_id, vector, model_version, created_at) VALUES (?1, ?2, ?3, ?4)",
-                        libsql::params![id, bytes, model_version, created_at.clone()],
-                    ).await {
-                        eprintln!("Warning: Failed to insert event embedding for id {}: {}", id, e);
-                    } else {
-                        count += 1;
-                    }
-                }
-                tx.commit().await?;
-            }
-        }
-
-        Ok(count)
     }
 }

@@ -2074,6 +2074,8 @@ mod tests {
                     rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap()
                 }
             };
+            assert_eq!(vectors(&db).await, 0);
+            assert_eq!(db.add_missing_vectors(10).await.unwrap(), 3);
             assert_eq!(vectors(&db).await, 3);
 
             let out = db
@@ -2085,9 +2087,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // Two vectors cascaded away with their events; the summary got one.
-            assert_eq!(vectors(&db).await, 2);
+            // Two vectors cascaded away with their events.
+            assert_eq!(vectors(&db).await, 1);
 
+            // The search makes the one of the summary.
             let hits = db
                 .hybrid_search(
                     "login authentication session",

@@ -31,5 +31,6 @@ pub use queries::rollback::{RollbackError, RollbackOutcome, RollbackPreview};
 pub use queries::rollup::{
     RollupError, RollupOutcome, RollupPreview, RollupScope, check_rollup_summary,
 };
+pub use queries::vectors::ADDED_BY_A_SEARCH;
 pub use safety::{LostMemory, lost_memory};
 pub use scrub::{CopyResult, Finding, Item, Scrubbed, ScrubbedCopies};

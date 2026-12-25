@@ -1,5 +1,6 @@
 use crate::database::Db;
 use crate::queries::helpers::{MAX_RESULTS, collect_events, read_time, row_to_event};
+use crate::queries::vectors::ADDED_BY_A_SEARCH;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use traz_core::Event;
@@ -661,6 +662,11 @@ impl Db {
                 Ok(vec) => vec,
                 Err(e) => anyhow::bail!(traz_embeddings::explain(&e)),
             };
+
+        // The model is loaded now. Without the vectors, the search works, too.
+        if let Err(e) = self.add_missing_vectors(ADDED_BY_A_SEARCH).await {
+            tracing::warn!("Could not make the vectors of new events: {e:#}");
+        }
 
         let mut top_matches = Vec::new();
         {

@@ -7,7 +7,7 @@ use traz_db::Db;
 async fn test_semantic_search_snapshot() {
     let mut db = Db::open(&PathBuf::from(":memory:")).await.unwrap();
 
-    // Enable embeddings in the Db config directly so insert_event saves them
+    // Enable embeddings in the Db config directly, for the search
     db.config.embeddings_enabled = true;
 
     let e1 = Event::new(

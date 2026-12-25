@@ -8,6 +8,7 @@ pub mod rewind;
 pub mod rollback;
 pub mod rollup;
 mod stats;
+pub mod vectors;
 mod write;
 
 #[cfg(test)]

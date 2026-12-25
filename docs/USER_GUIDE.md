@@ -205,7 +205,9 @@ A search for "database connection limits" can then find an event titled "pgbounc
 traz backfill-embeddings
 ```
 
-From v0.1.2, `traz init --with-embeddings` and `traz doctor` say how many events still need this. The model is in `traz/models` in your user data folder, or in the folder that `HF_HOME` names.
+From v0.1.2, saving an event does not wait for the model. The event is found by its words at once, and by meaning a little later: the MCP server or `traz serve` makes the vectors while it runs, and a search makes those of the 16 newest events that have none before it looks. So you need `traz backfill-embeddings` only if you want all of them right now. It shows how far it is, and you can stop it with `Ctrl+C` and go on later. `traz import` does the same after it has saved the events.
+
+`traz init --with-embeddings` and `traz doctor` say how many events still have no vector. The model uses half of your processor's threads. It is in `traz/models` in your user data folder, or in the folder that `HF_HOME` names.
 
 ### Record something yourself
 
