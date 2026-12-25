@@ -28,7 +28,7 @@ It finds Claude Code, Codex, Cursor, Antigravity and OpenCode (from v0.1.2 also 
 
 1. **Work as usual.** Your git commits are recorded with their files and diff. So is each Claude Code turn that edits files. The other agents record their fixes and decisions with the `traz_add` tool, which the rules from `traz init` ask them to do.
 2. **Before a long chat gets too long,** ask the agent for a checkpoint. It saves where you are and what's left.
-3. **Open another tool** and ask what you were working on. It calls `traz_recent` and reads the answer.
+3. **Open another tool** and ask what you were working on. It calls `traz_recent` (from v0.1.2, `traz_boot`) and reads the answer.
 
 You can see the same timeline yourself:
 
@@ -44,7 +44,7 @@ traz tui                     # browse everything
 
 ### Does Claude Code remember my previous sessions with traz?
 
-Yes. A new session reads the latest events and the last checkpoint with `traz_recent`. Turns that edit files are recorded for you; turns that only answer questions are not.
+Yes. A new session reads the latest events with `traz_recent`, and from v0.1.2 the last checkpoint with `traz_boot`. Turns that edit files are recorded for you; turns that only answer questions are not.
 
 ### Does Cursor or Codex record everything too?
 

@@ -25,6 +25,7 @@ traz (v0.1.1) is a local-first engineering memory layer and MCP server. It keeps
 - `traz context`: a markdown summary for an AI chat.
 - `traz note` / `traz notes` (from v0.1.2): write / open internal notes, ideas and to-dos that the user and their AI tools share.
 - `traz prompts` (from v0.1.2): list, search and show the saved prompts.
+- `traz boot` (from v0.1.2): what an agent should know before it starts, in about 400 tokens. The same as the MCP tool `traz_boot`.
 - `traz agents` (from v0.1.2): what the coding agents on this computer are doing right now, live, in all projects. `traz agents list --json` is for scripts, and `traz agents off` turns it off. Claude Code, Codex, Cursor, GitHub Copilot, Kiro, Antigravity and OpenCode report through their hooks, and others such as aider through the shell (`traz setup shell`).
 - `traz checkpoint` / `traz rollback`: mark a point / forget one tool's events since its own last checkpoint.
 - `traz rewind <id>`: delete later events on the current branch.
@@ -37,7 +38,7 @@ traz (v0.1.1) is a local-first engineering memory layer and MCP server. It keeps
 - `traz export` / `traz import`: all events as JSON.
 
 ## MCP tools
-traz_recent, traz_recap, traz_context, traz_search, traz_show, traz_diff, traz_stats, traz_add, traz_checkpoint, traz_rollback, traz_rollup. From v0.1.2 also traz_notes, traz_save_note, traz_active (which other coding agents are at work in the project) and, if the user saves prompts, traz_prompts. With `TRAZ_EXPERIMENTAL=1`: traz_timeline, traz_delete, traz_compress. Output formats: markdown, `dense`, `toon`.
+traz_recent, traz_recap, traz_context, traz_search, traz_show, traz_diff, traz_stats, traz_add, traz_checkpoint, traz_rollback, traz_rollup. From v0.1.2 also traz_boot (the first call of a chat: whether the files are behind the remote branch, who else is at work, the latest checkpoint and the latest work), traz_notes, traz_save_note, traz_active (which other coding agents are at work in the project) and, if the user saves prompts, traz_prompts. With `TRAZ_EXPERIMENTAL=1`: traz_timeline, traz_delete, traz_compress. Output formats: markdown, `dense`, `toon`.
 
 ## Docs
 - [Quickstart](https://traz.mithilgirish.dev/QUICKSTART): install and set up

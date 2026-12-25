@@ -12,6 +12,8 @@ use traz_core::prompt::strip_tags;
 use traz_core::redact::{Cleaner, ExactTexts, sanitize_text};
 use traz_db::{Db, NewPrompt, PromptAnswer};
 
+use crate::boot::Boot;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct HookInput {
     #[serde(
@@ -301,6 +303,9 @@ pub async fn handle_hook_with(
                 ),
                 _ => String::new(),
             };
+            // The agent has heard about the others already.
+            let boot = Boot::read(db, Path::new("."), Ok(Vec::new())).await;
+            let boot = boot.before_events();
             match db
                 .get_context_optimized(
                     None,
@@ -319,9 +324,10 @@ pub async fn handle_hook_with(
                     hookSpecificOutput: Some(HookSpecificOutput {
                         hookEventName: "SessionStart".to_string(),
                         additionalContext: format!(
-                            "{}\n\n{}{}{}",
+                            "{}\n\n{}{}{}{}",
                             traz_core::redact::MEMORY_IS_DATA,
                             other_session_context,
+                            boot,
                             notes,
                             context_summary
                         ),
@@ -1281,6 +1287,28 @@ mod tests {
         let context = res.hookSpecificOutput.unwrap().additionalContext;
         assert!(
             context.contains("\n\nInternal notes: 2 open (traz_notes lists them).\n\n"),
+            "{context}"
+        );
+        cleanup_test_env(test_dir);
+    }
+
+    /// It is not among the latest events, so nothing else would show it.
+    #[tokio::test]
+    async fn a_session_starts_with_an_old_checkpoint() {
+        let (db, test_dir) = setup_test_env("context_checkpoint").await;
+        let owner = traz_core::EventOwner::new("claude-code");
+        let message = Some("Half of the login works".to_owned());
+        db.mark_checkpoint(None, message, &owner).await.unwrap();
+        for n in 1..=12 {
+            let title = format!("Part {n}");
+            let event = Event::new("cursor".into(), "feature".into(), title, None, None, None);
+            db.insert_event(&event).await.unwrap();
+        }
+        let res_str = handle_hook(&db, "claude", "context", "{}").await.unwrap();
+        let res: HookOutput = serde_json::from_str(&res_str).unwrap();
+        let context = res.hookSpecificOutput.unwrap().additionalContext;
+        assert!(
+            context.contains("WHERE IT STOPPED\n- #1 checkpoint, just now, claude-code, 12 newer events: Half of the login works\n\n# traz"),
             "{context}"
         );
         cleanup_test_env(test_dir);

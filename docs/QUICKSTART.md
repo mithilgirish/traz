@@ -85,7 +85,7 @@ traz log "Started moving auth to JWT"        # record a note yourself
 traz recap                                   # what happened in the last 24 hours
 ```
 
-Then start a new session in your AI tool and ask what you were working on. It reads the answer from `traz_recent`.
+Then start a new session in your AI tool and ask what you were working on. It reads the answer from `traz_recent`, or from v0.1.2 from `traz_boot`. `traz boot` shows you the same.
 
 From v0.1.2, `traz agents` shows what your AI tools are doing right now. Codex runs the hooks for that only after you trust them: type `/hooks` in it.
 

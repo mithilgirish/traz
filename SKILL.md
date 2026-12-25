@@ -15,7 +15,7 @@ If a project has traz initialized, you have access to a living record of everyth
 
 These apply to every agent that connects to traz, regardless of which tool is hosting the session.
 
-1. **Orient before acting.** At the start of a session, or whenever the user asks about project state or history, call `traz_recent` or `traz_recap` before assuming you understand the current state. Don't guess at context that's one tool call away.
+1. **Orient before acting.** At the start of a session, call `traz_boot`: it says whether your files are up to date, who else is at work, and where the work stopped. Whenever the user asks about project state or history, call `traz_recent` or `traz_recap` before assuming you understand the current state. Don't guess at context that's one tool call away.
 2. **Search before fixing.** If the user reports a bug, a regression, or something that "used to work," call `traz_search` with relevant keywords before touching code. The fix or the reason it's hard may already be documented.
 3. **Understand before restructuring.** Before modifying core logic or doing anything cross-cutting, call `traz_context` to get a synthesized view of the architecture and the decisions behind it. Acting on a partial mental model is how regressions happen.
 4. **Checkpoint before risk.** Before a large refactor, a migration, or any change that's hard to undo, call `traz_checkpoint` to mark a restore point in the timeline.
@@ -30,7 +30,7 @@ Use this to figure out which tool applies to the moment you're in:
 
 | Situation | Tool to call |
 |---|---|
-| Just started this session, unsure of current state | `traz_recent` or `traz_recap` |
+| Just started this session | `traz_boot`, then `traz_recent` if you need more |
 | User reports a bug, especially a recurring or "didn't this happen before" one | `traz_search` |
 | About to work in an unfamiliar or core part of the codebase | `traz_context` |
 | About to do something risky or hard to reverse | `traz_checkpoint` |
@@ -51,7 +51,8 @@ All tools except `traz_add`, `traz_checkpoint` and `traz_save_note` are read-onl
 
 | Tool | Purpose | When to use |
 |---|---|---|
-| `traz_recent` | Returns the N most recent timeline events. | Session start; catching up after time away. |
+| `traz_boot` | In about 400 tokens: whether your files are behind the remote branch, which other agents are at work, the latest checkpoint, the latest work and the number of open notes. It never fetches or pulls. | Once, at session start, before you change anything. |
+| `traz_recent` | Returns the N most recent timeline events. | Catching up after time away; when `traz_boot` is not enough. |
 | `traz_recap` | Summarizes today's or the current session's events. | End-of-session handoff; quick re-orientation. |
 | `traz_search` | Hybrid keyword + semantic search over all events. Returns the best matches with their IDs; `limit`, `format` and `max_tokens` control the size. | Before fixing a bug; looking for prior art on a problem. |
 | `traz_context` | Synthesized high-level summary of architecture and key decisions. Like `traz_recent`, `traz_search` and `traz_recap`, it accepts `tool` and `agent_id` to show only one agent's events; leave both out to see everyone's. | Before touching core logic or unfamiliar areas. |
@@ -100,7 +101,8 @@ If you're unsure whether something is worth recording, ask: "would a future agen
 
 **Starting a session**
 ```
-→ traz_recent (limit: 10) to see what's changed recently.
+→ traz_boot to see if your files are up to date, who else is at work, and where the work stopped.
+→ If it says that your files are behind, pull or ask the user before you change code.
 → If the user names a specific area, traz_search on it.
 → Proceed with work informed by that context.
 ```

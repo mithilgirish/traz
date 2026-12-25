@@ -195,6 +195,24 @@ pub fn describe(agent: &LiveAgent, now: DateTime<Utc>) -> String {
     text
 }
 
+/// The agents at work in `project`, each in one line, for a program that one of
+/// them may have started itself. `ancestors` are the programs it was started by.
+pub fn others_among(
+    agents: &[LiveAgent],
+    project: &str,
+    ancestors: &[Process],
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let is_here = |agent: &&LiveAgent| agent.is_busy() && agent.project.as_deref() == Some(project);
+    let here: Vec<_> = agents.iter().filter(is_here).collect();
+    // Programs with several chats in one process cannot tell which one asks.
+    let knows_me = here.iter().filter(|a| is_mine(a, ancestors)).count() == 1;
+    here.into_iter()
+        .filter(|agent| !(knows_me && is_mine(agent, ancestors)))
+        .map(|agent| describe(agent, now))
+        .collect()
+}
+
 /// Who a hook is from, and its news. `None` if it is not kept what agents do
 /// there.
 fn heard(platform: &str, event: &str, input: &Value, around: &Around) -> Option<Heard> {

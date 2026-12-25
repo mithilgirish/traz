@@ -32,6 +32,18 @@ impl Live {
     }
 }
 
+impl Live {
+    /// The other agents at work in the project, each in one line.
+    pub(crate) async fn others(&self) -> Result<Vec<String>> {
+        let Some(project) = &self.project else {
+            return Ok(Vec::new());
+        };
+        let agents = live::known(Some(&self.store)).await?;
+        let ancestors = process::ancestors();
+        Ok(live::others_among(&agents, project, &ancestors, Utc::now()))
+    }
+}
+
 #[cfg(test)]
 impl Live {
     /// For a project that has no agents in it.

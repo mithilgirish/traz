@@ -7,6 +7,7 @@ use traz_core::Event;
 use traz_core::note::parse_note_id;
 use traz_core::prompt::parse_prompt_id;
 use traz_db::Db;
+use traz_integrations::boot::{self, Boot};
 
 use crate::arguments::{self, Arguments, nothing_changed, only_reads};
 use crate::session::McpSession;
@@ -14,6 +15,7 @@ use crate::{active, notes, prompts, search, show};
 
 #[allow(dead_code)]
 const STABLE_TOOLS: &[&str] = &[
+    "traz_boot",
     "traz_recent",
     "traz_search",
     "traz_add",
@@ -166,7 +168,8 @@ pub async fn run_mcp_server(db: Arc<Db>, notice: Option<String>) -> Result<()> {
                         "version": env!("CARGO_PKG_VERSION")
                     },
                     "instructions": format!("You have access to traz, a local-first engineering memory layer. \
-                ALWAYS call traz_recent at the start of every new chat to retrieve the latest checkpoint and resume context. \
+                ALWAYS call traz_boot at the start of every new chat: it says whether your files are up to date, who else is at work, \
+                and where the work stopped. Use traz_recent for the latest events with their summaries. \
                 Use format='dense' for traz tool calls to save tokens. \
                 Use traz_add to log significant decisions, bug fixes, and architectural changes during the session. \
                 Use traz_checkpoint before the context window fills up to save progress and enable a clean restart. \
@@ -266,8 +269,18 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
     });
     let mut tools = vec![
         json!({
+            "name": "traz_boot",
+            "description": "Call this once at the start of a chat, before you change anything. In about 400 tokens it says whether your files are behind the remote branch, which other coding agents are at work in this project, where the work stopped (the latest checkpoint), what was done last, and how many internal notes are open. It only reads: it never fetches or pulls.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional token budget (default 400). What you should check first is always shown." }
+                }
+            }
+        }),
+        json!({
             "name": "traz_recent",
-            "description": "Get recent engineering events from the traz local timeline. If you are starting a fresh chat to reset context bloat, use this to read the latest 'checkpoint' event. Supports token-optimized output: pass format='dense' to get ~50-70% fewer tokens.",
+            "description": "Get recent engineering events from the traz local timeline, the newest first. At the start of a chat, call traz_boot first: it also finds a checkpoint that is older than these. Supports token-optimized output: pass format='dense' to get ~50-70% fewer tokens.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -654,6 +667,14 @@ async fn writer(db: &Db, args: &Arguments) -> Result<search::Writer, Value> {
 
 async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) -> Value {
     match name {
+        "traz_boot" => {
+            let others = match &session.live {
+                Some(live) => live.others().await,
+                None => Ok(Vec::new()),
+            };
+            let boot = Boot::read(db, Path::new("."), others).await;
+            tool_ok(&boot.text(max_tokens(args).unwrap_or(boot::MAX_TOKENS)))
+        }
         "traz_recent" => {
             let limit = args.number("limit").unwrap_or(10).clamp(1, 100) as u32;
             let writer = match writer(db, args).await {
@@ -1165,6 +1186,36 @@ mod tests {
         names.sort_unstable();
         stable.sort_unstable();
         assert_eq!(names, stable);
+    }
+
+    /// `traz_recent` returns the latest events only, so it does not show this
+    /// checkpoint.
+    #[tokio::test]
+    async fn an_agent_can_ask_where_the_work_stopped() {
+        let (db, test_dir) = setup_test_env("boot").await;
+        let mut session = initialized_session("claude-code");
+        session.live = active::Live::at(&test_dir.join("live.db"));
+        add_checkpoint(&db, &session, "Login works, logout does not", None).await;
+        for _ in 0..12 {
+            add_note(&db, &session, "a note", None).await;
+        }
+        let ask = async |name: &str, arguments: Value| {
+            let res = handle_tool_call(&db, &call(name, arguments), &session).await;
+            assert!(!is_error(&res), "{res}");
+            text(&res).to_owned()
+        };
+        let recent = ask("traz_recent", json!({})).await;
+        assert!(!recent.contains("Login works"), "{recent}");
+        let boot = ask("traz_boot", json!({ "format": "dense" })).await;
+        assert!(boot.starts_with("traz · "), "{boot}");
+        let stopped = "12 newer events: Login works, logout does not\n";
+        assert!(boot.contains(stopped), "{boot}");
+        assert!(boot.contains("\nLATEST WORK\n- #13 note, "), "{boot}");
+        assert!(!boot.contains("COULD NOT BE READ"), "{boot}");
+        let short = ask("traz_boot", json!({ "max_tokens": 1 })).await;
+        assert!(short.len() < boot.len(), "{short}");
+        assert!(short.starts_with("traz · "), "{short}");
+        cleanup_test_env(test_dir);
     }
 
     #[tokio::test]
@@ -2836,7 +2887,8 @@ mod tests {
     }
 
     /// Tools that change nothing, and answer in spite of an unknown argument.
-    const READING_TOOLS: [&str; 11] = [
+    const READING_TOOLS: [&str; 12] = [
+        "traz_boot",
         "traz_active",
         "traz_recent",
         "traz_search",

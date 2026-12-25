@@ -107,6 +107,62 @@ mod tests {
         db.insert_event(&event).await.unwrap()
     }
 
+    #[tokio::test]
+    async fn the_latest_checkpoint_is_found_behind_newer_events() {
+        let db = test_db().await;
+        assert!(db.latest_checkpoint(None).await.unwrap().is_none());
+        let stop = async |branch: &str, agent: Option<&str>| {
+            let mut event = sample_event("cursor", "checkpoint", "Stop")
+                .with_branch(Some(branch.into()))
+                .with_checkpoint(true);
+            event.agent_id = agent.map(str::to_owned);
+            db.insert_event(&event).await.unwrap()
+        };
+        stop("main", None).await;
+        let on_main = stop("main", None).await;
+        for _ in 0..150 {
+            put_on(&db, "main", "Work", None).await;
+        }
+        let on_cart = stop("cart", None).await;
+        stop("main", Some("planner")).await;
+
+        let latest = async |branches: Option<&[String]>| {
+            let found = db.latest_checkpoint(branches).await.unwrap();
+            found.map(|(event, newer)| (event.id.unwrap(), newer))
+        };
+        assert_eq!(latest(None).await, Some((on_cart, 1)));
+        let main = Some((on_main, 152));
+        assert_eq!(latest(Some(&["main".to_owned()])).await, main);
+        assert_eq!(latest(Some(&["other".to_owned()])).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_latest_work_is_what_was_saved_and_not_what_git_did() {
+        let db = test_db().await;
+        let save = async |event_type: &str| {
+            let event = sample_event("cursor", event_type, event_type);
+            db.insert_event(&event).await.unwrap()
+        };
+        let latest = async || {
+            let (events, commits) = db.latest_work(2).await.unwrap();
+            let ids: Vec<_> = events.iter().filter_map(|event| event.id).collect();
+            (ids, commits)
+        };
+        assert_eq!(latest().await, (vec![], 0));
+        save("branch_switch").await;
+        let commit = save("commit").await;
+        assert_eq!(latest().await, (vec![commit], 0), "better than nothing");
+
+        save("decision").await;
+        let (fix, feature) = (save("bug_fix").await, save("feature").await);
+        for event_type in ["commit", "pre_push", "commit"] {
+            save(event_type).await;
+        }
+        let stop = sample_event("cursor", "checkpoint", "Stop").with_checkpoint(true);
+        db.insert_event(&stop).await.unwrap();
+        assert_eq!(latest().await, (vec![feature, fix], 2));
+    }
+
     /// `parent_event_id` is the order of events, and says which branches belong
     /// together. If it held the replaced event, `main` would show the memory of
     /// a branch that was never merged.

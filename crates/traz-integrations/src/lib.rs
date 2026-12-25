@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod boot;
 pub mod claude_settings;
 pub mod git;
 pub mod hooks;

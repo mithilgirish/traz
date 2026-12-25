@@ -2,6 +2,7 @@
 //! hooks with which they and the shells say so.
 
 use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use traz_core::{LiveAgent, LiveStatus, TrazConfig};
 use traz_db::LiveStore;
 use traz_integrations::setup::{Env, Tool};
 use traz_integrations::shell::{self, Shell};
-use traz_integrations::{live, live_hooks};
+use traz_integrations::{live, live_hooks, process};
 
 use crate::cli::{AgentsCommand, Commands};
 use crate::display::{get_colors, print_empty, print_header, print_info, print_success, shorten};
@@ -96,6 +97,22 @@ pub async fn hear(platform: &str, event: &str, input: &str) -> Option<String> {
         let _ = writeln!(std::io::stderr(), "traz: {e:#}");
         None
     })
+}
+
+/// The coding agents at work in the project that `dir` is in, each in one line,
+/// without the one that runs this, if one does.
+pub async fn others_at_work(config: &TrazConfig, dir: &Path) -> Result<Vec<String>> {
+    let Some(project) = live::project_of(config, dir) else {
+        return Ok(Vec::new());
+    };
+    let agents = live::known(config.live_store().as_deref()).await?;
+    let ancestors = process::ancestors();
+    Ok(live::others_among(
+        &agents,
+        &project,
+        &ancestors,
+        Utc::now(),
+    ))
 }
 
 /// What the agent has written for its hook. Some never close the input, so it

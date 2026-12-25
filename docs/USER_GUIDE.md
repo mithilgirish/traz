@@ -310,6 +310,7 @@ The shared memory for work outside of projects has no safety copies, and neither
 | `traz note`, `traz notes` | From v0.1.2: write, open and change [internal notes](#internal-notes) |
 | `traz prompts` | From v0.1.2: save, list, search and delete the [prompts you gave Claude Code](#saved-prompts) |
 | `traz agents` | From v0.1.2: shows what your [coding agents](#coding-agents) are doing |
+| `traz boot` | From v0.1.2: shows what your AI tools are told [at the start of a chat](./MCP_INTEGRATION.md#the-start-of-a-chat): whether your files are behind the remote branch, who is at work, and where the work stopped. `--budget` changes the length |
 | `traz scrub` | From v0.1.2: [removes stored secrets](#removing-stored-secrets) from the database, its backups and its safety copies |
 | `traz status` | Current database and event count |
 | `traz checkpoint` | Mark where you are, so `traz rollback` can return to it |

@@ -8,7 +8,8 @@ pub fn active_sync_prompt() -> &'static str {
     This project uses `traz` for persistent AI memory via MCP. The following rules are MANDATORY:\n\
     \n\
     ### READ (Do this proactively)\n\
-    - At session start or when asked about project history/context: call `traz_recent` (limit 10).\n\
+    - At session start: call `traz_boot`. It says whether your files are up to date, who else is at work, and where the work stopped.\n\
+    - When asked about project history/context: call `traz_recent` (limit 10).\n\
     - Before fixing a bug or investigating an issue: call `traz_search` with relevant keywords.\n\
     - Before touching core/architectural code: call `traz_context` for a project overview.\n\
     - Before changing files that another agent may be working on: call `traz_active`, if you have it.\n\
@@ -30,7 +31,7 @@ pub fn active_sync_prompt() -> &'static str {
     - Do NOT start on a note by yourself. When you did one for the user, tick it off with `done: true`.\n\
     \n\
     ### Available MCP Tools\n\
-    `traz_recent` · `traz_search` · `traz_add` · `traz_context` · `traz_recap` · `traz_checkpoint` · `traz_show` · `traz_diff` · `traz_stats` · `traz_notes` · `traz_save_note` · `traz_active`"
+    `traz_boot` · `traz_recent` · `traz_search` · `traz_add` · `traz_context` · `traz_recap` · `traz_checkpoint` · `traz_show` · `traz_diff` · `traz_stats` · `traz_notes` · `traz_save_note` · `traz_active`"
 }
 
 /// Returns the content of the traz skill file for AI agents.
@@ -359,6 +360,7 @@ mod tests {
     fn test_active_sync_prompt() {
         let prompt = active_sync_prompt();
         assert!(prompt.contains("Traz — Developer Memory Layer"));
+        assert!(prompt.contains("At session start: call `traz_boot`"));
         assert!(prompt.contains("traz_recent"));
         assert!(prompt.contains("traz_add"));
         assert!(prompt.contains("call `traz_active`"));
