@@ -96,12 +96,7 @@ fn shell_instructions() -> String {
          terminal:\n"
         .to_owned();
     for shell in crate::shell::Shell::ALL {
-        text.push_str(&format!(
-            "\n  {:<11} {}\n              {}\n",
-            shell.name(),
-            shell.file(),
-            shell.line()
-        ));
+        text.push_str(&shell.place("shell-hook"));
     }
     text.push_str(
         "\nThe shell never waits for traz, and no other command is looked at. Remove the\n\
@@ -258,7 +253,7 @@ mod tests {
     fn the_setup_of_the_shell_has_a_line_for_each_one() {
         let text = setup_instructions("shell").unwrap();
         for shell in crate::shell::Shell::ALL {
-            let (name, file, line) = (shell.name(), shell.file(), shell.line());
+            let (name, file, line) = (shell.name(), shell.file(), shell.line("shell-hook"));
             let place = format!("  {name:<11} {file}\n              {line}\n");
             assert!(text.contains(&place), "{place} in {text}");
             assert!(line.contains(&format!("shell-hook {name}")), "{line}");

@@ -232,6 +232,19 @@ pub fn commits_in_range_in(dir: Option<&Path>, range: &str) -> Result<Vec<String
     Ok(commits)
 }
 
+/// How many commits the current branch has, up to `limit`. Those of a branch that was
+/// merged into it count as one.
+pub fn newest_commits(limit: usize) -> usize {
+    let max = format!("--max-count={limit}");
+    git_in(
+        None,
+        &["rev-list", "--first-parent", "--count", &max, "HEAD"],
+    )
+    .ok()
+    .and_then(|count| count.trim().parse().ok())
+    .unwrap_or(0)
+}
+
 /// The root of the git repository containing the current directory.
 pub fn repo_root_of_cwd() -> Option<std::path::PathBuf> {
     git_in(None, &["rev-parse", "--show-toplevel"])

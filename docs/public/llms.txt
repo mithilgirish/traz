@@ -14,6 +14,8 @@ traz (v0.1.1) is a local-first engineering memory layer and MCP server. It keeps
 ## Setup
 - Install: `npm install -g @traz-dev/traz`, `brew install mithilgirish/traz/traz`, or the shell/PowerShell installers from the GitHub release.
 - `traz init` in a project: creates `.traz/`, installs the git hooks, finds the installed AI tools (Claude Code, Codex, Grok Build, which was called Cursor until November 30, 2026, Antigravity, OpenCode, and from v0.1.2 GitHub Copilot, Kiro and Warp) and, after one question, connects each: MCP server, project rules file, and Claude Code's recording hooks. Safe to run again. Add `--with-embeddings` for search by meaning (local model, about 90 MB).
+- For scripts and AI agents: `traz init --yes` asks nothing. Without a terminal and without `--yes`, `traz init` creates the memory and the git hooks, and connects no AI tools. From v0.1.2 it ends with what to do next, and in a folder of a repository it sets up the whole repository (`--here` for that folder only).
+- `traz completions <zsh|bash|fish|powershell>` (from v0.1.2) prints the code for Tab completion. Without a shell, it shows the line to add for each one.
 - `traz setup <tool>` connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode`, and from v0.1.2 `grok` (Grok Build, formerly Cursor: the app and the terminal; `cursor` means the same), `copilot` (the CLI and VS Code), `kiro` (the IDE and the CLI) or `warp`. `traz setup gemini` connects Gemini CLI for paid plans (Google retired it for consumers on June 18, 2026); `traz init` doesn't offer it.
 - `traz doctor` checks the database, git hooks, Claude Code recording and backups. From v0.1.2 it also checks which AI tools start traz, and lists what there is to do at the end.
 

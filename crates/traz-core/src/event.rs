@@ -3,6 +3,23 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
 
+/// The types that agents are told to give their events. Others are allowed.
+pub const EVENT_TYPES: [&str; 8] = [
+    "bug_fix", "refactor", "feature", "decision", "debug", "test", "deploy", "revert",
+];
+
+/// The types of the events that traz writes without being told one: from git, from what
+/// Claude Code did, and in place of events that were folded together.
+pub const OWN_EVENT_TYPES: [&str; 7] = [
+    "commit",
+    "task",
+    "checkpoint",
+    "branch_switch",
+    "pre_push",
+    "epoch",
+    "summary",
+];
+
 /// Represents a single engineering event in the traz timeline.
 ///
 /// Events are the fundamental unit of context in traz. Each event captures

@@ -459,14 +459,21 @@ impl Shell {
         }
     }
 
-    /// The line for that file.
-    pub fn line(self) -> &'static str {
+    /// The line for that file, with which the shell runs what `traz <command>` prints
+    /// for it. `command` is `shell-hook` or `completions`.
+    pub fn line(self, command: &str) -> String {
+        let print = format!("traz {command} {}", self.name());
         match self {
-            Shell::Zsh => r#"eval "$(traz shell-hook zsh)""#,
-            Shell::Bash => r#"eval "$(traz shell-hook bash)""#,
-            Shell::Fish => "traz shell-hook fish | source",
-            Shell::PowerShell => "traz shell-hook powershell | Out-String | Invoke-Expression",
+            Shell::Zsh | Shell::Bash => format!("eval \"$({print})\""),
+            Shell::Fish => format!("{print} | source"),
+            Shell::PowerShell => format!("{print} | Out-String | Invoke-Expression"),
         }
+    }
+
+    /// For instructions: the shell with its file, and the line for `command` below.
+    pub fn place(self, command: &str) -> String {
+        let (name, file, line) = (self.name(), self.file(), self.line(command));
+        format!("\n  {name:<11} {file}\n              {line}\n")
     }
 
     /// What this line runs: the functions that tell `traz_bin` about agents.

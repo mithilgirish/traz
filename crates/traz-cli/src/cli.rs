@@ -1,7 +1,16 @@
-use clap::{Parser, Subcommand};
+use std::ffi::OsStr;
+
+use clap::builder::{PossibleValue, PossibleValuesParser, StringValueParser, TypedValueParser};
+use clap::{Arg, Command, Parser, Subcommand};
+use traz_core::event::{EVENT_TYPES, OWN_EVENT_TYPES};
 use traz_core::note::{NOTE_PERSON, parse_note_id};
 use traz_core::prompt::parse_prompt_id;
+use traz_integrations::setup::Tool;
 use traz_integrations::shell::Shell;
+
+const CUBY_COMMANDS: [&str; 9] = [
+    "play", "status", "ask", "feed", "talk", "mood", "pet", "sing", "dance",
+];
 
 /// How many prompts `traz prompts` lists.
 pub const LISTED_PROMPTS: usize = 20;
@@ -14,9 +23,10 @@ pub const LISTED_PROMPTS: usize = 20;
                   architectural decisions, and workflow traces — making that context available\n\
                   to every AI tool in your stack.\n\n\
                   No cloud. No auth. Everything stays on your machine.\n\n\
-                  Run `traz` with no arguments to enter interactive mode.",
+                  Run `traz` with no arguments to set up a project, or to enter interactive mode.",
     version,
     after_help = "Examples:\n  \
+                  traz init\n  \
                   traz add --tool cursor --event-type bug_fix --title \"Fixed reconnect\"\n  \
                   traz boot\n  \
                   traz recent --limit 5\n  \
@@ -51,6 +61,10 @@ pub enum Commands {
     /// coding tools it finds (Claude Code, Codex, Grok Build, which was called
     /// Cursor, Antigravity, OpenCode, GitHub Copilot, Kiro, Warp) to traz, asking
     /// first. Safe to run again: it repairs what is missing and leaves the rest.
+    ///
+    /// In a folder of a git repository, it sets up the whole repository, whose
+    /// memory the git hooks use. Without a terminal (a script or an AI agent),
+    /// it asks nothing, and connects no AI tools unless --yes is given.
     Init {
         /// Install the git hooks (the default; kept for older scripts)
         #[arg(long, default_value_t = false, hide = true)]
@@ -77,6 +91,12 @@ pub enum Commands {
         /// Initialize with semantic search embeddings (fastembed model)
         #[arg(long, default_value_t = false)]
         with_embeddings: bool,
+
+        /// Give this folder a memory of its own, though it is part of a repository
+        ///
+        /// The git hooks go on to use the memory of the whole repository.
+        #[arg(long)]
+        here: bool,
     },
 
     /// Show what an AI agent should know before it starts
@@ -106,7 +126,7 @@ pub enum Commands {
         agent_id: Option<String>,
 
         /// Filter by event type
-        #[arg(long = "type")]
+        #[arg(long = "type", value_parser = stored_type(), hide_possible_values = true)]
         event_type: Option<String>,
 
         /// Output as raw JSON
@@ -170,7 +190,7 @@ pub enum Commands {
         agent_id: Option<String>,
 
         /// Filter by event type
-        #[arg(long = "type")]
+        #[arg(long = "type", value_parser = stored_type(), hide_possible_values = true)]
         event_type: Option<String>,
 
         /// Filter by tag
@@ -193,7 +213,7 @@ pub enum Commands {
         tool: String,
 
         /// Event category (e.g. bug_fix, refactor, feature, decision)
-        #[arg(long)]
+        #[arg(long, value_parser = Suggested::from(EVENT_TYPES), hide_possible_values = true)]
         event_type: String,
 
         /// Short descriptive title
@@ -248,7 +268,12 @@ pub enum Commands {
         files: Option<String>,
 
         /// Event category (defaults to decision)
-        #[arg(long = "type", default_value = "decision")]
+        #[arg(
+            long = "type",
+            default_value = "decision",
+            value_parser = Suggested::from(EVENT_TYPES),
+            hide_possible_values = true
+        )]
         event_type: String,
 
         /// Source tool (defaults to cli)
@@ -623,9 +648,9 @@ pub enum Commands {
 
     /// Connect one AI tool to traz, or show how where traz cannot do it
     Setup {
-        /// Tool name: claude, codex, grok (or cursor, its old name), agy,
-        /// opencode, copilot, kiro, warp or gemini; or for instructions aider,
-        /// git or shell
+        /// The tool. An older name works, too, such as cursor for grok. For git
+        /// and shell, traz only shows how
+        #[arg(value_parser = tool_to_set_up())]
         tool: String,
     },
 
@@ -643,9 +668,20 @@ pub enum Commands {
     /// It is for the file that the shell reads when it starts: `traz setup
     /// shell` shows the line for each shell.
     ShellHook {
-        /// zsh, bash, fish or powershell
-        #[arg(value_parser = shell)]
+        /// The shell that you use
+        #[arg(value_parser = shell(), ignore_case = true)]
         shell: Shell,
+    },
+
+    /// Let the Tab key complete traz's commands and options in your shell
+    ///
+    /// Prints the code for that. Without a shell, it shows the line to add to
+    /// the file that each shell reads when it starts.
+    #[command(alias = "completion")]
+    Completions {
+        /// The shell that you use
+        #[arg(value_parser = shell(), ignore_case = true)]
+        shell: Option<Shell>,
     },
 
     /// Generate embeddings for events that are missing them (e.g., from before semantic search was enabled)
@@ -657,7 +693,11 @@ pub enum Commands {
     /// Interact with Cuby, the context pet
     Cuby {
         /// Subcommand for Cuby: play (opens its room), status, ask, feed, talk, mood, pet, sing, dance
-        #[arg(default_value = "status")]
+        #[arg(
+            default_value = "status",
+            value_parser = Suggested::from(CUBY_COMMANDS),
+            hide_possible_values = true
+        )]
         subcommand: String,
 
         /// Additional arguments for the Cuby subcommand
@@ -876,11 +916,52 @@ pub enum AgentsCommand {
     Off,
 }
 
-fn shell(name: &str) -> Result<Shell, String> {
-    Shell::from_name(name).ok_or_else(|| {
-        let names = Shell::ALL.map(Shell::name).join(", ");
-        format!("traz has a hook for {names}")
-    })
+/// The shells that traz has code for.
+fn shell() -> impl TypedValueParser<Value = Shell> {
+    let names = Shell::ALL.map(|shell| match shell {
+        Shell::PowerShell => PossibleValue::new(shell.name()).alias("pwsh"),
+        _ => PossibleValue::new(shell.name()),
+    });
+    PossibleValuesParser::new(names)
+        .try_map(|name| Shell::from_name(&name).ok_or("traz does not know this shell"))
+}
+
+/// Takes any text, and has some that the Tab key offers.
+#[derive(Clone)]
+struct Suggested(Vec<&'static str>);
+
+impl<const N: usize> From<[&'static str; N]> for Suggested {
+    fn from(texts: [&'static str; N]) -> Self {
+        Self(texts.to_vec())
+    }
+}
+
+impl TypedValueParser for Suggested {
+    type Value = String;
+
+    fn parse_ref(
+        &self,
+        command: &Command,
+        arg: Option<&Arg>,
+        value: &OsStr,
+    ) -> Result<String, clap::Error> {
+        StringValueParser::new().parse_ref(command, arg, value)
+    }
+
+    fn possible_values(&self) -> Option<Box<dyn Iterator<Item = PossibleValue> + '_>> {
+        Some(Box::new(self.0.iter().copied().map(PossibleValue::new)))
+    }
+}
+
+/// The type of an event that is already there.
+fn stored_type() -> Suggested {
+    Suggested([&EVENT_TYPES[..], &OWN_EVENT_TYPES].concat())
+}
+
+/// What `traz setup` takes.
+fn tool_to_set_up() -> Suggested {
+    let tools = Tool::ALL.map(Tool::command_name);
+    Suggested([&tools[..], &["aider", "git", "shell"]].concat())
 }
 
 /// What `traz show` is to show.
@@ -921,6 +1002,52 @@ mod tests {
         Cli::try_parse_from(std::iter::once("traz").chain(args.iter().copied()))
             .map(|cli| cli.command.expect("a command"))
             .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_shell_is_named_as_people_write_it() {
+        for command in ["completions", "completion", "shell-hook"] {
+            for (name, expected) in [
+                ("zsh", Some(Shell::Zsh)),
+                ("Bash", Some(Shell::Bash)),
+                ("powershell", Some(Shell::PowerShell)),
+                ("PWSH", Some(Shell::PowerShell)),
+                ("tcsh", None),
+            ] {
+                let shell = match parse(&[command, name]) {
+                    Ok(Commands::Completions { shell }) => shell,
+                    Ok(Commands::ShellHook { shell }) => Some(shell),
+                    Ok(other) => panic!("{other:?}"),
+                    Err(e) => {
+                        assert!(e.contains("zsh, bash, fish, powershell"), "{e}");
+                        None
+                    }
+                };
+                assert_eq!(shell, expected, "{command} {name}");
+            }
+        }
+        let all = parse(&["completions"]).unwrap();
+        assert!(matches!(all, Commands::Completions { shell: None }));
+    }
+
+    #[test]
+    fn what_the_tab_key_offers_is_not_all_that_is_allowed() {
+        let Commands::Recent { event_type, .. } = parse(&["recent", "--type", "idea"]).unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(event_type.as_deref(), Some("idea"));
+        for name in ["cursor", "vscode", "emacs"] {
+            let Commands::Setup { tool } = parse(&["setup", name]).unwrap() else {
+                panic!();
+            };
+            assert_eq!(tool, name);
+        }
+        assert!(parse(&["log", "--type", "idea", "Use fewer words"]).is_ok());
+        assert!(parse(&["cuby", "jump"]).is_ok());
+        // Each one that is offered does something.
+        let names = tool_to_set_up().0;
+        assert!(names.contains(&"grok") && names.contains(&"shell"));
     }
 
     #[test]
