@@ -16,8 +16,8 @@ pub fn is_loaded() -> bool {
 }
 
 /// How many threads the model uses: half of the processor's, so that the computer stays
-/// usable meanwhile. Most processors have two for each core, and the model gains
-/// little from the second.
+/// usable meanwhile. Many processors have two for each core, and the model gains little
+/// from the second: two of four took about as long as all four.
 fn threads() -> usize {
     let all = std::thread::available_parallelism().map_or(1, |all| all.get());
     all.div_ceil(2)

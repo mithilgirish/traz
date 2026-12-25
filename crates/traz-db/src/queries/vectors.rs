@@ -120,8 +120,8 @@ impl Db {
     async fn texts_of(&self, ids: &[i64]) -> Result<Vec<Text>> {
         let places = vec!["?"; ids.len()].join(",");
         let sql = format!("SELECT id, title, summary FROM events WHERE id IN ({places})");
-        let ids = ids.iter().map(|&id| libsql::Value::from(id));
-        let mut rows = self.conn.query(&sql, libsql::params_from_iter(ids)).await?;
+        let ids: Vec<libsql::Value> = ids.iter().map(|&id| id.into()).collect();
+        let mut rows = self.conn.query(&sql, ids).await?;
         let mut texts = Vec::new();
         while let Some(row) = rows.next().await? {
             texts.push(Text {
@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(steps[0], (GROUP, ids.len()));
         assert_eq!(steps.last(), Some(&(ids.len(), ids.len())));
 
-        let seen = seen.lock().unwrap();
+        let seen = seen.lock().unwrap().clone();
         assert!(seen.iter().all(|group| group.len() <= GROUP));
         let first_chunk = &seen[..CHUNK / GROUP];
         let mixed = |group: &&Vec<String>| {
