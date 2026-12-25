@@ -238,7 +238,7 @@ async fn run_command(
                             "`--tools` needs at least one tool: {}",
                             traz_integrations::setup::Tool::ALL
                                 .iter()
-                                .map(|t| t.id())
+                                .map(|t| t.command_name())
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         )
@@ -253,7 +253,7 @@ async fn run_command(
                                     t.trim(),
                                     traz_integrations::setup::Tool::ALL
                                         .iter()
-                                        .map(|t| t.id())
+                                        .map(|t| t.command_name())
                                         .collect::<Vec<_>>()
                                         .join(", ")
                                 )
@@ -264,7 +264,7 @@ async fn run_command(
                 };
                 let names = chosen
                     .iter()
-                    .map(|t| t.name())
+                    .map(|t| t.full_name())
                     .collect::<Vec<_>>()
                     .join(", ");
                 if chosen.is_empty() {
@@ -371,7 +371,7 @@ async fn run_command(
                 print_events(&events);
                 println!();
                 println!(
-                    "  {DIM}Tip: Feed this into Claude or Cursor to quickly catch them up.{RESET}"
+                    "  {DIM}Tip: Feed this into Claude or Codex to quickly catch them up.{RESET}"
                 );
                 println!();
             }
@@ -999,7 +999,7 @@ async fn run_command(
 
             // 6. MCP server instructions
             println!(
-                "    {CYAN}ℹ{RESET} {BOLD}MCP Server{RESET}    Start with {CYAN}`traz mcp`{RESET} to connect to Cursor/Claude/OpenCode"
+                "    {CYAN}ℹ{RESET} {BOLD}MCP Server{RESET}    Start with {CYAN}`traz mcp`{RESET} to connect to Claude Code/Codex/Grok Build"
             );
             println!();
         }
@@ -1291,7 +1291,7 @@ async fn run_interactive() -> Result<()> {
         println!("  Welcome to traz! The shared memory layer for AI coding tools.\n");
         use dialoguer::{Input, Select, theme::ColorfulTheme};
         let selections = &[
-            "🔌 Setup an AI tool (Claude, Cursor, etc)",
+            "🔌 Setup an AI tool (Claude Code, Codex, etc)",
             "📝 Log my first manual event",
             "📖 Skip to interactive REPL",
             "🚪 Exit",
@@ -1306,7 +1306,9 @@ async fn run_interactive() -> Result<()> {
         match selection {
             0 => {
                 let tool: String = Input::with_theme(&ColorfulTheme::default())
-                    .with_prompt("Which tool? (claude, codex, cursor, agy, opencode)")
+                    .with_prompt(
+                        "Which tool? (claude, codex, grok, agy, opencode, copilot, kiro, warp)",
+                    )
                     .interact_text()?;
                 run_typed(Commands::Setup {
                     tool: tool.to_lowercase(),
@@ -1698,10 +1700,11 @@ fn setup_tools(env: &traz_integrations::setup::Env, tools: &[traz_integrations::
                 println!("      {DIM}{line}{RESET}");
             }
         }
-        // A tool with a hint has its own way to start traz.
-        if steps.iter().any(|s| s.outcome == Outcome::Done)
-            && steps.iter().all(|s| s.hint.is_none())
-        {
+        // One with a hint about the server has its own way to start traz.
+        let has_own_way = |s: &traz_integrations::setup::Step| {
+            s.hint.is_some() && s.what == traz_integrations::setup::SERVER_STEP
+        };
+        if steps.iter().any(|s| s.outcome == Outcome::Done) && !steps.iter().any(has_own_way) {
             restart.push(tool.name());
         }
     }

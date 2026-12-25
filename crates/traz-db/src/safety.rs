@@ -422,6 +422,9 @@ mod tests {
         for db in [&project.db, &again] {
             assert!(!db.written_since(now));
         }
+        // The clock of the file system can be some milliseconds behind: on Windows,
+        // it has steps of 16.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         project.add_event("b").await;
         assert!(again.written_since(now));
     }

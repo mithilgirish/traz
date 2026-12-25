@@ -13,8 +13,8 @@ traz (v0.1.1) is a local-first engineering memory layer and MCP server. It keeps
 
 ## Setup
 - Install: `npm install -g @traz-dev/traz`, `brew install mithilgirish/traz/traz`, or the shell/PowerShell installers from the GitHub release.
-- `traz init` in a project: creates `.traz/`, installs the git hooks, finds the installed AI tools (Claude Code, Codex, Cursor, Antigravity, OpenCode, and from v0.1.2 GitHub Copilot, Kiro and Warp) and, after one question, connects each: MCP server, project rules file, and Claude Code's recording hooks. Safe to run again. Add `--with-embeddings` for search by meaning (local model, about 90 MB).
-- `traz setup <tool>` connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode`, and from v0.1.2 `copilot` (the CLI and VS Code), `kiro` (the IDE and the CLI) or `warp`. `traz setup gemini` connects Gemini CLI for paid plans (Google retired it for consumers on June 18, 2026); `traz init` doesn't offer it.
+- `traz init` in a project: creates `.traz/`, installs the git hooks, finds the installed AI tools (Claude Code, Codex, Grok Build, which was called Cursor until November 30, 2026, Antigravity, OpenCode, and from v0.1.2 GitHub Copilot, Kiro and Warp) and, after one question, connects each: MCP server, project rules file, and Claude Code's recording hooks. Safe to run again. Add `--with-embeddings` for search by meaning (local model, about 90 MB).
+- `traz setup <tool>` connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode`, and from v0.1.2 `grok` (Grok Build, formerly Cursor: the app and the terminal; `cursor` means the same), `copilot` (the CLI and VS Code), `kiro` (the IDE and the CLI) or `warp`. `traz setup gemini` connects Gemini CLI for paid plans (Google retired it for consumers on June 18, 2026); `traz init` doesn't offer it.
 - `traz doctor` checks the database, git hooks, Claude Code recording and backups.
 
 ## Core commands
@@ -26,7 +26,7 @@ traz (v0.1.1) is a local-first engineering memory layer and MCP server. It keeps
 - `traz note` / `traz notes` (from v0.1.2): write / open internal notes, ideas and to-dos that the user and their AI tools share.
 - `traz prompts` (from v0.1.2): list, search and show the saved prompts.
 - `traz boot` (from v0.1.2): what an agent should know before it starts, in about 400 tokens. The same as the MCP tool `traz_boot`.
-- `traz agents` (from v0.1.2): what the coding agents on this computer are doing right now, live, in all projects. `traz agents list --json` is for scripts, and `traz agents off` turns it off. Claude Code, Codex, Cursor, GitHub Copilot, Kiro, Antigravity and OpenCode report through their hooks, and others such as aider through the shell (`traz setup shell`).
+- `traz agents` (from v0.1.2): what the coding agents on this computer are doing right now, live, in all projects. `traz agents list --json` is for scripts, and `traz agents off` turns it off. Claude Code, Codex, Grok Build, GitHub Copilot, Kiro, Antigravity and OpenCode report through their hooks, and others such as aider through the shell (`traz setup shell`).
 - `traz checkpoint` / `traz rollback`: mark a point / forget one tool's events since its own last checkpoint.
 - `traz rewind <id>`: delete later events on the current branch.
 - `traz backup` / `traz restore`: automatic backups are taken before anything deletes events.
@@ -42,7 +42,7 @@ traz_recent, traz_recap, traz_context, traz_search, traz_show, traz_diff, traz_s
 
 ## Docs
 - [Quickstart](https://traz.mithilgirish.dev/QUICKSTART): install and set up
-- [Shared memory](https://traz.mithilgirish.dev/SHARED_MEMORY): hand work between Claude Code, Cursor and Codex
+- [Shared memory](https://traz.mithilgirish.dev/SHARED_MEMORY): hand work between Claude Code, Codex and Grok Build
 - [User guide](https://traz.mithilgirish.dev/USER_GUIDE): every command, settings, privacy
 - [MCP integration](https://traz.mithilgirish.dev/MCP_INTEGRATION): the server, its tools, manual setup per client
 - [Agent integration](https://traz.mithilgirish.dev/AGENT_INTEGRATION): rules, checkpoints, subagents, fewer tokens

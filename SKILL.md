@@ -1,6 +1,6 @@
 ---
 name: traz
-description: Use the traz developer memory MCP server to retrieve project history, past bug fixes, architectural decisions, and session context, and to record new engineering events as work happens. Trigger this skill at the start of any coding session, whenever the user asks about prior fixes, "why was this built this way," past decisions, or recent project activity, and immediately after completing any significant feature, bug fix, refactor, or architectural decision so it gets captured in the timeline. Applies identically across Claude Code, Cursor, Codex, OpenCode, Aider, GitHub Copilot, and Gemini CLI / Antigravity.
+description: Use the traz developer memory MCP server to retrieve project history, past bug fixes, architectural decisions, and session context, and to record new engineering events as work happens. Trigger this skill at the start of any coding session, whenever the user asks about prior fixes, "why was this built this way," past decisions, or recent project activity, and immediately after completing any significant feature, bug fix, refactor, or architectural decision so it gets captured in the timeline. Applies identically across Claude Code, Codex, Grok Build (formerly Cursor), OpenCode, Aider, GitHub Copilot, and Gemini CLI / Antigravity.
 ---
 
 # Traz — Persistent Developer Memory Layer
@@ -152,7 +152,7 @@ The MCP tools above are identical across agents. Only the configuration surface 
 | Claude Code | `CLAUDE.md` | `~/.claude.json` (written by `claude mcp add`) | `traz setup claude` |
 | OpenAI Codex | `AGENTS.md` | `~/.codex/config.toml` | `traz setup codex` |
 | OpenCode | `AGENTS.md` | `~/.config/opencode/opencode.jsonc` | `traz setup opencode` |
-| Cursor | `.cursorrules` | `~/.cursor/mcp.json` | `traz setup cursor` |
+| Grok Build (formerly Cursor; app and terminal) | `AGENTS.md` | `~/.cursor/mcp.json` | `traz setup grok` |
 | GitHub Copilot (CLI and VS Code) | `AGENTS.md` | `~/.copilot/mcp-config.json` | `traz setup copilot` |
 | Kiro (IDE and CLI) | `AGENTS.md` | `~/.kiro/settings/mcp.json` | `traz setup kiro` |
 | Warp | `AGENTS.md` (or `WARP.md`) | `.warp/.mcp.json` in the project | `traz setup warp` |

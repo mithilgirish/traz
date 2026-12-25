@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::claude_settings::{Live, installed_live_hooks};
 use crate::settings_file::edit;
-use crate::setup::{Env, Outcome, Tool, opencode_dir};
+use crate::setup::{Env, Outcome, Tool, combine, opencode_dir};
 
 /// How long a tool waits for one of these hooks at most, in seconds. They need a
 /// small part of one.
@@ -55,6 +55,30 @@ fn events(tool: Tool) -> &'static [&'static str] {
     }
 }
 
+/// The same for Grok Build in a terminal. That was a program of its own before the
+/// app got its name, and has other hooks.
+///
+/// It also has `Notification`, for when it needs the user, but like Copilot it does
+/// not say when they have answered.
+const IN_TERMINAL: [&str; 7] = [
+    "SessionStart",
+    "UserPromptSubmit",
+    "PostToolUse",
+    "Stop",
+    "StopFailure",
+    "StopCancelled",
+    "SessionEnd",
+];
+
+/// The file for [`IN_TERMINAL`]. `None` if Grok Build is not there.
+///
+/// It looks into the file of the app as well. But its version of September 2026
+/// takes no hook from there, because the app wants them written in another way.
+fn place_in_terminal(env: &Env) -> Option<PathBuf> {
+    let folder = env.has_grok_in_terminal().then(|| env.grok_folder())?;
+    Some(folder.join("hooks").join("traz.json"))
+}
+
 /// The file in which `tool` looks for the hooks of every project. `None` if traz
 /// has none for it.
 fn place(env: &Env, tool: Tool) -> Option<PathBuf> {
@@ -81,7 +105,7 @@ fn place(env: &Env, tool: Tool) -> Option<PathBuf> {
 pub(crate) fn install(env: &Env, tool: Tool) -> Option<Outcome> {
     let path = place(env, tool)?;
     let bin = &env.traz_bin;
-    Some(match tool {
+    let outcome = match tool {
         // A file of its own.
         Tool::OpenCode => write(&path, &plugin(bin)),
         Tool::Copilot => write(&path, &pretty(&copilot(bin))),
@@ -107,6 +131,12 @@ pub(crate) fn install(env: &Env, tool: Tool) -> Option<Outcome> {
                 add_handlers(root, tool, bin)
             })
         }
+    };
+    Some(match place_in_terminal(env) {
+        Some(path) if tool == Tool::Cursor => {
+            combine(outcome, write(&path, &pretty(&in_terminal(bin))))
+        }
+        _ => outcome,
     })
 }
 
@@ -122,8 +152,18 @@ pub fn are_installed(env: &Env, tool: Tool) -> Option<bool> {
     if tool == Tool::OpenCode {
         return Some(text.contains("[\"hook\", \"opencode\", event]"));
     }
-    let calls = |event: &&str| text.contains(&format!(" hook {} {event}", tool.id()));
-    Some(events(tool).iter().all(calls))
+    let has = |text: &str, events: &[&str]| {
+        let call = |event: &&str| text.contains(&format!(" hook {} {event}", tool.id()));
+        events.iter().all(call)
+    };
+    let in_terminal = match place_in_terminal(env) {
+        Some(path) if tool == Tool::Cursor => {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            has(&text, &IN_TERMINAL)
+        }
+        _ => true,
+    };
+    Some(has(&text, events(tool)) && in_terminal)
 }
 
 /// Write `text` to a file that belongs to traz.
@@ -150,7 +190,7 @@ enum Runner {
 }
 
 impl Runner {
-    /// What runs the hooks of Codex and Cursor.
+    /// What runs the hooks of Codex and Grok Build.
     const USUAL: Runner = if cfg!(windows) {
         Runner::PowerShell
     } else {
@@ -183,7 +223,7 @@ fn command(bin: &Path, runner: Runner, tool: Tool, event: &str) -> String {
     format!("{program} hook {} {event}", tool.id())
 }
 
-/// Add traz's handlers to the hooks of Codex or Cursor in `root`. One that is
+/// Add traz's handlers to the hooks of Codex or Grok Build in `root`. One that is
 /// there already is replaced where it is: Codex knows the hooks that the user
 /// trusts by their place.
 fn add_handlers(root: &mut Map<String, Value>, tool: Tool, bin: &Path) -> Result<(), String> {
@@ -222,7 +262,7 @@ fn own_handler(entry: &mut Value, tool: Tool) -> Option<&mut Value> {
     group.iter_mut().find(|handler| is_own(handler))
 }
 
-/// How Codex or Cursor calls traz.
+/// How Codex or the app of Grok Build calls traz.
 fn handler(bin: &Path, tool: Tool, event: &str) -> Value {
     let command = command(bin, Runner::USUAL, tool, event);
     if tool == Tool::Cursor {
@@ -234,6 +274,33 @@ fn handler(bin: &Path, tool: Tool, event: &str) -> Value {
     } else {
         json!({ "type": "command", "command": command, "timeout": TIMEOUT, "async": true })
     }
+}
+
+/// The hooks of Grok Build in a terminal.
+fn in_terminal(bin: &Path) -> Value {
+    let hooks = IN_TERMINAL.iter().map(|event| {
+        let command = command_in_any_shell(bin, Tool::Cursor, event);
+        let ours = json!({ "type": "command", "command": command, "timeout": TIMEOUT });
+        let mut group = json!({ "hooks": [ours] });
+        if *event == "PostToolUse" {
+            // It waits for the hook, so only for the tools that change a file. It
+            // knows its own by these names, too.
+            group["matcher"] = json!("Write|Edit");
+        }
+        (event.to_string(), json!([group]))
+    });
+    json!({ "hooks": Map::from_iter(hooks) })
+}
+
+/// The [`command`] for a tool that takes Git Bash or PowerShell on Windows, whichever
+/// it finds.
+fn command_in_any_shell(bin: &Path, tool: Tool, event: &str) -> String {
+    let command = command(bin, Runner::USUAL, tool, event);
+    // They have no way in common to write a path with a space in it.
+    if cfg!(windows) && command.starts_with('&') {
+        return format!("powershell -NoProfile -Command \"{command}\"");
+    }
+    command
 }
 
 fn copilot(bin: &Path) -> Value {

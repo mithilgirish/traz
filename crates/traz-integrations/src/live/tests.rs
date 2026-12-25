@@ -727,11 +727,156 @@ fn a_subagent_of_antigravity_is_a_part_of_its_chat() {
     assert_eq!(reports[0].transcript, None, "the chat has its own");
 }
 
+/// The input of a hook as Grok Build sends it in a terminal: the names that Claude
+/// Code has are added to some of its own.
+fn grok(more: Value) -> Value {
+    let mut input = json!({
+        "sessionId": "g1",
+        "session_id": "g1",
+        "workspaceRoot": "/home/me/work",
+        "timestamp": "2026-12-24T05:00:00Z",
+        "transcriptPath": "/home/me/.grok/sessions/g1.jsonl",
+        "transcript_path": "/home/me/.grok/sessions/g1.jsonl",
+        "promptId": "t1",
+    });
+    let more = more.as_object().unwrap().clone();
+    input.as_object_mut().unwrap().extend(more);
+    input
+}
+
+#[test]
+fn grok_build_says_in_a_terminal_what_it_is_doing() {
+    let project = Project::new();
+    let file = project.dir().join("src/cart.rs");
+    let edit = json!({ "tool_name": "search_replace", "tool_input": { "file_path": file } });
+    let task = |kind: &str| json!({ "id": "b1", "type": kind, "status": "running" });
+    let stop = |more: Value| {
+        let mut input = json!({ "reason": "end_turn", "backgroundTasks": [] });
+        let more = more.as_object().unwrap().clone();
+        input.as_object_mut().unwrap().extend(more);
+        input
+    };
+    let ran = |n: usize| {
+        let tasks = vec![task("shell"); n];
+        stop(json!({ "backgroundTasks": tasks }))
+    };
+    for (event, more, news) in [
+        (
+            "SessionStart",
+            json!({ "source": "startup" }),
+            Some(LiveNews::Opened),
+        ),
+        (
+            "UserPromptSubmit",
+            json!({ "prompt": "Fix the cart" }),
+            Some(asked("Fix the cart")),
+        ),
+        (
+            "PostToolUse",
+            edit.clone(),
+            Some(LiveNews::Edited {
+                file: "src/cart.rs".into(),
+            }),
+        ),
+        ("Stop", stop(json!({})), Some(done())),
+        (
+            "Stop",
+            ran(1),
+            Some(LiveNews::Finished {
+                note: Some("1 task still runs in the background".into()),
+            }),
+        ),
+        (
+            "Stop",
+            stop(json!({ "backgroundTasks": [task("subagent")] })),
+            Some(LiveNews::LeftToOthers {
+                who: "1 subagent still works".into(),
+            }),
+        ),
+        // When the chat is closed.
+        ("Stop", stop(json!({ "reason": "session_end" })), None),
+        (
+            "StopFailure",
+            json!({ "error": "rate_limit", "errorDetails": "Try again at 5" }),
+            Some(failed("Try again at 5")),
+        ),
+        (
+            "StopFailure",
+            json!({ "error": "server_error" }),
+            Some(failed("server_error")),
+        ),
+        (
+            "StopCancelled",
+            json!({ "reason": "user_interrupt", "cancelledBy": "user" }),
+            Some(LiveNews::Stopped),
+        ),
+        (
+            "StopCancelled",
+            json!({ "reason": "permission_rejected", "cancelledBy": "user" }),
+            Some(LiveNews::Stopped),
+        ),
+        (
+            "StopCancelled",
+            json!({ "reason": "max_turns", "cancelledBy": "runtime" }),
+            Some(failed(LIMIT)),
+        ),
+        (
+            "StopCancelled",
+            json!({ "reason": "no_progress", "cancelledBy": "runtime" }),
+            Some(failed("it made no progress")),
+        ),
+        ("SessionEnd", json!({ "reason": "quit" }), Some(closed())),
+        // For these it runs the hooks of the app and of Claude Code.
+        ("afterFileEdit", edit.clone(), None),
+        (
+            "Notification",
+            json!({ "message": "It needs your permission" }),
+            None,
+        ),
+    ] {
+        let reports = project.reports("cursor", event, grok(more.clone()));
+        let heard: Vec<_> = reports.iter().map(|report| report.news.clone()).collect();
+        assert_eq!(heard, Vec::from_iter(news), "{event} {more}");
+        for report in reports {
+            let of = (&*report.agent, &*report.session, report.turn.as_deref());
+            assert_eq!(of, ("cursor", "g1", Some("t1")), "{event}");
+        }
+
+        // A subagent has a chat of its own.
+        let mut more = more;
+        more["subagentType"] = json!("explore");
+        assert_eq!(project.reports("cursor", event, grok(more)), [], "{event}");
+    }
+
+    // The hooks of Claude Code tell the same.
+    for (event, more, news) in [
+        (
+            "session-init",
+            json!({ "prompt": "Fix it" }),
+            asked("Fix it"),
+        ),
+        (
+            "file-edit",
+            edit,
+            LiveNews::Edited {
+                file: "src/cart.rs".into(),
+            },
+        ),
+        ("summarize", stop(json!({})), done()),
+    ] {
+        let reports = project.reports("claude", event, grok(more));
+        assert_eq!((reports.len(), &*reports[0].agent), (1, "cursor"));
+        assert_eq!(reports[0].news, news);
+    }
+}
+
 #[test]
 fn a_hook_gets_the_answer_that_its_tool_wants() {
     for (platform, event, answer_) in [
         ("cursor", "beforeSubmitPrompt", r#"{"continue":true}"#),
         ("cursor", "stop", "{}"),
+        ("cursor", "Stop", "{}"),
+        ("cursor", "UserPromptSubmit", "{}"),
         ("agy", "Stop", r#"{"decision":"stop"}"#),
         ("agy", "PreInvocation", "{}"),
         ("agy", "PostToolUse", "{}"),
@@ -748,12 +893,18 @@ fn a_hook_gets_the_answer_that_its_tool_wants() {
 }
 
 #[test]
-fn cursor_and_copilot_also_run_the_hooks_of_claude_code() {
+fn grok_build_and_copilot_also_run_the_hooks_of_claude_code() {
     let project = Project::new();
+    let time = "2026-12-24T05:00:00Z";
     for (more, agent) in [
         (json!({}), "claude"),
         (json!({ "cursor_version": "3.9.1" }), "cursor"),
-        (json!({ "timestamp": "2026-12-24T05:00:00Z" }), "copilot"),
+        // In a terminal, it says the time as well.
+        (
+            json!({ "timestamp": time, "workspaceRoot": "/work" }),
+            "cursor",
+        ),
+        (json!({ "timestamp": time }), "copilot"),
     ] {
         let reports = project.reports("claude", "context", claude("SessionStart", more));
         assert_eq!(reports[0].agent, agent);

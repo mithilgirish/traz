@@ -265,7 +265,11 @@ fn heard(platform: &str, event: &str, input: &Value, around: &Around) -> Option<
         text(input, &["transcriptPath"]).filter(|_| !is_in_subagent(input))
     });
     let reports = news.map(|news| LiveReport {
-        turn: text(input, &["turn_id", "generation_id", "prompt_id"]).map(str::to_owned),
+        turn: text(
+            input,
+            &["turn_id", "generation_id", "prompt_id", "promptId"],
+        )
+        .map(str::to_owned),
         process: process.cloned().map(LiveProcess::from),
         transcript: transcript.map(str::to_owned),
         run: around.run.clone(),
@@ -413,17 +417,36 @@ fn agent_process(ancestors: &[Process]) -> Option<&Process> {
         .filter(|process| !is_orphanage(process))
 }
 
-/// Whose hook it is. Cursor and Copilot also run the hooks of Claude Code, so
-/// there the name in the command is not enough.
+/// Whether a hook is from Grok Build in a terminal. It has other hooks than the app,
+/// and is the only one that sends the root of its workspace by this name.
+pub(crate) fn is_grok_in_terminal(input: &Value) -> bool {
+    !input["workspaceRoot"].is_null()
+}
+
+/// Which tool has run a hook of Claude Code with `input`: Grok Build and Copilot do
+/// that as well.
+pub(crate) fn runs_hook_of_claude(input: &Value) -> Tool {
+    if is_grok_in_terminal(input) || !input["cursor_version"].is_null() {
+        return Tool::Cursor;
+    }
+    // Claude Code does not send the time.
+    match input["timestamp"].is_null() {
+        true => Tool::ClaudeCode,
+        false => Tool::Copilot,
+    }
+}
+
+/// Whose hook it is. In a hook of Claude Code, the name in the command is not
+/// enough.
 fn agent_of(platform: &str, input: &Value, process: Option<&Process>) -> String {
     let tool = Tool::from_id(platform);
     let tool = match tool {
-        Some(Tool::ClaudeCode) if !input["cursor_version"].is_null() => Some(Tool::Cursor),
-        // Claude Code does not send the time.
-        Some(Tool::ClaudeCode) if !input["timestamp"].is_null() => Some(Tool::Copilot),
-        Some(Tool::ClaudeCode) if process.is_some_and(|process| process.name == "copilot") => {
-            Some(Tool::Copilot)
-        }
+        Some(Tool::ClaudeCode) => Some(match runs_hook_of_claude(input) {
+            Tool::ClaudeCode if process.is_some_and(|process| process.name == "copilot") => {
+                Tool::Copilot
+            }
+            tool => tool,
+        }),
         tool => tool,
     };
     match tool {
@@ -439,7 +462,7 @@ fn folder_in(input: &Value, dir: &Path) -> Option<PathBuf> {
     }
     for roots in ["workspace_roots", "workspacePaths"] {
         if let Some(roots) = input[roots].as_array() {
-            // Cursor has no folder open if it is empty, and runs its hooks in its
+            // Grok Build has no folder open if it is empty, and runs its hooks in its
             // own. On Windows it writes "/c:/work".
             let root = roots.first()?.as_str()?;
             let drive = root.strip_prefix('/').filter(|root| {
@@ -461,7 +484,23 @@ fn is_in_subagent(input: &Value) -> bool {
 /// The news in what a hook was called with. `prompt` is where Kiro puts the
 /// prompt.
 fn news_in(event: &str, input: &Value, prompt: Option<&str>) -> Vec<LiveNews> {
+    // In a terminal, a subagent of Grok Build has a chat of its own, and does not
+    // say to which one it belongs.
+    if text(input, &["subagentType"]).is_some() {
+        return vec![];
+    }
+    let in_terminal = is_grok_in_terminal(input);
     let news = match event.to_ascii_lowercase().as_str() {
+        // There it also runs the hooks of the app and of Claude Code. It takes the
+        // first of these for one after every tool, and after a question it does not
+        // say when the user has answered.
+        "afterfileedit" | "notification" if in_terminal => return vec![],
+        // It runs this one, too, when the chat is closed.
+        "stop" | "summarize"
+            if in_terminal && text(input, &["reason"]).is_some_and(|why| why != "end_turn") =>
+        {
+            return vec![];
+        }
         // A long chat that is shortened goes on.
         "context" | "sessionstart" if text(input, &["source"]) == Some("compact") => return vec![],
         "context" | "sessionstart" => LiveNews::Opened,
@@ -483,6 +522,13 @@ fn news_in(event: &str, input: &Value, prompt: Option<&str>) -> Vec<LiveNews> {
                 file: file.to_owned(),
             }));
         }
+        // Here it is only for the tools that change a file.
+        "posttooluse" if in_terminal => {
+            let file = text(&input["tool_input"], &["file_path"]);
+            return Vec::from_iter(file.map(|file| LiveNews::Edited {
+                file: file.to_owned(),
+            }));
+        }
         // Antigravity says it after every tool.
         "posttooluse" => {
             let call = &input["toolCall"];
@@ -499,6 +545,15 @@ fn news_in(event: &str, input: &Value, prompt: Option<&str>) -> Vec<LiveNews> {
         "stopfailure" => LiveNews::Failed {
             why: reason_in(input),
         },
+        "stopcancelled" => match text(input, &["reason"]) {
+            Some("max_turns") => LiveNews::Failed {
+                why: Some(LIMIT.to_owned()),
+            },
+            Some("no_progress") => LiveNews::Failed {
+                why: Some("it made no progress".to_owned()),
+            },
+            _ => LiveNews::Stopped,
+        },
         // Copilot tries again by itself after the others.
         "erroroccurred" if input["recoverable"] != Value::Bool(false) => return vec![],
         "erroroccurred" => LiveNews::Failed {
@@ -507,7 +562,7 @@ fn news_in(event: &str, input: &Value, prompt: Option<&str>) -> Vec<LiveNews> {
         "interrupt" => LiveNews::Stopped,
         "sessionend" => {
             let closed = LiveNews::Closed { exit_code: None };
-            // Without a person in front of it, Cursor and Copilot have no other
+            // Without a person in front of it, Grok Build and Copilot have no other
             // hook for the end of the task.
             return match text(input, &["reason"]) {
                 Some("completed" | "complete") => vec![end_in(&Value::Null), closed],
@@ -573,6 +628,9 @@ fn question_in(input: &Value) -> Option<LiveNews> {
     })
 }
 
+/// Why a task failed that was not done when a limit was reached.
+const LIMIT: &str = "it reached a limit before the task was done";
+
 /// How a task ended, by the hook that runs whenever the agent stops.
 fn end_in(input: &Value) -> LiveNews {
     match text(input, &["status", "terminationReason"]) {
@@ -581,7 +639,7 @@ fn end_in(input: &Value) -> LiveNews {
             why: reason_in(input),
         },
         Some(limit) if limit.starts_with("MAX_") => LiveNews::Failed {
-            why: Some("it reached a limit before the task was done".to_owned()),
+            why: Some(LIMIT.to_owned()),
         },
         _ => {
             let is_running = |task: &&Value| {
@@ -589,9 +647,10 @@ fn end_in(input: &Value) -> LiveNews {
                 status.is_none_or(|status| matches!(status, "running" | "pending"))
             };
             let is_subagent = |task: &&Value| text(task, &["type"]) == Some("subagent");
-            let tasks = input["background_tasks"].as_array().into_iter().flatten();
+            let tasks = ["background_tasks", "backgroundTasks"].map(|name| input[name].as_array());
+            let tasks = tasks.into_iter().flatten().flatten();
             let tasks: Vec<_> = tasks.filter(is_running).collect();
-            // Claude Code goes on by itself as soon as they are done.
+            // The agent goes on by itself as soon as they are done.
             match tasks.iter().copied().filter(is_subagent).count() {
                 0 => {}
                 1 => {
@@ -621,7 +680,7 @@ fn reason_in(input: &Value) -> Option<String> {
     let error = &input["error"];
     let why = text(error, &["message"])
         .or_else(|| text(input, &["error_message", "last_assistant_message"]))
-        .or_else(|| text(input, &["error_details", "error"]))?;
+        .or_else(|| text(input, &["error_details", "errorDetails", "error"]))?;
     // Codex passes on what the server answered.
     let answer: Option<Value> = serde_json::from_str(why).ok();
     let inner = answer.as_ref().and_then(|answer| {

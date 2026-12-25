@@ -1,6 +1,6 @@
 use super::*;
 use crate::claude_settings::install_claude_hooks;
-use crate::setup::setup;
+use crate::setup::{setup, write_script};
 use std::fs;
 use std::process::{Command, Stdio};
 
@@ -168,6 +168,45 @@ fn the_hooks_of_others_stay_where_they_are() {
 }
 
 #[test]
+fn grok_build_has_other_hooks_in_the_terminal() {
+    let home = Home::new();
+    let env = home.env("/opt/traz");
+    assert_eq!(place_in_terminal(&env), None);
+    assert_eq!(install(&env, Tool::Cursor), Some(Outcome::Done));
+    assert_eq!(are_installed(&env, Tool::Cursor), Some(true));
+    assert!(!env.home.join(".grok").exists());
+
+    // It was installed after the app was set up.
+    fs::create_dir_all(env.home.join(".grok")).unwrap();
+    assert_eq!(are_installed(&env, Tool::Cursor), Some(false));
+    assert_eq!(install(&env, Tool::Cursor), Some(Outcome::Done));
+    assert_eq!(are_installed(&env, Tool::Cursor), Some(true));
+    assert_eq!(install(&env, Tool::Cursor), Some(Outcome::Unchanged));
+
+    let path = env.home.join(".grok/hooks/traz.json");
+    let file: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let hooks = file["hooks"].as_object().unwrap();
+    assert_eq!(hooks.len(), IN_TERMINAL.len());
+    let ours = |event: &str| json!([{ "type": "command", "command": format!("/opt/traz hook cursor {event}"), "timeout": 10 }]);
+    for (event, groups) in hooks {
+        let mut group = json!({ "hooks": ours(event) });
+        if event == "PostToolUse" {
+            group["matcher"] = json!("Write|Edit");
+        }
+        assert_eq!(groups, &json!([group]), "{event}");
+    }
+
+    // One that cannot be changed does not stop the other.
+    let app = home.write(Tool::Cursor, "{ broken");
+    let moved = home.env("/new/traz");
+    let outcome = install(&moved, Tool::Cursor);
+    assert!(matches!(outcome, Some(Outcome::Manual(_))), "{outcome:?}");
+    assert_eq!(fs::read_to_string(app).unwrap(), "{ broken");
+    let text = fs::read_to_string(env.home.join(".grok/hooks/traz.json")).unwrap();
+    assert!(text.contains("/new/traz hook cursor Stop\""), "{text}");
+}
+
+#[test]
 fn copilot_has_a_file_of_its_own() {
     let home = Home::new();
     let (_, file) = home.install(Tool::Copilot);
@@ -272,12 +311,7 @@ fn fake_traz(dir: &Path) -> PathBuf {
     }
     let program = dir.join("traz");
     let script = "#!/bin/sh\ncalls=\"$(dirname \"$0\")/calls.txt\"\necho \"$@\" >>\"$calls\"\ncat >>\"$calls\"\necho >>\"$calls\"\n";
-    fs::write(&program, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_script(&program, script);
     program
 }
 
@@ -306,10 +340,21 @@ fn every_shell_finds_traz_in_any_folder() {
     for folder in ["plain", "it's my folder"] {
         let dir = home.0.path().join(folder);
         let traz = fake_traz(&dir);
+        let mut cases = Vec::new();
         for (shell, args, kind) in shells {
             let command = command(&traz, *kind, Tool::Codex, "Stop");
+            cases.push((*shell, *args, command));
+        }
+        let command = command_in_any_shell(&traz, Tool::Codex, "Stop");
+        cases.push((shells[0].0, shells[0].1, command.clone()));
+        // Without its path, this can be the one of WSL.
+        let git_bash = "C:/Program Files/Git/bin/bash.exe";
+        if Path::new(git_bash).is_file() {
+            cases.push((git_bash, &["-c"][..], command));
+        }
+        for (shell, args, command) in cases {
             let mut child = Command::new(shell)
-                .args(*args)
+                .args(args)
                 .arg(&command)
                 .stdin(Stdio::piped())
                 .spawn()

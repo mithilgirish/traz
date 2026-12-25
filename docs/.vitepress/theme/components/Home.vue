@@ -57,7 +57,7 @@ async function copy(text, key) {
 const tools = [
   { name: 'Claude Code', link: '/AGENT_INTEGRATION#claude-code' },
   { name: 'Codex', link: '/AGENT_INTEGRATION#openai-codex-cli' },
-  { name: 'Cursor', link: '/AGENT_INTEGRATION#cursor' },
+  { name: 'Grok Build (formerly Cursor)', link: '/AGENT_INTEGRATION#cursor' },
   { name: 'Antigravity', link: '/AGENT_INTEGRATION#antigravity' },
   { name: 'OpenCode', link: '/AGENT_INTEGRATION#opencode' },
   { name: 'GitHub Copilot', link: '/AGENT_INTEGRATION#github-copilot' },
@@ -96,7 +96,7 @@ const tools = [
       </div>
 
       <!-- The handoff: three tools feed one memory; a fourth picks it up. -->
-      <figure class="stage" aria-label="Work from Claude Code, git and Cursor flows into traz, and Codex picks it up in a new session">
+      <figure class="stage" aria-label="Work from Claude Code, git and Grok Build flows into traz, and Codex picks it up in a new session">
         <div class="stage-grid">
           <ol class="lanes">
             <li class="card lane" style="--i: 0">
@@ -125,7 +125,7 @@ const tools = [
             </li>
             <li class="card lane" style="--i: 2">
               <div class="card-head">
-                <span class="tool">Cursor</span>
+                <span class="tool">Grok Build</span>
                 <time>11:05</time>
               </div>
               <p class="card-title">Keep sessions in SQLite, not Redis</p>
@@ -210,13 +210,13 @@ const tools = [
   <span class="ok">✓</span> Git hooks installed in .git/hooks: commits, merges and pulls
     (including PRs merged on GitHub), branch switches and pushes are recorded.
 
-  Connect traz to Claude Code, Codex, Cursor? [Y/n] y
+  Connect traz to Claude Code, Codex, OpenCode? [Y/n] y
 
   <span class="ok">✓</span> Claude Code  MCP server added, work recording hooks added, CLAUDE.md added
   <span class="ok">✓</span> Codex        MCP server added, AGENTS.md added
-  <span class="ok">✓</span> Cursor       MCP server added, .cursorrules added
+  <span class="ok">✓</span> OpenCode     MCP server added, AGENTS.md up to date
 
-    Restart Claude Code, Codex, Cursor so they load traz.
+    Restart Claude Code, Codex, OpenCode so they load traz.
     Check everything any time with traz doctor.</code></pre>
       </div>
     </section>
@@ -277,7 +277,7 @@ const tools = [
         </ul>
         <p class="section-lede">And any other tool that supports MCP.</p>
         <p class="next">
-          <a class="link" href="/SHARED_MEMORY">How to share memory between Claude Code, Cursor and Codex</a>
+          <a class="link" href="/SHARED_MEMORY">How to share memory between Claude Code, Codex and Grok Build</a>
         </p>
       </div>
     </section>

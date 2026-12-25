@@ -51,17 +51,17 @@ This one command:
 
 1. Creates a `.traz/` folder for the project's timeline and adds it to `.gitignore`.
 2. Installs git hooks that record every commit (with its files and diff), the commits a merging `git pull` brings in (so PRs merged on GitHub are recorded), branch switches and pushes. Hooks you already have keep working.
-3. Finds your AI coding tools (Claude Code, Codex, Cursor, Antigravity, OpenCode, and from v0.1.2 GitHub Copilot, Kiro and Warp), asks once, and connects each one: the MCP server, the rules file its agent reads, and for Claude Code the hooks that record every turn that edits files. From v0.1.2 it also adds hooks with which they tell traz [what they are doing](./USER_GUIDE.md#coding-agents).
+3. Finds your AI coding tools (Claude Code, Codex, Grok Build, which was called Cursor, Antigravity, OpenCode, and from v0.1.2 GitHub Copilot, Kiro and Warp), asks once, and connects each one: the MCP server, the rules file its agent reads, and for Claude Code the hooks that record every turn that edits files. From v0.1.2 it also adds hooks with which they tell traz [what they are doing](./USER_GUIDE.md#coding-agents).
 
 ```
   ✓ Claude Code  MCP server added, work recording hooks added, CLAUDE.md added
   ✓ Codex        MCP server added, AGENTS.md added
-  ✓ Cursor       MCP server added, .cursorrules added
+  ✓ OpenCode     MCP server added, AGENTS.md up to date
 
-    Restart Claude Code, Codex, Cursor so they load traz. Check everything any time with traz doctor.
+    Restart Claude Code, Codex, OpenCode so they load traz. Check everything any time with traz doctor.
 ```
 
-Running `traz init` again is safe: it repairs what's missing and changes nothing else. To connect one tool later, run `traz setup <tool>` (`claude`, `codex`, `agy`, `cursor` or `opencode`; from v0.1.2 also `copilot`, `kiro` or `warp`; or `gemini` for Gemini CLI on a paid plan).
+Running `traz init` again is safe: it repairs what's missing and changes nothing else. To connect one tool later, run `traz setup <tool>` (`claude`, `codex`, `agy`, `cursor` or `opencode`; from v0.1.2 also `grok`, the new name of Cursor, `copilot`, `kiro` or `warp`; or `gemini` for Gemini CLI on a paid plan).
 
 To also search by meaning, not just words, add `--with-embeddings`. It downloads a local model (about 90 MB) once.
 

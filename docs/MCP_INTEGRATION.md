@@ -10,7 +10,11 @@ traz mcp
 
 Your AI tool starts this itself once it's configured; you don't run it by hand. It talks over stdin and stdout and uses the project's `.traz/traz.db` when the tool starts it in your project folder.
 
-When a tool connects, traz sends it short instructions: read the latest events at the start of a session (from v0.1.2, call `traz_boot`), log decisions and fixes with `traz_add`, and save a checkpoint when the chat gets long. Tools that support server instructions follow them without extra setup. `traz init` also adds the same rules to each tool's rules file (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `GEMINI.md`).
+When a tool connects, traz sends it short instructions: read the latest events at the start of a session (from v0.1.2, call `traz_boot`), log decisions and fixes with `traz_add`, and save a checkpoint when the chat gets long. Tools that support server instructions follow them without extra setup. `traz init` also adds the same rules to each tool's rules file (`CLAUDE.md`, `AGENTS.md` or `GEMINI.md`, and up to v0.1.1 `.cursorrules`).
+
+### Protocol versions
+
+traz v0.1.1 speaks version 2024-11-05 of MCP. From v0.1.2 it also speaks 2025-03-26, 2025-06-18 and 2025-11-25, and uses the one that your tool asks for. If traz doesn't know that one, it offers the latest of these. The versions from 2026-07-28 on work in another way, and tools that support them can still talk to servers like this one.
 
 ## Tools
 
@@ -35,7 +39,17 @@ When a tool connects, traz sends it short instructions: read the latest events a
 
 Three more are off by default because they may change: `traz_timeline`, `traz_delete` and `traz_compress`. Set `TRAZ_EXPERIMENTAL=1` in the server's environment to turn them on.
 
-From v0.1.2, the tools that only read are marked as such (`readOnlyHint`). Codex asks you before it calls any other tool, and `codex exec`, which can't ask, doesn't call it.
+From v0.1.2, each tool says what a call can do (its `annotations`), so that your AI tool only has to ask you where it matters:
+
+| Tools | Marked as |
+|---|---|
+| Those that only read | `readOnlyHint: true` |
+| `traz_add` and `traz_checkpoint`, which add something and never change what is there | `destructiveHint: false` |
+| `traz_save_note`, `traz_rollback`, `traz_rollup`, `traz_delete` and `traz_compress`, which can replace or delete something | `destructiveHint: true` |
+
+None of them reaches anything but traz's own memory (`openWorldHint: false`). Codex, for example, asks you only before it calls one of the last group, and `codex exec`, which can't ask, doesn't call these.
+
+Claude Code hides the tools of most servers until it looks for one. From v0.1.2, `traz_boot` is there from the start, because a chat begins with it.
 
 ### The start of a chat
 
@@ -189,7 +203,7 @@ At work in this project. The tasks of the others are not yours:
 - (you) Claude Code: running for 2m, "Fix the login form on mobile", branch feat/cart, PID 19404
 
 Done in the last 24 hours:
-- Cursor: stale, last seen 3h ago, "Move the prices to a table" (its program ended before the task was done), branch feat/cart, changed src/prices.rs
+- Grok Build: stale, last seen 3h ago, "Move the prices to a table" (its program ended before the task was done), branch feat/cart, changed src/prices.rs
 
 At work in other projects: 1.
 ```
@@ -212,11 +226,11 @@ A client name is attribution, not authentication. It identifies which client wro
 `traz mcp` serves one client per process and works out that client's name once per connection. The first of these that is set wins:
 
 1. `TRAZ_CLIENT_NAME` in the server's environment.
-2. `clientInfo.name` from the MCP `initialize` request (for example `claude-code` or `cursor-vscode`).
+2. `clientInfo.name` from the MCP `initialize` request (for example `claude-code` or `codex-mcp-client`).
 3. For `traz_add` only, the call's `tool` argument.
 4. `unknown`.
 
-Names are normalized to a lowercase slug of at most 64 characters: `Cursor VSCode` becomes `cursor-vscode`.
+Names are normalized to a lowercase slug of at most 64 characters: `Claude Code` becomes `claude-code`.
 
 Pin the name with `TRAZ_CLIENT_NAME`, for example behind an MCP proxy or to match the platform name you use with `traz hook`:
 
@@ -392,9 +406,11 @@ agy mcp add traz -- traz mcp
 
 This writes `~/.gemini/config/mcp_config.json`, the global file the `agy` CLI and the Antigravity app read. Check it with `agy mcp list`. agy starts the server in the project folder, so each project uses its own `.traz/traz.db`.
 
-### Cursor
+<a id="cursor"></a>
 
-Add to `~/.cursor/mcp.json`, or to `.cursor/mcp.json` in your project:
+### Grok Build (formerly Cursor)
+
+Add to `~/.cursor/mcp.json`, or to `.cursor/mcp.json` in your project. The app and `grok` in the terminal read both:
 
 ```json
 {

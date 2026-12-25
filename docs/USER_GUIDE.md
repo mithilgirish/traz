@@ -317,7 +317,7 @@ The shared memory for work outside of projects has no safety copies, and neither
 | `traz rollback` | Forget one tool's events since its own last checkpoint (see [Rollbacks](./MCP_INTEGRATION.md#rollbacks)) |
 | `traz rollup` | Fold a subagent's events into one summary (see [Rollups](./MCP_INTEGRATION.md#rollups)) |
 | `traz doctor` | Checks the database, embedding model, git hooks, Claude Code recording and backups, and says what to fix. From v0.1.2 it also looks for stored secrets, and says which coding agents tell traz what they do |
-| `traz setup <tool>` | Connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode`, and from v0.1.2 `copilot`, `kiro` or `warp` (and `gemini` for Gemini CLI on a paid plan) |
+| `traz setup <tool>` | Connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode`, and from v0.1.2 `grok` (the new name of Cursor), `copilot`, `kiro` or `warp` (and `gemini` for Gemini CLI on a paid plan) |
 | `traz setup shell` | From v0.1.2: shows the line with which your shell tells traz about [agents without hooks](#agents-without-hooks) |
 | `traz hook` | Run by the hooks of Claude Code, and from v0.1.2 of other coding agents; you don't run it yourself |
 | `traz mcp` | The MCP server your AI tools start |
@@ -520,7 +520,7 @@ traz prompts delete p12 p13         # for good, after asking; --all deletes all 
 - Secrets are replaced with `[REDACTED]` in prompts and replies as well (see [Privacy and security](#privacy-and-security)).
 - Deleting a prompt doesn't delete the event of its turn, which can hold the prompt and the reply, too. `traz prompts delete` names these events, and `traz delete <id>` deletes one.
 - Backups and safety copies hold the prompts, too. Deleting a prompt doesn't remove it from copies taken before, and restoring one of those brings it back.
-- Only Claude Code tells traz about prompts so far.
+- So far, only the hooks of Claude Code tell traz about prompts. GitHub Copilot and Grok Build in the terminal can run them, too, in a project where you connected Claude Code. Their prompts are then saved under their own names.
 
 ---
 
@@ -545,7 +545,7 @@ If you set up traz with an older version, run `traz init` once more. **Codex** r
 ▍  waits for you · shop · feat/cart
  ● Claude Code  Fix the login form    2m    Add a discount code
    running · shop · feat/cart
- ✓ Cursor  Write the release post     1h    Project  ~/work/shop
+ ✓ Grok Build  Write the release post 1h    Project  ~/work/shop
    completed after 12m · blog · main        Branch   feat/cart
                                             Process  PID 18220
 ```
@@ -590,7 +590,7 @@ traz agents clear        # remove the completed, failed, stopped and stale ones
 | Claude Code | yes | yes | yes | yes | yes |
 | Codex | yes | yes | yes | yes | |
 | OpenCode | yes | yes | yes | yes | yes |
-| Cursor | yes | | yes | yes | yes |
+| Grok Build, formerly Cursor (app and terminal) | yes | | yes | yes | yes |
 | Antigravity | yes | yes | yes | yes | yes |
 | GitHub Copilot | yes | | yes | | |
 | Kiro (not on Windows) | yes | | | | |
@@ -624,7 +624,7 @@ They only see the tasks in the same project, and of the others how many there ar
 - **Only in your traz projects:** in a folder without a traz memory, the page shows that an agent works there, but not on what.
 - **For a week:** traz forgets a closed chat after 7 days, and keeps 200 of them at most. They are in `live.db` in the [folder of the shared database](#where-your-timeline-lives), and not part of the timeline, its backups or its safety copies.
 - **To turn it off,** run `traz agents off`. That forgets everything, and the hooks in your tools do nothing from then on. `traz agents on` turns it on again. For a single project, write `live_agents = false` in its `.traz/config.toml`.
-- **To remove the hooks as well,** delete the entries with `traz hook` in them. They are in `.claude/settings.local.json` in the project (Claude Code; the ones there also record your work), `~/.codex/hooks.json`, `~/.cursor/hooks.json` and `~/.gemini/config/hooks.json` (Antigravity). These files hold nothing else: `~/.copilot/hooks/traz.json`, `~/.kiro/hooks/traz.json` and `~/.config/opencode/plugins/traz.js`.
+- **To remove the hooks as well,** delete the entries with `traz hook` in them. They are in `.claude/settings.local.json` in the project (Claude Code; the ones there also record your work), `~/.codex/hooks.json`, `~/.cursor/hooks.json` (the app of Grok Build) and `~/.gemini/config/hooks.json` (Antigravity). These files hold nothing else: `~/.grok/hooks/traz.json` (Grok Build in the terminal), `~/.copilot/hooks/traz.json`, `~/.kiro/hooks/traz.json` and `~/.config/opencode/plugins/traz.js`.
 
 ---
 

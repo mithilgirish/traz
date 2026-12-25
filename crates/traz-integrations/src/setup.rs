@@ -22,6 +22,8 @@ use traz_core::TrazConfig;
 pub enum Tool {
     ClaudeCode,
     Codex,
+    /// Grok Build, which was called Cursor until November 30, 2026: the app, and
+    /// the terminal tool `grok`, which reads the app's MCP servers.
     Cursor,
     Antigravity,
     GeminiCli,
@@ -54,7 +56,7 @@ impl Tool {
         match self {
             Tool::ClaudeCode => "Claude Code",
             Tool::Codex => "Codex",
-            Tool::Cursor => "Cursor",
+            Tool::Cursor => "Grok Build",
             Tool::Antigravity => "Antigravity",
             Tool::GeminiCli => "Gemini CLI",
             Tool::OpenCode => "OpenCode",
@@ -64,7 +66,24 @@ impl Tool {
         }
     }
 
-    /// The name used on the command line (`traz setup <id>`, `--tools`).
+    /// The tool's name for somebody who may only know the one it had before.
+    pub fn full_name(self) -> &'static str {
+        match self {
+            Tool::Cursor => "Grok Build (formerly Cursor)",
+            tool => tool.name(),
+        }
+    }
+
+    /// The name to use on the command line (`traz setup <name>`, `--tools`).
+    pub fn command_name(self) -> &'static str {
+        match self {
+            Tool::Cursor => "grok",
+            tool => tool.id(),
+        }
+    }
+
+    /// The name by which traz keeps what belongs to the tool, such as its hooks. It
+    /// never changes, and works on the command line, too.
     pub fn id(self) -> &'static str {
         match self {
             Tool::ClaudeCode => "claude",
@@ -84,7 +103,7 @@ impl Tool {
         Some(match id.trim().to_ascii_lowercase().as_str() {
             "claude" | "claude-code" | "claudecode" => Tool::ClaudeCode,
             "codex" | "openai-codex" => Tool::Codex,
-            "cursor" => Tool::Cursor,
+            "cursor" | "grok" | "grok-build" => Tool::Cursor,
             "agy" | "antigravity" => Tool::Antigravity,
             "gemini" | "gemini-cli" => Tool::GeminiCli,
             "opencode" => Tool::OpenCode,
@@ -108,6 +127,9 @@ impl Tool {
             name if name.starts_with("visual-studio-code") => Some(Tool::Copilot),
             // Kiro's CLI grew out of Amazon Q's and still has its name.
             "q-dev-cli" => Some(Tool::Kiro),
+            // In a terminal, Grok Build adds the name of the server:
+            // `grok-shell-traz`.
+            name if name == "grok-shell" || name.starts_with("grok-shell-") => Some(Tool::Cursor),
             // The rest is the build: `dev.warp.warp-stable`.
             name if name.starts_with("dev.warp.") => Some(Tool::Warp),
             _ => None,
@@ -133,7 +155,9 @@ impl Tool {
             // AGENTS.md from the working folder up to the repository root.
             Tool::Codex | Tool::OpenCode | Tool::Antigravity => "AGENTS.md",
             Tool::Copilot | Tool::Kiro | Tool::Warp => "AGENTS.md",
-            Tool::Cursor => ".cursorrules",
+            // Its app still reads `.cursorrules`, but not for long, and `grok` in
+            // a terminal never did.
+            Tool::Cursor => "AGENTS.md",
             Tool::GeminiCli => "GEMINI.md",
         }
     }
@@ -208,6 +232,17 @@ impl Env {
         (self.folder_variable)("CODEX_HOME").unwrap_or_else(|| self.home.join(".codex"))
     }
 
+    /// The settings folder of Grok Build in a terminal. The app still has
+    /// `~/.cursor`.
+    pub(crate) fn grok_folder(&self) -> PathBuf {
+        (self.folder_variable)("GROK_HOME").unwrap_or_else(|| self.home.join(".grok"))
+    }
+
+    /// Whether Grok Build looks installed for the terminal.
+    pub(crate) fn has_grok_in_terminal(&self) -> bool {
+        self.has("grok") || self.grok_folder().is_dir()
+    }
+
     /// The settings folder of GitHub Copilot.
     pub(crate) fn copilot_folder(&self) -> PathBuf {
         (self.folder_variable)("COPILOT_HOME").unwrap_or_else(|| self.home.join(".copilot"))
@@ -225,7 +260,9 @@ impl Env {
         match tool {
             Tool::ClaudeCode => self.has("claude") || home.join(".claude").is_dir(),
             Tool::Codex => self.has("codex") || self.codex_folder().is_dir(),
-            Tool::Cursor => self.has("cursor") || home.join(".cursor").is_dir(),
+            Tool::Cursor => {
+                self.has("cursor") || home.join(".cursor").is_dir() || self.has_grok_in_terminal()
+            }
             Tool::Antigravity => {
                 let gemini = home.join(".gemini");
                 self.has("agy")
@@ -288,6 +325,9 @@ pub enum Outcome {
     Failed(String),
 }
 
+/// What the part of the setup is called that connects the MCP server.
+pub const SERVER_STEP: &str = "MCP server";
+
 /// One part of a tool's setup and how it went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
@@ -331,7 +371,7 @@ fn antigravity_legacy_configs(home: &Path) -> Vec<PathBuf> {
 
 /// The outcome of a step made of several file updates: any problem is
 /// reported, and it changed if any part changed.
-fn combine(a: Outcome, b: Outcome) -> Outcome {
+pub(crate) fn combine(a: Outcome, b: Outcome) -> Outcome {
     use Outcome::*;
     match (a, b) {
         (Failed(x), Failed(y)) => Failed(format!("{x}\n{y}")),
@@ -375,7 +415,7 @@ fn run(program: &Path, args: &[&str], dir: &Path) -> (bool, String) {
 }
 
 /// How long a tool's own command may take.
-const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 /// Run `program args`, and stop it if it does not come to an end: an old or
 /// half installed tool can wait for a login that nobody sees. Returns what it
@@ -716,6 +756,18 @@ fn live_hooks_of_claude(env: &Env) -> Live {
 const CODEX_HINT: &str = "Codex asks before it runs new hooks: type /hooks in Codex and trust \
      traz's. Until then it skips them.";
 
+/// Where traz put the rules for Cursor before v0.1.2.
+const CURSOR_RULES: &str = ".cursorrules";
+
+const CURSOR_RULES_HINT: &str = "Grok Build reads traz's rules in AGENTS.md now. An older traz also wrote them into \
+     .cursorrules:\nyou can remove them there, so that it does not read them twice.";
+
+/// Whether the rules for traz are still in [`CURSOR_RULES`], besides those that
+/// Grok Build reads now.
+fn has_old_cursor_rules(project: &Path) -> bool {
+    std::fs::read_to_string(project.join(CURSOR_RULES)).is_ok_and(|text| text.contains("traz_add"))
+}
+
 /// Set up `tool`: connect it to traz's MCP server, install the hooks that say
 /// what it is doing (and for Claude Code those that record its work), and add
 /// the project rules.
@@ -727,6 +779,7 @@ pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
         // finds each project's memory from the folder it starts in).
         Tool::ClaudeCode => mcp_via_cli(env, "claude", &["mcp", "add", "-s", "user", "traz"]),
         Tool::Codex => mcp_via_cli(env, "codex", &["mcp", "add", "traz"]),
+        // The app and `grok` in a terminal both read this one.
         Tool::Cursor => put_entry(
             &env.home.join(".cursor").join("mcp.json"),
             "mcpServers",
@@ -786,7 +839,7 @@ pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
                 WARP_HINT_IN_GIT
             }
         }),
-        ..Step::new("MCP server", mcp)
+        ..Step::new(SERVER_STEP, mcp)
     });
 
     if tool == Tool::ClaudeCode {
@@ -814,7 +867,11 @@ pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
     }
 
     let file = rules_file_in(&env.project, tool);
-    steps.push(Step::new(file, rules(env, tool, file)));
+    let is_twice = tool == Tool::Cursor && has_old_cursor_rules(&env.project);
+    steps.push(Step {
+        hint: is_twice.then_some(CURSOR_RULES_HINT),
+        ..Step::new(file, rules(env, tool, file))
+    });
     steps
 }
 
@@ -822,6 +879,26 @@ pub fn setup(env: &Env, tool: Tool) -> Vec<Step> {
 fn hooks_point_at(env: &Env) -> bool {
     std::fs::read_to_string(crate::claude_settings::settings_path(&env.project))
         .is_ok_and(|t| mentions(&t, &env.traz_bin))
+}
+
+/// Write a shell script that a test runs.
+///
+/// Another program writes it. While this one has a file open, so has every program
+/// that another test starts at that moment, and Linux does not run a file that
+/// somebody can still write to ("text file busy").
+#[cfg(test)]
+pub(crate) fn write_script(path: &Path, script: &str) {
+    use std::io::Write;
+    let mut shell = Command::new("sh")
+        .args(["-c", "cat >\"$0\" && chmod +x \"$0\""])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = shell.stdin.take().unwrap();
+    input.write_all(script.as_bytes()).unwrap();
+    drop(input);
+    assert!(shell.wait().unwrap().success(), "{}", path.display());
 }
 
 #[cfg(test)]
@@ -836,6 +913,11 @@ mod tests {
             ("Claude", Some(Tool::ClaudeCode)),
             ("codex-mcp-client", Some(Tool::Codex)),
             ("cursor-vscode", Some(Tool::Cursor)),
+            ("grok-shell-traz", Some(Tool::Cursor)),
+            ("grok-shell", Some(Tool::Cursor)),
+            ("grok-build", Some(Tool::Cursor)),
+            ("grok-shellfish", None),
+            ("grokking", None),
             ("antigravity-client", Some(Tool::Antigravity)),
             ("gemini-cli-mcp-client", Some(Tool::GeminiCli)),
             ("gemini-cli-mcp-client-traz", Some(Tool::GeminiCli)),
@@ -929,13 +1011,7 @@ mod tests {
             } else {
                 let program = bin.join(command);
                 let script = format!("#!/bin/sh\necho \"$@\" >>\"{}\"\n{unix}\n", calls.display());
-                std::fs::write(&program, script).unwrap();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let all = std::fs::Permissions::from_mode(0o755);
-                    std::fs::set_permissions(&program, all).unwrap();
-                }
+                write_script(&program, &script);
                 program
             };
             INSTALLED.set(program);
@@ -1398,8 +1474,58 @@ mod tests {
         for tool in Tool::ALL {
             assert_eq!(Tool::from_id(tool.id()), Some(tool));
         }
+        for tool in Tool::ALL {
+            assert_eq!(Tool::from_id(tool.command_name()), Some(tool));
+        }
         assert_eq!(Tool::from_id("Antigravity"), Some(Tool::Antigravity));
         assert_eq!(Tool::from_id("notepad"), None);
+    }
+
+    #[test]
+    fn grok_build_is_found_as_an_app_and_in_the_terminal() {
+        fn grok_only(command: &str) -> Option<PathBuf> {
+            (command == "grok").then(|| PathBuf::from("/usr/local/bin/grok"))
+        }
+        // Its folder can be somewhere else.
+        let mut f = fixture();
+        MOVED.set(f.root.clone());
+        f.env.folder_variable = moved;
+        assert!(f.env.detected().is_empty());
+        std::fs::create_dir_all(f.root.join("GROK_HOME")).unwrap();
+        assert_eq!(f.env.detected(), [Tool::Cursor]);
+
+        let mut f = fixture();
+        f.env.find_command = grok_only;
+        assert_eq!(f.env.detected(), [Tool::Cursor]);
+        let steps = setup(&f.env, Tool::Cursor);
+        assert_eq!(
+            steps,
+            [
+                Step::new("MCP server", Outcome::Done),
+                Step::new("AGENTS.md", Outcome::Done),
+            ]
+        );
+        // Both read this file.
+        let servers = servers_in(&f.env.home.join(".cursor/mcp.json"));
+        assert_eq!(servers["traz"]["command"], "/opt/traz/bin/traz");
+        assert!(!f.env.project.join(".cursorrules").exists());
+    }
+
+    #[test]
+    fn the_old_rules_of_cursor_are_left_to_the_user() {
+        let f = fixture();
+        let old = "Use tabs.\n\n- Call `traz_add` after a fix.\n";
+        let path = f.write(".cursorrules", old);
+        for outcome in [Outcome::Done, Outcome::Unchanged] {
+            let rules = setup(&f.env, Tool::Cursor).pop().unwrap();
+            assert_eq!((rules.what, rules.outcome), ("AGENTS.md", outcome));
+            assert_eq!(rules.hint, Some(CURSOR_RULES_HINT));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+        }
+        assert_eq!(setup(&f.env, Tool::Codex).pop().unwrap().hint, None);
+        // Without them there is nothing to do.
+        f.write(".cursorrules", "Use tabs.\n");
+        assert_eq!(setup(&f.env, Tool::Cursor).pop().unwrap().hint, None);
     }
 
     #[test]

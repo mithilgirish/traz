@@ -291,7 +291,7 @@ fn draw_welcome(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         vec![
             Line::styled("No agents at work", heading),
             Line::raw(""),
-            text("Claude Code, Codex, Cursor and others show up here".into()),
+            text("Claude Code, Codex, Grok Build and others show up here".into()),
             text("while they work: on what, for how long, and whether".into()),
             text("one of them waits for you.".into()),
             Line::raw(""),

@@ -75,13 +75,23 @@ traz setup agy
 
 Adds traz to `~/.gemini/config/mcp_config.json`, which the `agy` CLI and the app read, and the rules to `AGENTS.md`. Check it with `agy mcp list`.
 
-## Cursor
+<a id="cursor"></a>
+
+## Grok Build (formerly Cursor)
+
+Cursor has been called Grok Build since November 30, 2026. The same command connects the app and, from v0.1.2, `grok` in the terminal:
 
 ```bash
-traz setup cursor
+traz setup cursor     # from v0.1.2 also: traz setup grok
 ```
 
-Adds traz to `~/.cursor/mcp.json` and the rules to `.cursorrules`. Cursor's agent reads these rules on every request, so they're the most reliable way to have it check traz first.
+Adds traz to `~/.cursor/mcp.json`, which both still read, and the rules to `.cursorrules`. The agent reads the rules on every request, so they're the most reliable way to have it check traz first.
+
+From v0.1.2 the rules go to `AGENTS.md`: `.cursorrules` is being phased out, and `grok` in the terminal doesn't read it. If an older traz wrote into your `.cursorrules`, setup says so, and you can remove that part.
+
+It also adds hooks with which Grok Build says what it is doing. They are in `~/.cursor/hooks.json` for the app, and in `~/.grok/hooks/traz.json` for the terminal (or in the folder that `GROK_HOME` names).
+
+In the terminal, Grok Build also runs the hooks that a project has for Claude Code, once you trust the folder (`/hooks-trust`). So if you connected Claude Code there, the turns of `grok` that edit files are recorded, too, as `grok-build`. What its subagents edit is not part of that.
 
 ## Gemini CLI (paid plans)
 

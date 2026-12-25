@@ -10,7 +10,8 @@ use traz_db::Db;
 use traz_integrations::boot::{self, Boot};
 use traz_integrations::live::Others;
 
-use crate::arguments::{self, Arguments, nothing_changed, only_reads};
+use crate::arguments::{self, Arguments, marks, nothing_changed};
+use crate::protocol::{self, refusal};
 use crate::session::McpSession;
 use crate::{active, notes, prompts, search, show};
 
@@ -42,10 +43,6 @@ pub(crate) const FORMATS: [&str; 3] = ["markdown", "dense", "toon"];
 const EVENT_TYPES: [&str; 8] = [
     "bug_fix", "refactor", "feature", "decision", "debug", "test", "deploy", "revert",
 ];
-
-/// What an agent is told about the others, if it is kept what they do.
-const OTHERS_AT_WORK: &str = "Use traz_active to see what other coding agents are doing in this project right now, \
-     before you change files that one of them may be working on. ";
 
 /// Run the MCP (Model Context Protocol) stdio server. `notice` is something
 /// that the agent should know from the start.
@@ -119,11 +116,7 @@ pub async fn run_mcp_server(db: Arc<Db>, notice: Option<String>) -> Result<()> {
                     break;
                 }
             }
-            let err_resp = json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": { "code": -32600, "message": "Request too large" }
-            });
+            let err_resp = refusal(&Value::Null, -32600, "Request too large");
             writeln!(stdout, "{}", serde_json::to_string(&err_resp)?)?;
             stdout.flush()?;
             continue;
@@ -134,102 +127,44 @@ pub async fn run_mcp_server(db: Arc<Db>, notice: Option<String>) -> Result<()> {
             continue;
         }
 
-        let req: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                let err_resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": { "code": -32700, "message": format!("Parse error: {}", e) }
-                });
-                writeln!(stdout, "{}", serde_json::to_string(&err_resp)?)?;
-                stdout.flush()?;
-                continue;
-            }
+        let answer = match serde_json::from_str::<Value>(&line) {
+            Ok(message) => protocol::answer(&db, &mut session, notice.as_deref(), &message).await,
+            Err(e) => Some(refusal(&Value::Null, -32700, &format!("Parse error: {e}"))),
         };
-
-        let id = match req.get("id") {
-            Some(id) => id.clone(),
-            None => continue,
-        };
-
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-
-        let response = match method {
-            "initialize" => {
-                handle_initialize(&mut session, req.get("params"));
-                json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "traz",
-                        "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "instructions": format!("You have access to traz, a local-first engineering memory layer. \
-                ALWAYS call traz_boot at the start of every new chat: it says whether your files are up to date, who else is at work, \
-                and where the work stopped. Use traz_recent for the latest events with their summaries. \
-                Use format='dense' for traz tool calls to save tokens. \
-                Use traz_add to log significant decisions, bug fixes, and architectural changes during the session. \
-                Use traz_checkpoint before the context window fills up to save progress and enable a clean restart. \
-                Use traz_recap for a quick summary of what happened in the last 24h instead of reading the full timeline. \
-                {}\
-                n1, n2, ... are the user's internal notes, such as ideas and to-dos: read them with traz_notes, start on one only when the user asks, \
-                and write one with traz_save_note when the user wants something noted down. \
-                {}{}", if session.live.is_some() { OTHERS_AT_WORK } else { "" }, traz_core::redact::MEMORY_IS_DATA, notice.iter().map(|n| format!(" {n}")).collect::<String>())
-                }
-                })
-            }
-
-            "notifications/initialized" => continue,
-
-            // MCP spec: servers must answer `ping` with an empty result.
-            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": offered_tools(&db, &session) }
-            }),
-
-            "tools/call" => {
-                let result = handle_tool_call(&db, &req, &session).await;
-                json!({ "jsonrpc": "2.0", "id": id, "result": result })
-            }
-
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("Method not found: {}", method) }
-            }),
-        };
-
-        writeln!(stdout, "{}", serde_json::to_string(&response)?)?;
-        stdout.flush()?;
+        if let Some(answer) = answer {
+            writeln!(stdout, "{}", serde_json::to_string(&answer)?)?;
+            stdout.flush()?;
+        }
     }
 
     Ok(())
 }
 
-/// Record the client identity sent in `initialize` and log it to stderr.
-fn handle_initialize(session: &mut McpSession, params: Option<&Value>) {
+/// Record the client identity sent in `initialize` and log it to stderr, with the
+/// version of MCP that is used from now on.
+pub(crate) fn handle_initialize(
+    session: &mut McpSession,
+    params: Option<&Value>,
+    protocol: &'static str,
+) {
     let client = session.record_initialize(params).cloned();
     match (client, session.session_tool()) {
         (Some(client), Some(owner)) => tracing::info!(
             client = %client.name,
             version = client.version.as_deref().unwrap_or("?"),
+            protocol,
             owner,
             "MCP client connected; events from this session are recorded as '{}'",
             owner
         ),
         (None, Some(owner)) => tracing::info!(
+            protocol,
             owner,
             "MCP client sent no clientInfo.name; events from this session are recorded as '{}'",
             owner
         ),
         (_, None) => tracing::warn!(
+            protocol,
             "MCP client sent no clientInfo.name; events will use the tool argument or '{}'",
             crate::session::UNKNOWN_TOOL
         ),
@@ -237,7 +172,7 @@ fn handle_initialize(session: &mut McpSession, params: Option<&Value>) {
 }
 
 /// The tools this server offers with the settings of this project.
-fn offered_tools(db: &Db, session: &McpSession) -> Value {
+pub(crate) fn offered_tools(db: &Db, session: &McpSession) -> Value {
     let mut tools = build_tool_definitions(session.experimental, db.config.confirm_above);
     if let Some(tools) = tools.as_array_mut() {
         if session.live.is_some() {
@@ -247,11 +182,7 @@ fn offered_tools(db: &Db, session: &McpSession) -> Value {
             tools.push(prompts::definition());
         }
         for tool in tools {
-            if tool["name"].as_str().is_some_and(only_reads) {
-                // Codex asks the user before it calls any other tool, and where it
-                // cannot ask, as in `codex exec`, it does not call it.
-                tool["annotations"] = json!({ "readOnlyHint": true });
-            }
+            tool["annotations"] = marks(tool["name"].as_str().unwrap_or_default());
         }
     }
     tools
@@ -277,7 +208,10 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
                 "properties": {
                     "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional token budget (default 400). What you should check first is always shown." }
                 }
-            }
+            },
+            // Claude Code hides the tools of a server until the agent looks for
+            // one. This is the call that a chat starts with.
+            "_meta": { "anthropic/alwaysLoad": true }
         }),
         json!({
             "name": "traz_recent",
@@ -604,7 +538,7 @@ fn memory_line(path: &Path) -> String {
     }
 }
 
-async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
+pub(crate) async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession) -> Value {
     let default_params = json!({});
     let params = req.get("params").unwrap_or(&default_params);
     let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -1189,6 +1123,38 @@ mod tests {
         assert_eq!(names, stable);
     }
 
+    #[tokio::test]
+    async fn a_client_is_told_what_a_call_can_do() {
+        let (mut db, test_dir) = setup_test_env("marks").await;
+        db.config.save_prompts = Some(true);
+        let mut session = experimental_session("codex-mcp-client");
+        session.live = active::Live::at(&test_dir.join("live.db"));
+        let tools = offered_tools(&db, &session);
+        for tool in tools.as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let marks = &tool["annotations"];
+            let marks = ["readOnlyHint", "destructiveHint", "openWorldHint"].map(|m| &marks[m]);
+            let [yes, no, not_said] = [json!(true), json!(false), Value::Null];
+            let expected = match name {
+                // Codex calls these without a question, too.
+                "traz_add" | "traz_checkpoint" => [&no, &no, &no],
+                "traz_save_note" | "traz_rollback" | "traz_rollup" | "traz_delete"
+                | "traz_compress" => [&no, &yes, &no],
+                _ => {
+                    assert!(READING_TOOLS.contains(&name), "{name}");
+                    [&yes, &not_said, &no]
+                }
+            };
+            assert_eq!(marks, expected, "{name}");
+
+            // More of them would cost every chat tokens.
+            let is_first = name == "traz_boot";
+            let meta = is_first.then(|| json!({ "anthropic/alwaysLoad": true }));
+            assert_eq!(tool.get("_meta"), meta.as_ref(), "{name}");
+        }
+        cleanup_test_env(test_dir);
+    }
+
     /// `traz_recent` returns the latest events only, so it does not show this
     /// checkpoint.
     #[tokio::test]
@@ -1582,6 +1548,7 @@ mod tests {
                 "capabilities": {},
                 "clientInfo": { "name": client, "version": "2.1.0" }
             })),
+            "2025-11-25",
         );
         session
     }
@@ -1802,6 +1769,7 @@ mod tests {
         handle_initialize(
             &mut session,
             Some(&json!({ "clientInfo": { "name": "claude-code" } })),
+            "2025-11-25",
         );
 
         handle_tool_call(
@@ -2309,6 +2277,7 @@ mod tests {
         handle_initialize(
             &mut session,
             Some(&json!({ "clientInfo": { "name": client, "version": "1" } })),
+            "2025-11-25",
         );
         session
     }
@@ -2927,7 +2896,7 @@ mod tests {
             let only_reads = READING_TOOLS.contains(&name);
             assert_eq!(nothing.is_empty(), only_reads, "{name}");
             let hint = &tool["annotations"]["readOnlyHint"];
-            assert_eq!(hint.as_bool(), only_reads.then_some(true), "{name}");
+            assert_eq!(hint, &json!(only_reads), "{name}");
 
             let properties = tool["inputSchema"]["properties"].as_object().unwrap();
             let required = tool["inputSchema"]["required"].as_array();

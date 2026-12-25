@@ -58,7 +58,7 @@ impl Live {
 pub(crate) fn definition() -> Value {
     json!({
         "name": "traz_active",
-        "description": "See which coding agents (Claude Code, Codex, Cursor, ...) are at work in this project right now, and what they finished in the last 24 hours: their task, status, elapsed time, branch, process id and changed files. Use it before you change files that another agent may be working on, and when the user asks what the agents are doing. An agent that crashed is listed as stale, with the files it had changed.",
+        "description": "See which coding agents (Claude Code, Codex, Grok Build, ...) are at work in this project right now, and what they finished in the last 24 hours: their task, status, elapsed time, branch, process id and changed files. Use it before you change files that another agent may be working on, and when the user asks what the agents are doing. An agent that crashed is listed as stale, with the files it had changed.",
         "inputSchema": { "type": "object", "properties": {} }
     })
 }
