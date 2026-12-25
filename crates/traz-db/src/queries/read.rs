@@ -185,9 +185,18 @@ impl Db {
     /// shows it, and it would hide the rest. If nobody has saved anything else,
     /// these are the commits.
     pub async fn latest_work(&self, limit: u32) -> Result<(Vec<Event>, u64)> {
+        /// Most turns of Claude Code among them, as long as there is something
+        /// else. It saves one for each prompt, and few of them matter later.
+        const TURNS: usize = 2;
         let saved = "COALESCE(is_checkpoint, 0) = 0
-                     AND type NOT IN ('commit', 'branch_switch', 'pre_push')";
-        let work = self.latest_where(saved, limit).await?;
+                     AND type NOT IN ('commit', 'branch_switch', 'pre_push', 'task')";
+        let turns = "COALESCE(is_checkpoint, 0) = 0 AND type = 'task'";
+        let mut work = self.latest_where(saved, limit).await?;
+        let turns = self.latest_where(turns, limit).await?;
+        let room = (limit as usize).saturating_sub(work.len());
+        work.extend(turns.into_iter().take(room.max(TURNS)));
+        work.sort_by_key(|event| std::cmp::Reverse((event.timestamp, event.id)));
+        work.truncate(limit as usize);
         let Some(newest) = work.first() else {
             return Ok((self.latest_where("type = 'commit'", limit).await?, 0));
         };

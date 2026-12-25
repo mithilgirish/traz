@@ -40,6 +40,8 @@ impl Project {
         commit(&project.remote(), "Start");
         let clone = ["clone", "-q", "remote", "clone"];
         git(project.folder.path(), &clone);
+        // A clone does not say when it was made.
+        git(&project.dir(), &["fetch", "-q"]);
         project
     }
 
@@ -52,7 +54,7 @@ impl Project {
     }
 
     async fn boot(&self) -> Boot {
-        Boot::read(&self.db, &self.dir(), Ok(Vec::new())).await
+        Boot::read(&self.db, &self.dir(), Ok(Others::default())).await
     }
 
     async fn text(&self) -> String {
@@ -63,6 +65,15 @@ impl Project {
         self.db.insert_event(&event).await.unwrap()
     }
 }
+
+/// The branch that `branch` follows.
+fn followed(dir: &Path, branch: &str) -> Followed {
+    followed_in(dir, branch).unwrap().unwrap()
+}
+
+/// The first line while there is nothing to warn about.
+const UP_TO_DATE: &str =
+    "traz · branch main, with all commits of origin/main (last fetch just now)\n";
 
 fn event(event_type: &str, title: &str) -> Event {
     let (tool, title) = ("cursor".to_owned(), title.to_owned());
@@ -78,11 +89,10 @@ fn checkpoint(title: &str) -> Event {
 async fn an_empty_memory_says_so() {
     let project = Project::new().await;
     let text = project.text().await;
-    assert_eq!(
-        text,
-        "traz · branch main\n\nNothing is saved in this memory yet.\n"
-    );
-    assert_eq!(project.boot().await.before_events(), "");
+    let nothing = "\nNothing is saved in this memory yet.\n";
+    assert_eq!(text, format!("{UP_TO_DATE}{nothing}"));
+    let hook = project.boot().await.before_events();
+    assert_eq!(hook, format!("{UP_TO_DATE}\n"));
 }
 
 #[tokio::test]
@@ -91,13 +101,13 @@ async fn files_that_are_behind_are_the_first_thing_an_agent_hears() {
     commit(&project.remote(), "One");
     commit(&project.remote(), "Two");
     // It asks no remote, so it cannot know yet.
-    assert_eq!(behind_in(&project.dir()), None);
+    assert_eq!(followed(&project.dir(), "main").behind, 0);
 
     git(&project.dir(), &["fetch", "-q"]);
-    let behind = behind_in(&project.dir()).unwrap();
-    assert_eq!((behind.commits, behind.ahead), (2, 0));
-    assert_eq!(behind.upstream, "origin/main");
-    let fetched = behind.fetched.unwrap();
+    let origin = followed(&project.dir(), "main");
+    assert_eq!((origin.behind, origin.ahead), (2, 0));
+    assert_eq!(origin.name, "origin/main");
+    let fetched = origin.fetched.unwrap();
     assert!((Utc::now() - fetched).num_minutes() < 10, "{fetched}");
 
     // However little fits.
@@ -109,10 +119,8 @@ async fn files_that_are_behind_are_the_first_thing_an_agent_hears() {
         assert!(text.contains("before you change code."), "{text}");
     }
     let hook = project.boot().await.before_events();
-    assert!(
-        hook.starts_with("CHECK FIRST\n- Your files are 2 "),
-        "{hook}"
-    );
+    let start = "traz · branch main\n\nCHECK FIRST\n- Your files are 2 commits behind ";
+    assert!(hook.starts_with(start), "{hook}");
     assert!(hook.ends_with(".\n\n"), "{hook:?}");
 
     commit(&project.dir(), "Mine");
@@ -124,6 +132,54 @@ async fn files_that_are_behind_are_the_first_thing_an_agent_hears() {
     assert!(!project.text().await.contains("CHECK FIRST"));
 }
 
+/// Nothing said that the files could be old if nobody had looked.
+#[tokio::test]
+async fn an_agent_hears_that_nobody_has_fetched_for_long() {
+    let project = Project::new().await;
+    let file = project.dir().join(".git").join("FETCH_HEAD");
+    let days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(73 * 3_600);
+    let fetch = fs::File::options().write(true).open(&file).unwrap();
+    fetch.set_modified(days_ago).unwrap();
+    drop(fetch);
+    let start = "traz · branch main\n\nCHECK FIRST\n- Your files may be out of date: ";
+    let text = project.text().await;
+    let warning = format!("{start}origin/main was last fetched 3d ago. `git fetch` ");
+    assert!(text.starts_with(&warning), "{text}");
+
+    // What git leaves behind if the remote did not answer.
+    fs::write(&file, "").unwrap();
+    let text = project.text().await;
+    let warning = format!("{start}it is not known when origin/main was last fetched. ");
+    assert!(text.starts_with(&warning), "{text}");
+}
+
+#[tokio::test]
+async fn an_agent_hears_that_the_remote_branch_was_deleted() {
+    let project = Project::new().await;
+    let gone = ["config", "branch.main.merge", "refs/heads/cart"];
+    git(&project.dir(), &gone);
+    assert!(followed(&project.dir(), "main").is_gone);
+    let text = project.text().await;
+    let warning = "\nCHECK FIRST\n- origin/cart, the branch that yours follows, was deleted.";
+    assert!(text.contains(warning), "{text}");
+}
+
+#[tokio::test]
+async fn a_failure_of_git_is_no_branch_that_follows_none() {
+    let project = Project::new().await;
+    assert!(followed_in(project.folder.path(), "main").is_err());
+    assert_eq!(followed_in(&project.remote(), "main").unwrap(), None);
+    let boot = Boot {
+        unknown: vec!["the remote branch (git is damaged)".to_owned()],
+        followed: None,
+        ..project.boot().await
+    };
+    let text = boot.text(1);
+    assert!(text.starts_with("traz · branch main\n"), "{text}");
+    let unknown = "\nCOULD NOT BE READ: the remote branch (git is damaged)\n";
+    assert!(text.contains(unknown), "{text}");
+}
+
 #[tokio::test]
 async fn a_fetch_in_another_worktree_counts() {
     let project = Project::new().await;
@@ -133,10 +189,10 @@ async fn a_fetch_in_another_worktree_counts() {
     let add = ["worktree", "add", "-q", "--track", "-b", "cart", path];
     git(&project.dir(), &[&add[..], &["origin/main"]].concat());
     git(&project.dir(), &["fetch", "-q"]);
-    for dir in [&tree, &project.dir()] {
-        let behind = behind_in(dir).unwrap();
-        assert_eq!((behind.commits, behind.upstream), (1, "origin/main".into()));
-        assert!(behind.fetched.is_some(), "{dir:?}");
+    for (dir, branch) in [(&tree, "cart"), (&project.dir(), "main")] {
+        let origin = followed(dir, branch);
+        assert_eq!((origin.behind, origin.name), (1, "origin/main".into()));
+        assert!(origin.fetched.is_some(), "{dir:?}");
     }
 }
 
@@ -148,9 +204,10 @@ async fn a_branch_can_follow_one_of_the_same_repository() {
     git(&dir, &["checkout", "-q", "main"]);
     commit(&dir, "One");
     git(&dir, &["checkout", "-q", "cart"]);
-    let behind = behind_in(&dir).unwrap();
-    assert_eq!((behind.commits, behind.upstream), (1, "main".into()));
-    assert_eq!(behind.fetched, None, "that has nothing to do with a fetch");
+    let main = followed(&dir, "cart");
+    assert_eq!((main.behind, main.name), (1, "main".into()));
+    // That has nothing to do with a fetch.
+    assert_eq!((main.is_remote, main.fetched), (false, None));
 }
 
 #[tokio::test]
@@ -158,7 +215,7 @@ async fn it_works_wherever_the_project_is() {
     let project = Project::new().await;
     project.save(event("decision", "Use libSQL")).await;
     let text = async |dir: &Path| {
-        let boot = Boot::read(&project.db, dir, Ok(Vec::new())).await;
+        let boot = Boot::read(&project.db, dir, Ok(Others::default())).await;
         let text = boot.text(MAX_TOKENS);
         assert!(text.contains("Use libSQL"), "{text}");
         assert!(!text.contains("COULD NOT BE READ"), "{text}");
@@ -166,7 +223,9 @@ async fn it_works_wherever_the_project_is() {
     };
     // No remote.
     let start = text(&project.remote()).await;
-    assert!(start.starts_with("traz · branch main\n\nLATEST WORK\n"));
+    let alone = "which follows no other, so nobody knows if it is up to date\n";
+    let expected = format!("traz · branch main, {alone}\nLATEST WORK\n");
+    assert!(start.starts_with(&expected), "{start}");
 
     git(&project.dir(), &["checkout", "-q", "--detach"]);
     let start = text(&project.dir()).await;
@@ -184,7 +243,9 @@ async fn it_works_wherever_the_project_is() {
     fs::create_dir(&new).unwrap();
     assert!(text(&new).await.starts_with("traz · not in a Git repo"));
     git(&new, &["init", "-q", "-b", "first"]);
-    assert!(text(&new).await.starts_with("traz · branch first\n"));
+    let start = text(&new).await;
+    let expected = format!("traz · branch first, {alone}");
+    assert!(start.starts_with(&expected), "{start}");
 }
 
 #[tokio::test]
@@ -223,6 +284,27 @@ async fn a_checkpoint_is_found_behind_any_number_of_events() {
     assert!(project.text().await.contains(&format!("- #{id} check")));
 }
 
+/// `main` counts as a branch that every other one came from.
+#[tokio::test]
+async fn the_checkpoint_of_this_branch_comes_before_a_newer_one_of_main() {
+    let project = Project::new().await;
+    git(&project.dir(), &["checkout", "-q", "-b", "cart"]);
+    project.save(checkpoint("Login works")).await;
+    assert!(
+        project
+            .text()
+            .await
+            .contains(", branch main: Login works\n")
+    );
+
+    let own = checkpoint("Half of the cart works").with_branch(Some("cart".to_owned()));
+    project.save(own).await;
+    project.save(checkpoint("Login is done")).await;
+    let text = project.text().await;
+    let own = "- #2 checkpoint, just now, cursor, 1 newer event: Half of the cart works\n";
+    assert!(text.contains(own), "{text}");
+}
+
 #[tokio::test]
 async fn a_checkpoint_of_a_merged_branch_is_better_than_none() {
     let project = Project::new().await;
@@ -239,16 +321,46 @@ async fn a_checkpoint_of_a_merged_branch_is_better_than_none() {
 async fn the_agent_hears_who_else_is_at_work() {
     let project = Project::new().await;
     let others = (1..=5).map(|n| format!("Codex: running for {n}m, \"Task\n{n}\""));
-    let others: Vec<_> = others.collect();
+    let mut others = Others {
+        lines: others.collect(),
+        maybe_me: false,
+    };
+    let read = async |others| Boot::read(&project.db, &project.dir(), Ok(others)).await;
+    let text = read(others.clone()).await.text(1);
+    let list = "  - Codex: running for 1m, \"Task 1\"\n\
+                \x20 - Codex: running for 2m, \"Task 2\"\n\
+                \x20 - Codex: running for 3m, \"Task 3\"\n\
+                \x20 - and 2 more (traz_active lists them)\n";
+    let heading = "- At work in this project, on tasks that are not yours:";
+    let expected = format!("{UP_TO_DATE}\nCHECK FIRST\n{heading}\n{list}");
+    assert!(text.starts_with(&expected), "{text}");
+
+    others.maybe_me = true;
+    let text = read(others).await.text(1);
+    let heading = "- At work in this project. One of them may be you, the others are not:";
+    let expected = format!("{UP_TO_DATE}\nCHECK FIRST\n{heading}\n{list}");
+    assert!(text.starts_with(&expected), "{text}");
+}
+
+/// What is not there would look as if there was none.
+#[tokio::test]
+async fn what_does_not_fit_is_not_left_out_without_a_word() {
+    let project = Project::new().await;
+    project.save(checkpoint("Login works")).await;
+    for n in 1..=3 {
+        project.save(event("feature", &format!("Part {n}"))).await;
+    }
+    let others = Others {
+        lines: vec!["Кодекс ".repeat(90); 3],
+        maybe_me: false,
+    };
     let boot = Boot::read(&project.db, &project.dir(), Ok(others)).await;
-    let text = boot.text(1);
-    let expected = "traz · branch main\n\nCHECK FIRST\n\
-                    - At work in this project, on tasks that are not yours:\n\
-                    \x20 - Codex: running for 1m, \"Task 1\"\n\
-                    \x20 - Codex: running for 2m, \"Task 2\"\n\
-                    \x20 - Codex: running for 3m, \"Task 3\"\n\
-                    \x20 - and 2 more (traz_active lists them)\n";
-    assert!(text.starts_with(expected), "{text}");
+    let text = boot.text(MAX_TOKENS);
+    let expected = "\nWHERE IT STOPPED\n- #1 checkpoint, just now, cursor, 3 newer events\n\
+                    \nLATEST WORK\n- 3 more did not fit (traz_recent lists them)\n";
+    assert!(text.ends_with(expected), "{text}");
+    let longest = text.lines().map(|line| line.chars().count()).max();
+    assert!(longest.unwrap() < OTHER + 10, "{text}");
 }
 
 /// Otherwise it would look as if nobody was at work.
@@ -282,12 +394,13 @@ async fn it_stays_short() {
     };
     project.db.save_note(None, &note, "user").await.unwrap();
     let boot = project.boot().await;
-    for max_tokens in [50, 100, 200, 300, MAX_TOKENS, 2_000] {
+    for max_tokens in [100, 200, 300, MAX_TOKENS, 2_000] {
         let text = boot.text(max_tokens);
         assert!(estimate_tokens(&text) <= max_tokens, "{max_tokens}: {text}");
     }
     let text = boot.text(2_000);
     assert_eq!(text.matches(" feature, ").count(), WORK as usize, "{text}");
+    assert!(!text.contains("did not fit"), "{text}");
     let notes = "\nOPEN NOTES: 1 (traz_notes lists them)\n";
     assert!(text.contains(notes), "{text}");
     assert!(text.ends_with(MORE), "{text}");
@@ -323,4 +436,18 @@ async fn commits_are_counted_and_not_listed() {
     let work = "\nLATEST WORK\n- 1 newer commit (git log)\n- #2 feature, ";
     assert!(text.contains(work), "{text}");
     assert!(!text.contains("a1") && !text.contains("Pushed"), "{text}");
+}
+
+/// Claude Code saves what the user asked as the title of a turn.
+#[tokio::test]
+async fn a_turn_says_what_was_done_and_not_what_was_asked() {
+    let project = Project::new().await;
+    let mut turn = event("task", "yes, now delete the old one");
+    turn.summary = Some("The old login is gone.\nAll tests pass.".to_owned());
+    project.save(turn).await;
+    project.save(event("task", "go on")).await;
+    let text = project.text().await;
+    let turns = "- #2 task, just now, cursor: the user asked \"go on\"\n\
+                 - #1 task, just now, cursor: The old login is gone. All tests pass.\n";
+    assert!(text.contains(turns), "{text}");
 }

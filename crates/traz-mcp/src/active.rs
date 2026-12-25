@@ -7,7 +7,7 @@ use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use traz_core::{LiveAgent, TrazConfig};
-use traz_integrations::live;
+use traz_integrations::live::{self, Others};
 use traz_integrations::process::{self, Process};
 
 /// How long a finished task is listed, and how many of them at most.
@@ -33,10 +33,10 @@ impl Live {
 }
 
 impl Live {
-    /// The other agents at work in the project, each in one line.
-    pub(crate) async fn others(&self) -> Result<Vec<String>> {
+    /// The other agents at work in the project.
+    pub(crate) async fn others(&self) -> Result<Others> {
         let Some(project) = &self.project else {
-            return Ok(Vec::new());
+            return Ok(Others::default());
         };
         let agents = live::known(Some(&self.store)).await?;
         let ancestors = process::ancestors();

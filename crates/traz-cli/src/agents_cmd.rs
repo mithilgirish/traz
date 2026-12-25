@@ -99,11 +99,11 @@ pub async fn hear(platform: &str, event: &str, input: &str) -> Option<String> {
     })
 }
 
-/// The coding agents at work in the project that `dir` is in, each in one line,
-/// without the one that runs this, if one does.
-pub async fn others_at_work(config: &TrazConfig, dir: &Path) -> Result<Vec<String>> {
+/// The coding agents at work in the project that `dir` is in, without the one
+/// that runs this, if one does.
+pub async fn others_at_work(config: &TrazConfig, dir: &Path) -> Result<live::Others> {
     let Some(project) = live::project_of(config, dir) else {
-        return Ok(Vec::new());
+        return Ok(live::Others::default());
     };
     let agents = live::known(config.live_store().as_deref()).await?;
     let ancestors = process::ancestors();

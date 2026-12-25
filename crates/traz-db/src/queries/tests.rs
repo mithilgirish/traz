@@ -163,6 +163,37 @@ mod tests {
         assert_eq!(latest().await, (vec![feature, fix], 2));
     }
 
+    #[tokio::test]
+    async fn turns_do_not_push_everything_else_out_of_the_latest_work() {
+        let db = test_db().await;
+        let save = async |event_type: &str| {
+            let event = sample_event("claude-code", event_type, event_type);
+            db.insert_event(&event).await.unwrap()
+        };
+        let latest = async || {
+            let (events, _) = db.latest_work(4).await.unwrap();
+            let ids = events.iter().filter_map(|event| event.id);
+            ids.collect::<Vec<_>>()
+        };
+        for _ in 1..=6 {
+            save("task").await;
+        }
+        assert_eq!(latest().await, [6, 5, 4, 3], "there is nothing else");
+        save("decision").await;
+        assert_eq!(latest().await, [7, 6, 5, 4]);
+        for _ in 8..=9 {
+            save("feature").await;
+        }
+        for _ in 10..=13 {
+            save("task").await;
+        }
+        assert_eq!(latest().await, [13, 12, 9, 8]);
+        for _ in 14..=17 {
+            save("feature").await;
+        }
+        assert_eq!(latest().await, [17, 16, 15, 14], "older turns are no news");
+    }
+
     /// `parent_event_id` is the order of events, and says which branches belong
     /// together. If it held the replaced event, `main` would show the memory of
     /// a branch that was never merged.

@@ -61,12 +61,13 @@ OPEN NOTES: 2 (traz_notes lists them)
 traz_show with an ID shows all of an event, and traz_recent more of them.
 ```
 
-- **Your files.** The memory can say that a pull request is merged while your branch doesn't have it yet. traz compares the branch with the one it follows, as of the last `git fetch`. It never fetches, pulls or changes anything itself.
-- **The latest checkpoint** is named however old it is: the one of the current branch, or else the latest of any branch. `traz_recent` shows it only while it is among the latest events. Checkpoints of subagents are left out.
-- **The latest work** is from all branches, because work on a merged branch belongs to `main` as well. Commits are only counted.
-- **Size.** The answer has about 400 tokens at most, or `max_tokens`. What to check first is always there, and a part with nothing to say is left out. If something can't be read, the answer says so (`COULD NOT BE READ`).
+- **Your files.** The memory can say that a pull request is merged while your branch doesn't have it yet. traz compares the branch with the one it follows, as of the last `git fetch`, and warns if that was more than a day ago or if the remote branch was deleted. If nothing is wrong, the first line says what the branch was compared with, or that it follows no other. traz never fetches, pulls or changes anything itself.
+- **Other agents** are the ones besides the one that asks. In a program with several chats, traz can't always tell which of them asks, and then says that one of them may be the reader.
+- **The latest checkpoint** is named however old it is: the one of the current branch, or else of the branches it came from, or else the latest of any branch. `traz_recent` shows it only while it is among the latest events. Checkpoints of subagents are left out.
+- **The latest work** is from all branches, because work on a merged branch belongs to `main` as well. Commits are only counted. For a turn that Claude Code saved by itself, it shows the start of the reply, and such turns don't push out what was saved on purpose.
+- **Size.** The answer has about 400 tokens at most, or `max_tokens`. What to check first is always there, even if that takes more. A part with nothing to say is left out, and the answer says so if something did not fit or can't be read (`COULD NOT BE READ`).
 
-Claude Code gets the first two parts by itself at the start of a session, above the latest events. `traz boot` prints the whole text, so you can see what your agents see.
+Claude Code gets the first line, the warnings and the checkpoint by itself at the start of a session, above the latest events. `traz boot` prints the whole text, so you can see what your agents see.
 
 ### Shorter output
 

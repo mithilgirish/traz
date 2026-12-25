@@ -40,7 +40,12 @@ pub(crate) fn git_in(dir: Option<&Path>, args: &[&str]) -> Result<String> {
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
-    let out = cmd
+    output_of(cmd, args)
+}
+
+/// Run `git` with `args` and return its stdout.
+fn output_of(mut git: Command, args: &[&str]) -> Result<String> {
+    let out = git
         .args(args)
         .output()
         .with_context(|| format!("Failed to run `git {}`. Is git installed?", args.join(" ")))?;
@@ -248,56 +253,61 @@ pub fn commit_in(dir: &Path) -> Option<String> {
     Some(id.trim().to_owned()).filter(|id| !id.is_empty())
 }
 
-/// A branch that does not have all commits of the branch it follows.
+/// The branch that another one follows, as git knew it at the last fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Behind {
-    /// How many commits are missing.
-    pub commits: u64,
-    /// How many commits it has that the other one does not.
+pub struct Followed {
+    /// Such as `origin/main`.
+    pub name: String,
+    /// Whether it is on a remote, and not in this repository.
+    pub is_remote: bool,
+    /// Whether it was deleted.
+    pub is_gone: bool,
+    /// How many of its commits the other branch does not have.
+    pub behind: u64,
+    /// How many commits the other branch has that it does not.
     pub ahead: u64,
-    /// The branch it follows, such as `origin/main`.
-    pub upstream: String,
-    /// When git last asked a remote for news. `None` if nobody knows, or if the
-    /// other branch is in this repository as well.
+    /// When git last asked a remote for news, if that is known.
     pub fetched: Option<DateTime<Utc>>,
 }
 
-/// How far the branch that is checked out at `dir` is behind the one it follows.
-/// `None` if it is not, or follows none.
-///
-/// This asks no remote, so it knows only about commits that were fetched.
-pub fn behind_in(dir: &Path) -> Option<Behind> {
+/// The branch that `branch` follows in the repository at `dir`, if it follows
+/// one. This asks no remote, so it knows only what was fetched.
+pub fn followed_in(dir: &Path, branch: &str) -> Result<Option<Followed>> {
     let git = |args: &[&str]| {
         let mut cmd = git_command();
         // A partial clone would get missing objects from its remote.
         cmd.env("GIT_NO_LAZY_FETCH", "1").current_dir(dir);
-        let out = cmd.args(args).output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        out.status.success().then_some(text)
+        output_of(cmd, args)
     };
-    let range = "HEAD...@{upstream}";
-    let counts = git(&["rev-list", "--left-right", "--count", range, "--"])?;
-    let mut counts = counts.split_whitespace().map(str::parse::<u64>);
-    let (ahead, commits) = (counts.next()?.ok()?, counts.next()?.ok()?);
-    if commits == 0 {
-        return None;
+    let format = "--format=%(upstream)%00%(upstream:track,nobracket)";
+    let state = git(&["for-each-ref", format, &format!("refs/heads/{branch}")])?;
+    // A branch without commits is not there yet.
+    let (full, state) = state.trim_end().split_once('\0').unwrap_or_default();
+    if full.is_empty() {
+        return Ok(None);
     }
-    let names = git(&[
-        "rev-parse",
-        "--git-common-dir",
-        "--symbolic-full-name",
-        "@{upstream}",
-    ])?;
-    let (folder, upstream) = names.trim_end().split_once('\n')?;
-    let upstream = upstream.trim();
-    let remote = upstream.strip_prefix("refs/remotes/");
-    let local = upstream.strip_prefix("refs/heads/").unwrap_or(upstream);
-    Some(Behind {
-        commits,
-        ahead,
-        upstream: remote.unwrap_or(local).to_owned(),
-        fetched: remote.and_then(|_| last_fetch(&dir.join(folder.trim_end()))),
-    })
+    // Such as "gone" or "ahead 1, behind 14", or nothing if they are the same.
+    let count = |word: &str| {
+        let mut parts = state.split(", ");
+        parts.find_map(|part| part.strip_prefix(word)?.trim().parse::<u64>().ok())
+    };
+    let (is_gone, behind, ahead) = (state == "gone", count("behind"), count("ahead"));
+    let is_known = is_gone || state.is_empty() || behind.is_some() || ahead.is_some();
+    anyhow::ensure!(is_known, "`git for-each-ref` said {state:?}");
+    let remote = full.strip_prefix("refs/remotes/");
+    let fetched = match remote {
+        Some(_) => last_fetch(&dir.join(git(&["rev-parse", "--git-common-dir"])?.trim_end())),
+        None => None,
+    };
+    let local = full.strip_prefix("refs/heads/").unwrap_or(full);
+    Ok(Some(Followed {
+        name: remote.unwrap_or(local).to_owned(),
+        is_remote: remote.is_some(),
+        is_gone,
+        behind: behind.unwrap_or(0),
+        ahead: ahead.unwrap_or(0),
+        fetched,
+    }))
 }
 
 /// When git last fetched into the repository that it keeps in the folder `git`.
@@ -490,12 +500,14 @@ pub(crate) fn branch_scope_in(
     git_program: &str,
 ) -> std::result::Result<BranchScope, BranchDetectionError> {
     let fail = |msg: String| Err(BranchDetectionError(msg));
+    // The folders above a relative path are not in it.
     let start = match dir {
-        Some(dir) => dir.to_path_buf(),
-        None => match std::env::current_dir() {
-            Ok(dir) => dir,
-            Err(e) => return fail(format!("cannot read the current directory: {e}")),
-        },
+        Some(dir) => std::path::absolute(dir),
+        None => std::env::current_dir(),
+    };
+    let start = match start {
+        Ok(dir) => dir,
+        Err(e) => return fail(format!("cannot read the current directory: {e}")),
     };
     // Decided without git, so a missing or broken git can't make a
     // repository look like "no repository".
@@ -1112,6 +1124,13 @@ mod tests {
             Ok(BranchScope::NotARepository)
         );
         assert_eq!(BranchScope::NotARepository.branch_name(), None);
+    }
+
+    /// The tests run in the folder of a crate, below the one with `.git`.
+    #[test]
+    fn a_relative_path_is_in_the_same_repository() {
+        let here = branch_scope_in(Some(Path::new(".")), "git");
+        assert_eq!(here, branch_scope_in(None, "git"));
     }
 
     #[test]

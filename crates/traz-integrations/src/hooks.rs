@@ -13,6 +13,7 @@ use traz_core::redact::{Cleaner, ExactTexts, sanitize_text};
 use traz_db::{Db, NewPrompt, PromptAnswer};
 
 use crate::boot::Boot;
+use crate::live::Others;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HookInput {
@@ -304,7 +305,7 @@ pub async fn handle_hook_with(
                 _ => String::new(),
             };
             // The agent has heard about the others already.
-            let boot = Boot::read(db, Path::new("."), Ok(Vec::new())).await;
+            let boot = Boot::read(db, Path::new("."), Ok(Others::default())).await;
             let boot = boot.before_events();
             match db
                 .get_context_optimized(

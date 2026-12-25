@@ -16,6 +16,7 @@ use traz_core::redact::{add_own_patterns, sanitize_text};
 use traz_core::{Doing, LiveAgent, LiveNews, LiveProcess, LiveReport, LiveStatus, TrazConfig};
 use traz_db::LiveStore;
 
+use crate::boot::shortened;
 use crate::hooks::{
     end_of_file, first_line, is_automatic, last_stopped, prompt_title, relative_in_repo,
     split_pasted,
@@ -195,22 +196,52 @@ pub fn describe(agent: &LiveAgent, now: DateTime<Utc>) -> String {
     text
 }
 
-/// The agents at work in `project`, each in one line, for a program that one of
-/// them may have started itself. `ancestors` are the programs it was started by.
+/// The agents at work in a project besides the one that asks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Others {
+    /// Each in one line.
+    pub lines: Vec<String>,
+    /// Whether the one that asks may be among them: a program with several chats
+    /// cannot tell which of them it is.
+    pub maybe_me: bool,
+}
+
+/// The agents at work in `project`, for a program that one of them may have
+/// started. `ancestors` are the programs it was started by, the nearest first.
 pub fn others_among(
     agents: &[LiveAgent],
     project: &str,
     ancestors: &[Process],
     now: DateTime<Utc>,
-) -> Vec<String> {
+) -> Others {
+    /// How much of a task is shown. The files say more to the others.
+    const TASK: usize = 60;
     let is_here = |agent: &&LiveAgent| agent.is_busy() && agent.project.as_deref() == Some(project);
-    let here: Vec<_> = agents.iter().filter(is_here).collect();
-    // Programs with several chats in one process cannot tell which one asks.
-    let knows_me = here.iter().filter(|a| is_mine(a, ancestors)).count() == 1;
-    here.into_iter()
-        .filter(|agent| !(knows_me && is_mine(agent, ancestors)))
-        .map(|agent| describe(agent, now))
-        .collect()
+    let here: Vec<&LiveAgent> = agents.iter().filter(is_here).collect();
+    // An agent can have been started by another one, so the nearest counts.
+    let started_by = |program: &Process| -> Vec<&LiveAgent> {
+        let program = std::slice::from_ref(program);
+        let mine = here.iter().filter(|agent| is_mine(agent, program));
+        mine.copied().collect()
+    };
+    let mut mine = ancestors.iter().map(started_by);
+    let mine = mine.find(|mine| !mine.is_empty()).unwrap_or_default();
+    let me = match mine.as_slice() {
+        [me] => Some(*me),
+        _ => None,
+    };
+    let is_other = |agent: &&&LiveAgent| me.is_none_or(|me| !std::ptr::eq(me, **agent));
+    let others = here.iter().filter(is_other);
+    let line = |agent: &&LiveAgent| {
+        let mut agent = LiveAgent::clone(agent);
+        agent.task = agent.task.map(|task| shortened(&task, TASK));
+        agent.detail = None;
+        describe(&agent, now)
+    };
+    Others {
+        lines: others.map(line).collect(),
+        maybe_me: mine.len() > 1,
+    }
 }
 
 /// Who a hook is from, and its news. `None` if it is not kept what agents do

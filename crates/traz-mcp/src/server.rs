@@ -8,6 +8,7 @@ use traz_core::note::parse_note_id;
 use traz_core::prompt::parse_prompt_id;
 use traz_db::Db;
 use traz_integrations::boot::{self, Boot};
+use traz_integrations::live::Others;
 
 use crate::arguments::{self, Arguments, nothing_changed, only_reads};
 use crate::session::McpSession;
@@ -270,7 +271,7 @@ fn build_tool_definitions(experimental: bool, confirm_above: usize) -> Value {
     let mut tools = vec![
         json!({
             "name": "traz_boot",
-            "description": "Call this once at the start of a chat, before you change anything. In about 400 tokens it says whether your files are behind the remote branch, which other coding agents are at work in this project, where the work stopped (the latest checkpoint), what was done last, and how many internal notes are open. It only reads: it never fetches or pulls.",
+            "description": "Call this once at the start of a chat, before you change anything. In about 400 tokens it says whether your files are behind the remote branch as of the last fetch, which other coding agents are at work in this project, where the work stopped (the latest checkpoint), what was done last, and how many internal notes are open. It only reads: it never fetches or pulls.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -670,7 +671,7 @@ async fn call_tool(db: &Db, name: &str, args: &Arguments, session: &McpSession) 
         "traz_boot" => {
             let others = match &session.live {
                 Some(live) => live.others().await,
-                None => Ok(Vec::new()),
+                None => Ok(Others::default()),
             };
             let boot = Boot::read(db, Path::new("."), others).await;
             tool_ok(&boot.text(max_tokens(args).unwrap_or(boot::MAX_TOKENS)))
