@@ -425,8 +425,8 @@ mod tests {
     #[test]
     fn windows_paths_use_forward_slashes() {
         assert_eq!(
-            command(Path::new(r"F:\rust\cargo\bin\traz.exe"), "summarize"),
-            "\"F:/rust/cargo/bin/traz.exe\" hook claude summarize"
+            command(Path::new(r"C:\tools\bin\traz.exe"), "summarize"),
+            "\"C:/tools/bin/traz.exe\" hook claude summarize"
         );
     }
 

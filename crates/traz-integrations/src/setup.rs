@@ -1768,8 +1768,8 @@ mod tests {
     #[test]
     fn binary_paths_match_whatever_the_slashes() {
         assert!(mentions(
-            r#"command: "F:/rust/bin/traz.exe""#,
-            Path::new(r"F:\rust\bin\traz.exe")
+            r#"command: "C:/tools/bin/traz.exe""#,
+            Path::new(r"C:\tools\bin\traz.exe")
         ));
         assert!(!mentions("command: traz", Path::new("/opt/traz/bin/traz")));
     }

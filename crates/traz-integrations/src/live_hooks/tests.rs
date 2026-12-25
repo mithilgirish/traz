@@ -322,6 +322,15 @@ fn calls(dir: &Path) -> Vec<String> {
     lines.filter(|line| !line.is_empty()).collect()
 }
 
+/// Git Bash, wherever Git is installed. Only `bash` can be the one of WSL.
+fn git_bash() -> Option<String> {
+    let git = Command::new("git").arg("--exec-path").output().ok()?;
+    let inside = PathBuf::from(String::from_utf8(git.stdout).ok()?.trim());
+    let mut places = inside.ancestors().map(|dir| dir.join("bin/bash.exe"));
+    let bash = places.find(|bash| bash.is_file())?;
+    Some(bash.display().to_string())
+}
+
 #[test]
 fn every_shell_finds_traz_in_any_folder() {
     let shells: &[(&str, &[&str], Runner)] = if cfg!(windows) {
@@ -336,6 +345,10 @@ fn every_shell_finds_traz_in_any_folder() {
     } else {
         &[("sh", &["-c"], Runner::Posix)]
     };
+    let git_bash = git_bash();
+    // GitHub's computers have it, so there it is never left out.
+    let must_be_there = cfg!(windows) && std::env::var_os("GITHUB_ACTIONS").is_some();
+    assert!(git_bash.is_some() || !must_be_there, "no Git Bash");
     let home = Home::new();
     for folder in ["plain", "it's my folder", "a$b `c` $HOME"] {
         let dir = home.0.path().join(folder);
@@ -350,10 +363,8 @@ fn every_shell_finds_traz_in_any_folder() {
         let has_name = |rest: &str| rest.starts_with(|c: char| c.is_alphabetic() || c == '{');
         assert!(!command.split('$').skip(1).any(has_name), "{command}");
         cases.push((shells[0].0, shells[0].1, command.clone()));
-        // Without its path, this can be the one of WSL.
-        let git_bash = "C:/Program Files/Git/bin/bash.exe";
-        if Path::new(git_bash).is_file() {
-            cases.push((git_bash, &["-c"][..], command));
+        if let Some(git_bash) = &git_bash {
+            cases.push((git_bash.as_str(), &["-c"][..], command));
         }
         for (shell, args, command) in cases {
             let mut child = Command::new(shell)

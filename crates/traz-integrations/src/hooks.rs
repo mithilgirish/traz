@@ -2419,7 +2419,7 @@ mod tests {
     fn paths_are_made_relative_to_the_repository() {
         assert_eq!(relative_to("/repo/src/a.rs", Some("/repo")), "src/a.rs");
         assert_eq!(
-            relative_to(r"F:\project\traz\src\a.rs", Some("F:/project/traz")),
+            relative_to(r"C:\work\shop\src\a.rs", Some("C:/work/shop")),
             "src/a.rs"
         );
         assert_eq!(
