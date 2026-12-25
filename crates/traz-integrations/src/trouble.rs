@@ -5,44 +5,57 @@ use crate::process::{self, Process};
 use std::path::{Path, PathBuf};
 
 /// What to do about `error`, if it says that the memory in the file `memory` cannot be
-/// used. It must be the whole error with its causes, as `{:#}` writes it.
+/// used. It must be the whole error with its causes, as `{:#}` writes it, and not from
+/// something that uses another database, such as the one for `traz agents`.
 pub fn advice(error: &str, memory: &Path) -> Option<String> {
     let file = memory.display();
     let not_open = format!(
         "traz cannot open the memory {file}. Check that you may read and change this file and \
          its folder."
     );
-    if error.contains("Unable to open connection to local database") {
+    if error.contains(&format!(
+        "Unable to open connection to local database {file}:"
+    )) {
         return Some(not_open);
     }
-    // Without these words, it can be a text that somebody wrote.
-    let (_, failure) = error.split_once("SQLite failure: `")?;
-    let is = |what: &str| failure.starts_with(what);
-    if is("database is locked") || is("database table is locked") {
-        return Some(locked(memory, &process::users_of(&files_of(memory))));
+    // What SQLite says is the cause, and so the end. Elsewhere it is about a backup, or a
+    // text that somebody wrote, such as the title of an event.
+    let (_, failure) = error.rsplit_once("SQLite failure: `")?;
+    let failure = failure.strip_suffix('`')?;
+    if failure.starts_with("malformed database schema") {
+        return Some(damaged(memory));
     }
-    if is("unable to open database file") {
-        return Some(not_open);
-    }
-    if is("attempt to write a readonly database") {
-        return Some(format!(
+    Some(match failure {
+        "database is locked" | "database table is locked" => {
+            locked(memory, &process::users_of(&files_of(memory)))
+        }
+        "unable to open database file" => not_open,
+        "attempt to write a readonly database" => format!(
             "traz may read the memory {file}, but not change it. Check the permissions of this \
              file and its folder."
-        ));
-    }
-    if is("database or disk is full") {
-        return Some(format!(
+        ),
+        "database or disk is full" => format!(
             "There is no room left on the disk of the memory {file}. Free some, and try again."
-        ));
-    }
-    if is("file is not a database") || is("database disk image is malformed") {
-        return Some(format!(
-            "The memory {file} is damaged. `traz restore` brings back a backup. If that says the \
-             same, move the file to another folder, together with those next to it that end in \
-             -wal and -shm, and run `traz init`: it offers the latest safety copy."
-        ));
-    }
-    None
+        ),
+        "file is not a database" | "database disk image is malformed" => damaged(memory),
+        _ => return None,
+    })
+}
+
+/// `traz restore` works in the memory that is there, so the damaged one has to go first.
+fn damaged(memory: &Path) -> String {
+    // Only the memory of a project has safety copies.
+    let is_of_project = memory.parent().is_some_and(|dir| dir.ends_with(".traz"));
+    let copy = match is_of_project {
+        true => ", or run `traz init`, which offers the latest safety copy",
+        false => "",
+    };
+    format!(
+        "The memory {} is damaged. Move this file to another folder, together with those next to \
+         it that end in -wal and -shm. Then run `traz restore` with a name that `traz backup \
+         --list` shows{copy}.",
+        memory.display()
+    )
 }
 
 /// The files that SQLite has open for the memory in `memory`.
@@ -93,10 +106,22 @@ mod tests {
                      /work/shop/.traz/traz.db: 14`";
         assert!(advice(error, memory).unwrap().contains("cannot open"));
 
+        // Nobody has saved copies of the memory that is not of a project.
+        let error = "SQLite failure: `file is not a database`";
+        let shared = advice(error, Path::new("/home/me/.local/share/traz/traz.db")).unwrap();
+        assert!(shared.contains("`traz restore`") && !shared.contains("`traz init`"));
+
         for other in [
             "No event with ID 7",
             "Unknown tag: database is locked",
             "SQLite failure: `no such column: tag`",
+            // About a backup, the live agents, and an event with such a title.
+            "old.db is not a usable traz backup (SQLite failure: `file is not a database`); \
+             nothing was changed",
+            "Failed to connect to database: `Unable to open connection to local database \
+             /home/me/.local/share/traz/live.db: 14`",
+            "Nothing was deleted. The newest:\n- #7 Fix SQLite failure: `file is not a database` \
+             on start\nCall it again with confirm: true.",
         ] {
             assert_eq!(advice(other, memory), None, "{other}");
         }

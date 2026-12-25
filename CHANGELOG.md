@@ -69,6 +69,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Agents were told that `traz_recent` returns the latest checkpoint, but it returns the latest events: a checkpoint with ten newer ones was never shown. They are now told to call `traz_boot`, which finds it (#14).
 - `traz doctor` ended with an error before it said anything if the memory could not be opened, which is when you need it most (#42).
 - With the environment variable `HF_HOME` set, the model for the search by meaning was downloaded to that folder and used, but `traz doctor` and `traz setup model` said that it was missing (#42).
+- `traz doctor` shows the last error of a git hook with its time, and no longer calls the hooks of husky and others missing if they run `traz capture` (#42).
 - `traz backfill-embeddings` without a working model said the same error once for each event, and then that all went well. It now says once what is wrong (#42).
 - `traz serve` listens on the port that `api_port` in `config.toml` or `TRAZ_PORT` names. It always took 4000, unless you gave it `--port`, while `traz doctor` looked at the other one. If the port is in use, it says how to choose another.
 - A new branch has the memory of the main one also where that is not called `main` or `master`. traz takes the name from the remote of the repository, or from `main_branch` in `config.toml`. Before, in a project with `trunk` or `develop`, agents on a new branch lost sight of everything older as soon as something was recorded there.

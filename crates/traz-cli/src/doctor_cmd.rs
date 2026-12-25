@@ -7,7 +7,8 @@ use crate::{agents_cmd, backup_cmd, main_branch, prompt_cmd, safety_cmd, scrub_c
 use std::time::Instant;
 use traz_core::TrazConfig;
 use traz_db::{Backup, BackupKind, Db, MEMORY_FORMAT};
-use traz_integrations::connection::{Connection, connection};
+use traz_integrations::connection::{Connection, Server, connection};
+use traz_integrations::recording::{Recorded, Stopped, records_commits, stopped};
 use traz_integrations::setup::{Env, Tool};
 use traz_integrations::{claude_settings, git, trouble};
 
@@ -103,21 +104,28 @@ pub async fn run(config: &TrazConfig) -> bool {
     };
 
     println!("\n  {BOLD}3. Recording:{RESET}");
-    print_capture(config.git_hooks);
+    look_at_recording(config, db.as_ref(), &mut findings).await;
     if git::get_current_branch_normalized().is_some() {
         let main = main_branch(config).unwrap_or_else(|| {
             "main or master (`main_branch` in config.toml names another)".to_owned()
         });
         line("Main Branch", &format!("{DIM}{main}{RESET}"));
     }
-    agents_cmd::print_doctor(config).await;
+    if let Some(wrong) = agents_cmd::print_doctor(config).await {
+        let what = format!("`traz agents` does not work. {wrong}");
+        findings.to_do.push(what);
+    }
 
     println!("\n  {BOLD}4. AI Tools on This Computer:{RESET}");
     let project =
         git::repo_root_of_cwd().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     match Env::new(project) {
         Ok(env) => look_at_tools(&env, &mut findings),
-        Err(e) => line("Tools", &format!("{YELLOW}⚠ {e:#}{RESET}")),
+        Err(e) => {
+            line("Tools", &format!("{MAGENTA}✗ {e:#}{RESET}"));
+            let what = format!("traz cannot look at your AI tools: {e:#}");
+            findings.to_do.push(what);
+        }
     }
 
     println!("\n  {BOLD}5. Local Machine Learning Checks:{RESET}");
@@ -163,7 +171,7 @@ async fn look_at_memory(db: &Db, findings: &mut Findings) {
                 .to_owned(),
         );
     }
-    print_backups(db);
+    look_at_backups(db, findings);
     if !safety_cmd::print_doctor_safety(db).await {
         findings
             .to_do
@@ -181,6 +189,12 @@ async fn look_at_memory(db: &Db, findings: &mut Findings) {
              `traz restore` brings one back."
                 .to_owned(),
         ),
+    }
+    if !db.config.wrong_patterns().is_empty() {
+        findings.to_do.push(
+            "Not every pattern in `secret_patterns` in config.toml is used. The reason is above."
+                .to_owned(),
+        );
     }
     let prompts = prompt_cmd::describe(db).await;
     let prompts = prompts.unwrap_or_else(|e| format!("cannot be read: {e:#}"));
@@ -228,17 +242,25 @@ fn describe_connection(tool: Tool, connection: &Connection) -> (String, Option<S
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = get_colors();
     let setup = format!("`traz setup {}`", tool.command_name());
+    // Setup leaves the files of a project alone.
+    let how = |server: &Server| match server.file {
+        Some(file) => format!("The command is in {file} in this project. Set it to `traz`."),
+        None => format!("{setup} changes that."),
+    };
     let text = match connection {
         Connection::This => format!("{GREEN}✓ Connected{RESET}"),
-        Connection::Other(command) => format!(
-            "{GREEN}✓ Connected{RESET}, but not to the traz that runs now: {command}. {setup} \
-             changes that."
+        Connection::Other(server) => format!(
+            "{GREEN}✓ Connected{RESET}, but not to the traz that runs now: {}. {}",
+            server.command,
+            how(server)
         ),
-        Connection::Broken(command) => {
+        Connection::Broken(server) => {
+            let command = &server.command;
             let text = format!("{MAGENTA}✗ Starts `{command}`, which is not there{RESET}");
             let what = format!(
-                "{} cannot start traz: `{command}` is not on this computer. {setup} repairs that.",
-                tool.name()
+                "{} cannot start traz: `{command}` is not on this computer. {}",
+                tool.name(),
+                how(server)
             );
             return (text, Some(what));
         }
@@ -317,10 +339,14 @@ async fn look_at_model(config: &TrazConfig, db: Option<&Db>, findings: &mut Find
             );
             findings.to_do.push(hint_to_backfill(&missing));
         }
-        Err(e) => line(
-            "Embeddings",
-            &format!("{MAGENTA}✗ Cannot be read: {e:#}{RESET}"),
-        ),
+        Err(e) => {
+            line(
+                "Embeddings",
+                &format!("{MAGENTA}✗ Cannot be read: {e:#}{RESET}"),
+            );
+            let what = format!("The embeddings cannot be read: {e:#}");
+            findings.to_do.push(what);
+        }
     }
 }
 
@@ -333,12 +359,16 @@ pub fn hint_to_backfill(missing: &str) -> String {
 
 /// Whether git commits and Claude Code turns are being recorded for the repository in
 /// the current directory, which may not want its commits recorded.
-fn print_capture(wants_git_hooks: bool) {
+async fn look_at_recording(config: &TrazConfig, db: Option<&Db>, findings: &mut Findings) {
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = get_colors();
     let Some(root) = git::repo_root_of_cwd() else {
         line("Git Hooks", &format!("{DIM}Not in a git repository{RESET}"));
         return;
+    };
+    let recorded = match db {
+        Some(db) => Recorded::of(db).await.ok().flatten(),
+        None => None,
     };
     let list = |items: &[(&str, bool)], on: bool| {
         let items = items.iter().filter(|(_, is_on)| *is_on == on);
@@ -348,25 +378,50 @@ fn print_capture(wants_git_hooks: bool) {
         Ok(hooks) if hooks.iter().all(|(_, on)| *on) => {
             format!("{GREEN}✓ {}{RESET}", list(&hooks, true))
         }
+        Ok(hooks) if !config.git_hooks && hooks.iter().all(|(_, on)| !on) => {
+            format!("{DIM}Not installed. Run `traz init` if you want them after all.{RESET}")
+        }
         Ok(hooks) => match git::custom_hooks_path(&root) {
-            Some(custom) => format!(
-                "{YELLOW}⚠ Not installed: git uses the hooks in `{custom}` (core.hooksPath).{RESET} \
-                 Add `traz capture` to its post-commit hook to record commits."
-            ),
-            None if !wants_git_hooks && hooks.iter().all(|(_, on)| !on) => {
-                format!("{DIM}Not installed. Run `traz init` if you want them after all.{RESET}")
+            Some(custom)
+                if recorded
+                    .as_ref()
+                    .is_some_and(|it| records_commits(&root, it)) =>
+            {
+                format!("{GREEN}✓ Commits are recorded{RESET} by the hooks in `{custom}`")
             }
-            None => format!(
-                "{YELLOW}⚠ Missing: {}{RESET}. Run `traz init` to install them.",
-                list(&hooks, false)
-            ),
+            Some(custom) => {
+                findings.to_do.push(format!(
+                    "Your commits are not recorded: git uses the hooks in `{custom}` \
+                     (core.hooksPath). Add `traz capture` to its post-commit hook."
+                ));
+                format!("{YELLOW}⚠ Not installed: git uses the hooks in `{custom}`{RESET}")
+            }
+            None => {
+                let missing = list(&hooks, false);
+                findings.to_do.push(format!(
+                    "Git hooks are missing ({missing}). `traz init` installs them."
+                ));
+                format!("{YELLOW}⚠ Missing: {missing}{RESET}")
+            }
         },
-        Err(e) => format!("{MAGENTA}✗ {e:#}{RESET}"),
+        Err(e) => {
+            let what = format!("traz cannot look at the git hooks: {e:#}");
+            findings.to_do.push(what);
+            format!("{MAGENTA}✗ {e:#}{RESET}")
+        }
     };
     line("Git Hooks", &hooks);
     if let Some(error) = git::last_hook_error(&root) {
         let text = format!("{YELLOW}{error}{RESET} (see .git/traz-hooks.log)");
         line("Last Hook Error", &text);
+    }
+    // Nothing empties that log, so an error in it can be an old one.
+    if recorded.is_some() && stopped(&root, recorded.as_ref()) == Some(Stopped::LastCommit) {
+        findings.to_do.push(
+            "The git hook failed for the last commit, so it is not in the memory. `traz capture` \
+             records it. The reason is above."
+                .to_owned(),
+        );
     }
     let claude = claude_settings::installed_claude_hooks(&root);
     let claude = if claude.iter().all(|(_, on)| *on) {
@@ -375,17 +430,19 @@ fn print_capture(wants_git_hooks: bool) {
             list(&claude, true)
         )
     } else if claude.iter().any(|(_, on)| *on) {
-        format!(
-            "{YELLOW}⚠ Hooks missing: {}{RESET}. Run `traz setup claude`.",
-            list(&claude, false)
-        )
+        let missing = list(&claude, false);
+        findings.to_do.push(format!(
+            "Hooks that record what Claude Code does are missing ({missing}). `traz setup claude` \
+             adds them."
+        ));
+        format!("{YELLOW}⚠ Hooks missing: {missing}{RESET}")
     } else {
         format!("{DIM}Not recording turns. Run `traz setup claude` to add the hooks.{RESET}")
     };
     line("Claude Code", &claude);
 }
 
-fn print_backups(db: &Db) {
+fn look_at_backups(db: &Db, findings: &mut Findings) {
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = get_colors();
     let Some(dir) = db.backup_dir() else {
@@ -400,6 +457,8 @@ fn print_backups(db: &Db) {
                 "Backups",
                 &format!("{MAGENTA}✗ Could not list: {e:#}{RESET}"),
             );
+            let what = format!("The backups cannot be listed: {e:#}");
+            findings.to_do.push(what);
             return;
         }
     };
@@ -443,15 +502,26 @@ mod tests {
     #[test]
     fn a_tool_that_cannot_start_traz_is_something_to_do() {
         let of = |connection| describe_connection(Tool::Codex, &connection);
-        let (text, what) = of(Connection::Broken("/gone/traz".to_owned()));
+        let server = |command: &str, file| Server {
+            command: command.to_owned(),
+            file,
+        };
+        let (text, what) = of(Connection::Broken(server("/gone/traz", None)));
         assert!(text.contains("`/gone/traz`, which is not there"), "{text}");
         let what = what.unwrap();
         assert!(what.starts_with("Codex cannot start traz"), "{what}");
         assert!(what.contains("`traz setup codex`"), "{what}");
 
+        // Setup would change another file.
+        let shared = Some(".mcp.json");
+        let (_, what) = of(Connection::Broken(server("/gone/traz", shared)));
+        let what = what.unwrap();
+        assert!(what.contains("The command is in .mcp.json"), "{what}");
+        assert!(!what.contains("traz setup"), "{what}");
+
         for (connection, expected) in [
             (Connection::This, "Connected"),
-            (Connection::Other("/old/traz".to_owned()), "/old/traz"),
+            (Connection::Other(server("/old/traz", None)), "/old/traz"),
             (Connection::Off, "Switched off"),
             (Connection::None, "`traz setup codex`"),
         ] {

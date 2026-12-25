@@ -225,7 +225,7 @@ impl Env {
     }
 
     /// The settings folder of Claude Code.
-    fn claude_folder(&self) -> PathBuf {
+    pub(crate) fn claude_folder(&self) -> PathBuf {
         self.folder("CLAUDE_CONFIG_DIR", ".claude")
     }
 
@@ -611,7 +611,7 @@ fn why_it_cannot_start(env: &Env, file: &str, entry: &Value) -> Option<String> {
 
 /// Whether `text` mentions `bin`, ignoring slash direction and (on Windows)
 /// case.
-pub(crate) fn mentions(text: &str, bin: &Path) -> bool {
+fn mentions(text: &str, bin: &Path) -> bool {
     normal(text).contains(&normal(&bin.display().to_string()))
 }
 

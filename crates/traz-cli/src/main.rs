@@ -20,7 +20,6 @@ use display::{
     print_context, print_diff, print_empty, print_event_detail, print_events, print_events_json,
     print_header, print_success, print_warning,
 };
-use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use traz_core::{Event, TrazConfig};
@@ -35,25 +34,13 @@ const CLI_TOOL: &str = "cli";
 /// line alone takes more than that.
 const STACK_SIZE: usize = 8 * 1024 * 1024;
 
-fn main() -> ExitCode {
-    let main = std::thread::Builder::new()
+fn main() -> Result<()> {
+    std::thread::Builder::new()
         .name("main".to_owned())
         .stack_size(STACK_SIZE)
-        .spawn(run);
-    let result = match main {
-        Ok(main) => main
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-        Err(e) => Err(e.into()),
-    };
-    let Err(e) = result else {
-        return ExitCode::SUCCESS;
-    };
-    eprintln!("Error: {e:?}");
-    if let Some(advice) = trouble::advice(&format!("{e:#}"), &TrazConfig::resolve().db_path) {
-        eprintln!("\n{advice}");
-    }
-    ExitCode::FAILURE
+        .spawn(run)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[tokio::main]
@@ -121,7 +108,9 @@ async fn run() -> Result<()> {
                 safety_cmd::save_meanwhile(&db);
             }
             let saves_a_copy = safety_cmd::saves_a_copy(&command);
-            run_command(command, &config, db.clone(), db_existed).await?;
+            run_command(command, &config, db.clone(), db_existed)
+                .await
+                .map_err(|e| with_advice(e, &config))?;
             if saves_a_copy {
                 safety_cmd::save(&db).await;
             }
@@ -136,7 +125,8 @@ async fn run() -> Result<()> {
 
 /// Open the memory for the repository of the current directory.
 async fn open_memory(config: &TrazConfig) -> Result<Arc<Db>> {
-    let mut db = Db::open(&config.db_path).await?;
+    let db = Db::open(&config.db_path).await;
+    let mut db = db.map_err(|e| with_advice(e, config))?;
     db.config.main_branch = main_branch(config);
     Ok(Arc::new(db))
 }
@@ -1166,11 +1156,11 @@ async fn run_command(
                     println!("{}", response);
                 }
                 Err(e) => {
-                    let e = with_advice(&e, config);
-                    eprintln!("Hook execution failed: {}", e);
+                    let e = with_advice(e, config);
+                    eprintln!("Hook execution failed: {e:#}");
                     let err_output = serde_json::json!({
                         "continue": true,
-                        "systemMessage": format!("traz hook execution failed: {}", e)
+                        "systemMessage": format!("traz hook execution failed: {e:#}")
                     });
                     println!("{}", err_output);
                 }
@@ -1185,11 +1175,11 @@ async fn run_command(
     Ok(())
 }
 
-/// An error, and what the user can do about it if traz knows that.
-fn with_advice(error: &anyhow::Error, config: &TrazConfig) -> String {
-    let error = format!("{error:#}");
-    match trouble::advice(&error, &config.db_path) {
-        Some(advice) => format!("{error}\n\n{advice}"),
+/// `error`, which came up while traz used the memory, with what the user can do about it
+/// if traz knows that.
+fn with_advice(error: anyhow::Error, config: &TrazConfig) -> anyhow::Error {
+    match trouble::advice(&format!("{error:#}"), &config.db_path) {
+        Some(advice) => anyhow::anyhow!("{error:?}\n\n{advice}"),
         None => error,
     }
 }
@@ -1207,7 +1197,9 @@ async fn run_typed(command: Commands) -> Result<()> {
     // traz meanwhile.
     let config = TrazConfig::resolve();
     let db = open_memory(&config).await?;
-    run_command(command, &config, db, true).await
+    run_command(command, &config, db, true)
+        .await
+        .map_err(|e| with_advice(e, &config))
 }
 
 async fn run_interactive() -> Result<()> {
@@ -1350,8 +1342,7 @@ async fn run_interactive() -> Result<()> {
                         }
                         _ => {
                             if let Err(e) = run_typed(cmd).await {
-                                let e = with_advice(&e, &TrazConfig::resolve());
-                                eprintln!("  \x1b[31m✗\x1b[0m Error: {e}");
+                                eprintln!("  \x1b[31m✗\x1b[0m Error: {e:#}");
                             }
                         }
                     }

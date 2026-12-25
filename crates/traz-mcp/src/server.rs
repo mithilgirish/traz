@@ -570,7 +570,10 @@ pub(crate) async fn handle_tool_call(db: &Db, req: &Value, session: &McpSession)
         Err(e) => return tool_err(&format!("{e}{}", nothing_changed(name))),
     };
     let mut reply = call_tool(db, name, &args, session).await;
-    add_advice(&mut reply, db.path());
+    // What the agents are doing is in another file.
+    if name != "traz_active" {
+        add_advice(&mut reply, db.path());
+    }
     // First, because a filter that was ignored changes what the answer means.
     if let Some(ignored) = args.ignored()
         && let Some(Value::String(text)) = reply.pointer_mut("/content/0/text")
@@ -1112,7 +1115,8 @@ mod tests {
 
         // An event can have the same words, and other errors have nothing to do with it.
         let event = json!({ "content": [{ "type": "text", "text": error }] });
-        for other in [event, tool_err("Event 7 not found.")] {
+        let refusal = format!("Nothing was deleted. The newest:\n- #7 Fix {error}\nCall it again.");
+        for other in [event, tool_err(&refusal), tool_err("Event 7 not found.")] {
             let mut reply = other.clone();
             add_advice(&mut reply, memory);
             assert_eq!(reply, other);

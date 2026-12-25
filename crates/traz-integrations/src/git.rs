@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use std::path::Path;
 use std::process::Command;
 use traz_core::Event;
@@ -990,7 +990,16 @@ pub fn installed_hooks(repo_path: &Path) -> Result<Vec<(&'static str, bool)>> {
         .collect())
 }
 
-/// The last line of the hook error log, if any hook has failed.
+/// When a hook has failed, and the rest of the line, which starts with its name, from a line
+/// of the log such as "2026-12-23 09:41:00 post-commit: what went wrong". `None` for the
+/// other lines of an error.
+pub(crate) fn failure(line: &str) -> Option<(NaiveDateTime, &str)> {
+    let (time, what) = line.split_at_checked(19)?;
+    let time = NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S").ok()?;
+    Some((time, what.strip_prefix(' ')?))
+}
+
+/// The first line of the last error in the log of the hooks, if any hook has failed.
 pub fn last_hook_error(repo_path: &Path) -> Option<String> {
     let output = Command::new("git")
         .args(["rev-parse", "--git-dir"])
@@ -1003,11 +1012,11 @@ pub fn last_hook_error(repo_path: &Path) -> Option<String> {
     } else {
         repo_path.join(dir)
     };
-    std::fs::read_to_string(dir.join("traz-hooks.log"))
-        .ok()?
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
+    let log = std::fs::read(dir.join("traz-hooks.log")).ok()?;
+    let log = String::from_utf8_lossy(&log);
+    let mut lines = log.lines().rev();
+    lines
+        .find(|line| failure(line).is_some())
         .map(str::to_owned)
 }
 
@@ -1016,6 +1025,21 @@ mod tests {
     use super::*;
     use std::fs;
     use std::process::Command;
+
+    #[test]
+    fn the_last_error_of_a_hook_has_its_time() {
+        let dir = repo();
+        assert_eq!(last_hook_error(&dir.0), None);
+        let log = "2026-12-20 08:00:00 pre-push: Error: an older one\n\
+                   2026-12-26 10:00:00 post-commit: Error: Failed to run database migrations\n\n\
+                   Caused by:\n    SQLite failure: `database is locked`\n\n\
+                   Another program is writing to the memory.\n";
+        fs::write(dir.0.join(".git").join("traz-hooks.log"), log).unwrap();
+        assert_eq!(
+            last_hook_error(&dir.0).as_deref(),
+            Some("2026-12-26 10:00:00 post-commit: Error: Failed to run database migrations")
+        );
+    }
 
     /// With `log.showSignature`, git says first what it thinks of a signature.
     #[test]

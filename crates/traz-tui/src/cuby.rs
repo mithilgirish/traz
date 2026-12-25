@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeDelta, Utc};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
-use traz_core::{Event, TrazConfig};
-use traz_db::{BackupKind, Db};
+use traz_core::Event;
 use traz_integrations::recording::{Recorded, Stopped, stopped};
 use traz_integrations::setup::Tool;
 
@@ -282,9 +281,6 @@ const LOOK_EVERY: Duration = Duration::from_secs(60);
 /// …and while something is wrong, more often: somebody may be fixing it.
 const LOOK_AGAIN: Duration = Duration::from_secs(10);
 
-/// Commits to compare with the repository.
-const COMMITS: u32 = 500;
-
 impl Watch {
     /// Look again without a wait.
     pub fn hurry(&mut self) {
@@ -321,24 +317,10 @@ pub async fn watch(app: &mut App) {
     };
     // Without an answer, say because somebody is writing in the settings, what
     // the last look found stays.
-    if let Ok(recorded) = recorded(&app.db).await {
+    if let Ok(recorded) = Recorded::of(&app.db).await {
         let look = move || stopped(&dir, recorded.as_ref());
         app.watch.looking = Some(std::thread::spawn(look));
     }
-}
-
-/// What the memory says about the commits, if the project wants them recorded.
-async fn recorded(db: &Db) -> anyhow::Result<Option<Recorded>> {
-    if !TrazConfig::load(db.path().to_path_buf())?.git_hooks {
-        return Ok(None);
-    }
-    // There is a backup from before each deletion.
-    let backups = db.backups()?;
-    let last = backups.iter().find(|b| b.kind == BackupKind::Automatic);
-    Ok(Some(Recorded {
-        commits: db.recorded_commits(COMMITS).await?,
-        deleted: last.map(|backup| backup.created_at),
-    }))
 }
 
 /// The folder to look at: where traz was started, if that is in the project
@@ -355,6 +337,8 @@ fn project_dir(db: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use traz_core::TrazConfig;
+    use traz_db::Db;
 
     fn event(id: i64, tool: &str, kind: &str) -> Event {
         let mut event = Event::new(tool.into(), kind.into(), "x".into(), None, None, None);
@@ -500,16 +484,16 @@ mod tests {
         let db = Db::open(&dir.path().join("traz.db")).await.unwrap();
         let id = db.insert_event(&event(1, "git", "commit")).await.unwrap();
         db.backup().await.unwrap();
-        let before = recorded(&db).await.unwrap().unwrap();
+        let before = Recorded::of(&db).await.unwrap().unwrap();
         assert_eq!(before.deleted, None, "somebody only made a backup");
         let start = Utc::now() - TimeDelta::seconds(1);
         db.delete_event(id).await.unwrap();
-        let after = recorded(&db).await.unwrap().unwrap();
+        let after = Recorded::of(&db).await.unwrap().unwrap();
         assert!(after.deleted.is_some_and(|at| at > start));
 
         // With a mistake in the settings, there is nothing to go by.
         std::fs::write(dir.path().join("config.toml"), "git_hooks = maybe").unwrap();
-        assert!(recorded(&db).await.is_err());
+        assert!(Recorded::of(&db).await.is_err());
     }
 
     #[test]
