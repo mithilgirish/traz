@@ -247,7 +247,7 @@ impl Drop for Hurry<'_> {
 
 /// The model that traz uses.
 fn model() -> Model {
-    Arc::new(|texts| traz_embeddings::embed_texts(texts))
+    Arc::new(traz_embeddings::embed_texts::<String>)
 }
 
 /// Load it, if this program has not yet. The error says what to do.
