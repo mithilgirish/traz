@@ -477,11 +477,15 @@ impl Db {
 
         // Include the main branch as a fallback only when it actually has events,
         // preventing phantom branch entries in queries on repos that don't use it.
+        // `main` and `master` start from no other: where they hold the releases, what
+        // is on `develop` is not on them yet.
+        let own = self.config.main_branch.clone();
+        let own = own.filter(|_| !["main", "master"].contains(&branch_name));
         let mut check = self
             .conn
             .query(
                 "SELECT DISTINCT branch_name FROM events WHERE branch_name IN (?1, 'main', 'master')",
-                libsql::params![self.config.main_branch.clone()],
+                libsql::params![own],
             )
             .await?;
 

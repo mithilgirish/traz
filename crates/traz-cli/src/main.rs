@@ -115,10 +115,17 @@ async fn run() -> Result<()> {
 /// Open the memory for the repository of the current directory.
 async fn open_memory(config: &TrazConfig) -> Result<Arc<Db>> {
     let mut db = Db::open(&config.db_path).await?;
-    if db.config.main_branch.is_none() {
-        db.config.main_branch = traz_integrations::git::main_branch();
-    }
+    db.config.main_branch = main_branch(config);
     Ok(Arc::new(db))
+}
+
+/// The branch that others start from in the repository of the current directory, by
+/// the settings or else by its remote. `None` if both say nothing.
+fn main_branch(config: &TrazConfig) -> Option<String> {
+    let set = config.main_branch.as_deref().map(str::trim);
+    let set = set.filter(|branch| !branch.is_empty());
+    set.map(str::to_owned)
+        .or_else(traz_integrations::git::main_branch)
 }
 
 async fn run_command(
@@ -1139,6 +1146,12 @@ async fn run_command(
                     print_doctor_backups(&database);
                     copies_work = safety_cmd::print_doctor_safety(&database).await;
                     print_doctor_capture(config.git_hooks);
+                    if traz_integrations::git::get_current_branch_normalized().is_some() {
+                        let main = main_branch(config).unwrap_or_else(|| {
+                            "main or master (`main_branch` in config.toml names another)".to_owned()
+                        });
+                        println!("     - Main Branch:      {DIM}{main}{RESET}");
+                    }
                     // A damaged memory is a reason to run this, not to stop.
                     match scrub_cmd::print_doctor_secrets(&database).await {
                         Ok(none) => no_secrets = none,
@@ -1778,6 +1791,19 @@ fn cli_owner(tool: &str, agent_id: Option<String>) -> Result<traz_core::EventOwn
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_settings_name_the_main_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = traz_core::TrazConfig::load(dir.path().join("traz.db")).unwrap();
+        config.main_branch = Some(" trunk ".into());
+        assert_eq!(super::main_branch(&config).as_deref(), Some("trunk"));
+        let of_remote = traz_integrations::git::main_branch();
+        for nothing in [None, Some(" ".to_owned())] {
+            config.main_branch = nothing;
+            assert_eq!(super::main_branch(&config), of_remote);
+        }
+    }
+
     use super::*;
 
     #[tokio::test]

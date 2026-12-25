@@ -84,7 +84,9 @@ cuby_color = "blue"           # from v0.1.2: its colour: blue, peach, green, mau
 
 From v0.1.2 every setting is optional, and those you leave out keep their defaults. v0.1.1 ignores the file unless it sets both `db_path` (the database file) and `api_port`.
 
-A new branch has the memory of the main one, too. That is `main` or `master`, and from v0.1.2 also the one that the remote of your repository names, such as `trunk` or `develop` (`git remote set-head origin --auto` asks the remote again). Only a repository without a remote and with another name needs `main_branch`.
+A new branch has the memory of the main one, too. That is `main` or `master`, and from v0.1.2 also the one that the remote of your repository names, such as `trunk` or `develop`. `traz doctor` shows which one it is.
+
+Git knows that name in a repository that you cloned. In one that you started with `git init` and pushed later, or cloned with `--bare`, it can be missing. Then set `main_branch`, or let git ask the remote with `git remote set-head origin --auto`, which does not work in a bare one.
 
 What you change in the settings window of `traz tui` (press `s`) counts for all your projects. From v0.1.2 traz remembers it in `tui.toml`, in the folder of the shared database (see the table above):
 

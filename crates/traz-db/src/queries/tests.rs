@@ -224,6 +224,17 @@ mod tests {
         let event = db.get_event(id).await.unwrap().unwrap();
         assert_eq!(event.parent_event_id, Some(trunk));
 
+        // Where `main` holds the releases, it does not have what is only on the
+        // branch that others start from.
+        let mut db = test_db().await;
+        db.config.main_branch = Some("develop".into());
+        put_on(&db, "main", "Release 1", None).await;
+        put_on(&db, "develop", "Use libSQL", None).await;
+        let branches = db.get_ancestor_branches("main").await.unwrap();
+        assert_eq!(branches, ["main"]);
+        let branches = db.get_ancestor_branches("develop").await.unwrap();
+        assert_eq!(branches, ["develop", "main"]);
+
         // Without a word, no other name counts as the main one.
         let db = test_db().await;
         put_on(&db, "trunk", "Use libSQL", None).await;
