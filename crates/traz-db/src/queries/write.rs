@@ -8,7 +8,7 @@ use traz_core::Event;
 
 impl Db {
     /// Insert an event and return its auto-generated ID. Its vector for the search by
-    /// meaning is made later (see [`Db::add_missing_vectors`]).
+    /// meaning is made later (see [`Db::catch_up`]).
     pub async fn insert_event(&self, event: &Event) -> Result<i64> {
         // Secrets and terminal control characters are never stored, from
         // any source (CLI, MCP, hooks, REST, import).

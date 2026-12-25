@@ -2,14 +2,15 @@
 //!
 //! The model needs a while to load and to read a text, so nothing that saves an event
 //! waits for it. An event without a vector is found by its words at once. It gets its
-//! vector from the server that runs ([`Db::add_missing_vectors`]), from the next
-//! search, or from `traz backfill-embeddings`.
+//! vector from the server that runs, before the next search ([`Db::catch_up`]), or from
+//! `traz backfill-embeddings`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 
-use crate::database::Db;
+use crate::database::{BUSY_TIMEOUT, Db};
 
 /// How many texts the model reads at once. It fills them up to the length of the
 /// longest, so large groups do not help: 32 texts took longer for each than 4 did, and
@@ -19,9 +20,11 @@ const GROUP: usize = 4;
 /// How many events are in memory at once, to put those of like length in a group.
 const CHUNK: usize = 128;
 
-/// A search makes the vectors of this many events, the newest without one, before it
-/// looks, so that it also finds what was saved a moment ago.
+/// How many events [`Db::catch_up`] should take before a search that somebody asked for.
 pub const ADDED_BY_A_SEARCH: usize = 16;
+
+/// How long [`Db::catch_up`] waits for another program that writes to the memory.
+const PATIENCE: Duration = Duration::from_millis(50);
 
 /// Makes one vector for each text.
 type Model = Arc<dyn Fn(&[String]) -> Result<Vec<Vec<f32>>> + Send + Sync>;
@@ -45,30 +48,62 @@ impl Text {
     }
 }
 
+/// What became of events that were to get a vector.
+#[derive(Debug, Default)]
+pub struct Embedded {
+    /// How many vectors were made.
+    pub made: usize,
+    /// The events whose text the model failed on.
+    pub failed: Vec<i64>,
+    /// What it said about the last of them.
+    pub error: Option<String>,
+}
+
 impl Db {
     /// Make the vectors of all events that have none, and tell `progress` how many
-    /// are done and how many there are. Returns how many were made.
+    /// are done and how many there are.
     pub async fn backfill_missing_embeddings(
         &self,
         progress: impl FnMut(usize, usize),
-    ) -> Result<usize> {
+    ) -> Result<Embedded> {
         if !self.config.embeddings_enabled {
             anyhow::bail!("Search by meaning is off. `traz init --with-embeddings` turns it on.");
         }
         let missing = self.events_without_vector(None).await?;
-        self.embed_with(&missing, model(), progress).await
+        if !missing.is_empty() {
+            load_model().await?;
+        }
+        self.embed_with(&missing, model(), None, progress).await
     }
 
-    /// Make the vectors of the events `ids`, which have none. Returns how many were
-    /// made.
-    pub async fn embed_events(&self, ids: &[i64]) -> Result<usize> {
-        self.embed_with(ids, model(), |_, _| ()).await
+    /// Make the vectors of the events `ids`, which have none. An error of the model
+    /// itself says what to do.
+    pub async fn embed_events(&self, ids: &[i64]) -> Result<Embedded> {
+        if !ids.is_empty() {
+            load_model().await?;
+        }
+        self.embed_with(ids, model(), None, |_, _| ()).await
     }
 
-    /// Make the vectors of up to `limit` events that have none, the newest first.
-    pub async fn add_missing_vectors(&self, limit: usize) -> Result<usize> {
-        let missing = self.events_without_vector(Some(limit)).await?;
-        self.embed_events(&missing).await
+    /// Before a search: make the vectors of up to `limit` events, the newest without
+    /// one, so that it finds them by meaning, too. It works without them, so this
+    /// waits for nobody else that writes, and an error is no reason to stop.
+    pub async fn catch_up(&self, limit: usize) {
+        if !self.config.embeddings_enabled || !traz_embeddings::is_embedding_model_downloaded() {
+            return;
+        }
+        let done = async {
+            let missing = self.events_without_vector(Some(limit)).await?;
+            if missing.is_empty() {
+                return Ok(());
+            }
+            load_model().await?;
+            let done = self.embed_with(&missing, model(), Some(PATIENCE), |_, _| ());
+            done.await.map(drop)
+        };
+        if let Err(e) = done.await {
+            tracing::debug!("A search goes on without the vectors of new events: {e:#}");
+        }
     }
 
     /// The events without a vector, the newest first.
@@ -90,9 +125,11 @@ impl Db {
         &self,
         ids: &[i64],
         model: Model,
+        patience: Option<Duration>,
         mut progress: impl FnMut(usize, usize),
-    ) -> Result<usize> {
-        let (mut done, mut made) = (0, 0);
+    ) -> Result<Embedded> {
+        let mut result = Embedded::default();
+        let mut done = 0;
         for chunk in ids.chunks(CHUNK) {
             let mut texts = self.texts_of(chunk).await?;
             // Deleted meanwhile.
@@ -100,21 +137,38 @@ impl Db {
             texts
                 .sort_by_key(|text| text.title.len() + text.summary.as_deref().map_or(0, str::len));
             for group in texts.chunks(GROUP) {
-                let read: Vec<String> = group.iter().map(Text::for_the_model).collect();
-                let model = model.clone();
-                let vectors = tokio::task::spawn_blocking(move || model(&read)).await??;
-                anyhow::ensure!(
-                    vectors.len() == group.len(),
-                    "The embedding model returned {} vectors for {} texts",
-                    vectors.len(),
-                    group.len()
-                );
-                made += self.store_vectors(group, &vectors).await?;
+                let (mut read, mut vectors) = (Vec::new(), Vec::new());
+                match ask(&model, group).await {
+                    Ok(all) => {
+                        read.extend(group);
+                        vectors = all;
+                    }
+                    // A text that the model fails on must not cost the others theirs.
+                    Err(_) => {
+                        for text in group {
+                            match ask(&model, std::slice::from_ref(text)).await {
+                                Ok(one) => {
+                                    read.push(text);
+                                    vectors.extend(one);
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "The model cannot read event {}: {e:#}",
+                                        text.id
+                                    );
+                                    result.failed.push(text.id);
+                                    result.error = Some(format!("{e:#}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                result.made += self.store_vectors(&read, &vectors, patience).await?;
                 done += group.len();
                 progress(done, ids.len());
             }
         }
-        Ok(made)
+        Ok(result)
     }
 
     async fn texts_of(&self, ids: &[i64]) -> Result<Vec<Text>> {
@@ -136,13 +190,27 @@ impl Db {
     /// Store what the model made of `texts`. While it read them, another traz can have
     /// made the same vectors, deleted an event, or taken a secret out of its text. The
     /// vector of an old text must not come back then.
-    async fn store_vectors(&self, texts: &[Text], vectors: &[Vec<f32>]) -> Result<usize> {
+    ///
+    /// With `patience`, it gives up if others write to the memory for longer than that.
+    async fn store_vectors(
+        &self,
+        texts: &[&Text],
+        vectors: &[Vec<f32>],
+        patience: Option<Duration>,
+    ) -> Result<usize> {
         let sql = "INSERT INTO event_embeddings (event_id, vector, model_version, created_at)
                    SELECT id, ?2, ?3, ?4 FROM events
                    WHERE id = ?1 AND title IS ?5 AND summary IS ?6
                      AND NOT EXISTS (SELECT 1 FROM event_embeddings WHERE event_id = ?1)";
         let now = chrono::Utc::now().to_rfc3339();
-        let _write_guard = self.write_lock.lock().await;
+        let _write_guard = match patience {
+            None => self.write_lock.lock().await,
+            Some(_) => self.write_lock.try_lock()?,
+        };
+        let _hurry = match patience {
+            None => None,
+            Some(patience) => Some(Hurry::new(&self.conn, patience)?),
+        };
         let mut stored = 0;
         for (text, vector) in texts.iter().zip(vectors) {
             let bytes: Vec<u8> = vector.iter().flat_map(|f| f.to_le_bytes()).collect();
@@ -160,12 +228,48 @@ impl Db {
     }
 }
 
-/// The model that traz uses. Its errors say what to do.
+/// Lets a connection wait less long for other programs than usual, until it is dropped.
+/// Whoever holds the write lock may use it: nobody else writes with the connection then.
+struct Hurry<'a>(&'a libsql::Connection);
+
+impl<'a> Hurry<'a> {
+    fn new(conn: &'a libsql::Connection, patience: Duration) -> Result<Self> {
+        conn.busy_timeout(patience)?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for Hurry<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.busy_timeout(BUSY_TIMEOUT);
+    }
+}
+
+/// The model that traz uses.
 fn model() -> Model {
-    Arc::new(|texts| {
-        traz_embeddings::embed_texts(texts)
-            .map_err(|e| anyhow::anyhow!(traz_embeddings::explain(&e)))
-    })
+    Arc::new(|texts| traz_embeddings::embed_texts(texts))
+}
+
+/// Load it, if this program has not yet. The error says what to do.
+async fn load_model() -> Result<()> {
+    tokio::task::spawn_blocking(|| traz_embeddings::get_embedder().map(drop))
+        .await?
+        .map_err(|e| anyhow::anyhow!(traz_embeddings::explain(&e)))
+}
+
+/// One vector of the `model` for each of `texts`.
+async fn ask(model: &Model, texts: &[Text]) -> Result<Vec<Vec<f32>>> {
+    let texts: Vec<String> = texts.iter().map(Text::for_the_model).collect();
+    let model = model.clone();
+    let (vectors, asked) =
+        tokio::task::spawn_blocking(move || (model(&texts), texts.len())).await?;
+    let vectors = vectors?;
+    anyhow::ensure!(
+        vectors.len() == asked,
+        "The embedding model returned {} vectors for {asked} texts",
+        vectors.len()
+    );
+    Ok(vectors)
 }
 
 #[cfg(test)]
@@ -255,8 +359,8 @@ mod tests {
         let (model, seen) = lengths();
         let ids = db.events_without_vector(None).await.unwrap();
         let mut steps = Vec::new();
-        let made = db.embed_with(&ids, model, |done, total| steps.push((done, total)));
-        assert_eq!(made.await.unwrap(), ids.len());
+        let made = db.embed_with(&ids, model, None, |done, total| steps.push((done, total)));
+        assert_eq!(made.await.unwrap().made, ids.len());
         assert_eq!(vectors(&db).await, expected);
         assert_eq!(steps[0], (GROUP, ids.len()));
         assert_eq!(steps.last(), Some(&(ids.len(), ids.len())));
@@ -283,7 +387,8 @@ mod tests {
         db.conn.execute(old, values).await.unwrap();
 
         let (model, seen) = lengths();
-        assert_eq!(db.embed_with(&[id], model, |_, _| ()).await.unwrap(), 1);
+        let made = db.embed_with(&[id], model, None, |_, _| ()).await.unwrap();
+        assert_eq!(made.made, 1);
         let read = seen.lock().unwrap()[0][0].clone();
         assert!(read.starts_with("Rotate the key It was "), "{read}");
         assert!(!read.contains(&secret), "{read}");
@@ -318,35 +423,74 @@ mod tests {
         .unwrap();
 
         let made = vec![vec![7.0, 0.0]; 4];
-        assert_eq!(db.store_vectors(&texts, &made).await.unwrap(), 1);
+        let texts: Vec<&Text> = texts.iter().collect();
+        assert_eq!(db.store_vectors(&texts, &made, None).await.unwrap(), 1);
         assert_eq!(vectors(&db).await, [(ids[0], 7.0), (ids[3], 1.0)]);
         // The changed one still waits for its new vector.
         assert_eq!(db.events_without_vector(None).await.unwrap(), [ids[1]]);
     }
 
     #[tokio::test]
-    async fn a_model_that_fails_leaves_what_was_done_before() {
+    async fn a_text_that_the_model_fails_on_costs_the_others_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let db = memory(&dir).await;
-        for n in 0..GROUP + 1 {
-            save(&db, &"x".repeat(n + 1)).await;
+        let mut ids = Vec::new();
+        for title in ["one", "two", "bad", "four", "five", "six"] {
+            ids.push(save(&db, title).await);
         }
-        let model: Model = Arc::new(|texts| match texts.len() {
-            GROUP => Ok(vec![vec![1.0]; GROUP]),
-            _ => anyhow::bail!("out of memory"),
+        let model: Model = Arc::new(|texts| {
+            anyhow::ensure!(!texts.iter().any(|text| text.starts_with("bad")), "no idea");
+            Ok(vec![vec![1.0]; texts.len()])
         });
-        let ids = db.events_without_vector(None).await.unwrap();
-        let error = db.embed_with(&ids, model, |_, _| ()).await.unwrap_err();
-        assert_eq!(error.to_string(), "out of memory");
-        assert_eq!(vectors(&db).await.len(), GROUP);
-        assert_eq!(db.events_without_vector(None).await.unwrap().len(), 1);
+        let done = db.embed_with(&ids, model, None, |_, _| ()).await.unwrap();
+        assert_eq!((done.made, &done.failed[..]), (5, &ids[2..3]));
+        assert_eq!(done.error.as_deref(), Some("no idea"));
+        assert_eq!(db.events_without_vector(None).await.unwrap(), [ids[2]]);
+
+        // A model that panics is no different.
+        let model: Model = Arc::new(|_| panic!("a bug in the model"));
+        let done = db.embed_with(&ids[2..3], model, None, |_, _| ()).await;
+        assert_eq!(done.unwrap().failed, [ids[2]]);
+    }
+
+    /// A search must not hang because somebody else writes.
+    #[tokio::test]
+    async fn before_a_search_nobody_waits_for_others_that_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = memory(&dir).await;
+        let id = save(&db, "Use libSQL").await;
+        let hurried = || async {
+            let (model, _) = lengths();
+            let start = std::time::Instant::now();
+            let done = db.embed_with(&[id], model, Some(PATIENCE), |_, _| ()).await;
+            assert!(start.elapsed() < BUSY_TIMEOUT / 2, "{:?}", start.elapsed());
+            done.map(|done| done.made)
+        };
+
+        // In this program.
+        let writing = db.write_lock.lock().await;
+        assert!(hurried().await.is_err());
+        drop(writing);
+
+        // In another one.
+        let other = memory(&dir).await;
+        other.conn.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+        assert!(hurried().await.is_err());
+        other.conn.execute("ROLLBACK", ()).await.unwrap();
+
+        assert_eq!(hurried().await.unwrap(), 1);
+        // Everybody else is as patient as before.
+        let mut rows = db.conn.query("PRAGMA busy_timeout", ()).await.unwrap();
+        let now: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(u128::from(now.unsigned_abs()), BUSY_TIMEOUT.as_millis());
     }
 
     #[tokio::test]
     async fn a_backfill_needs_the_search_by_meaning_to_be_on() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = memory(&dir).await;
-        assert_eq!(db.backfill_missing_embeddings(|_, _| ()).await.unwrap(), 0);
+        let done = db.backfill_missing_embeddings(|_, _| ()).await.unwrap();
+        assert_eq!((done.made, done.failed.len()), (0, 0));
         db.config.embeddings_enabled = false;
         let error = db.backfill_missing_embeddings(|_, _| ()).await.unwrap_err();
         assert!(error.to_string().contains("traz init --with-embeddings"));

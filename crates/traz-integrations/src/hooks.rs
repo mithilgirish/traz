@@ -87,6 +87,8 @@ pub fn session_key_for_branch(branch_name: &str) -> String {
 /// the whole event being rejected and silently dropped.
 const HOOK_TITLE_MAX: usize = 480;
 const HOOK_SUMMARY_MAX: usize = 9_500;
+/// How many new events a prompt prepares for the search by meaning.
+const ADDED_BY_A_PROMPT: usize = 4;
 
 /// Truncate `s` to at most `max_bytes` on a UTF-8 char boundary, appending a marker.
 pub(crate) fn clamp_text(s: String, max_bytes: usize) -> String {
@@ -260,6 +262,8 @@ pub async fn handle_hook_with(
                         ..Default::default()
                     }
                 };
+                // Few, because the user waits for the answer to this prompt.
+                db.catch_up(ADDED_BY_A_PROMPT).await;
                 let matches = db
                     .hybrid_search(prompt, &filters, 3)
                     .await

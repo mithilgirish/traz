@@ -108,8 +108,8 @@ async fn run() -> Result<()> {
             if safety_cmd::runs_for_hours(&command) {
                 safety_cmd::save_meanwhile(&db);
             }
-            if is_server {
-                vectors_cmd::add_meanwhile(&db);
+            if is_server || matches!(&command, Commands::Tui) {
+                vectors_cmd::add_meanwhile(&db, is_server);
             }
             let saves_a_copy = safety_cmd::saves_a_copy(&command);
             run_command(command, &config, db.clone(), db_existed)
@@ -466,7 +466,17 @@ async fn run_command(
                 ..traz_db::SearchFilters::written_by(tool.as_deref(), agent_id.as_deref())
             };
 
-            let results = db.hybrid_search(&query, &filters, limit).await?;
+            db.catch_up(traz_db::ADDED_BY_A_SEARCH).await;
+            let found = db.search(&query, &filters, limit).await?;
+            if let Some(trouble) = found.trouble {
+                // The output of `--json` is for a program.
+                let warning = format!("Only searched for the words. {trouble}");
+                match json {
+                    true => eprintln!("Warning: {warning}"),
+                    false => print_warning(&warning),
+                }
+            }
+            let results = found.events;
 
             if results.is_empty() {
                 print_empty(&format!("No events matching \"{}\".", query));
@@ -836,6 +846,9 @@ async fn run_command(
                 Some(branch_refs)
             };
 
+            if query.is_some() {
+                db.catch_up(traz_db::ADDED_BY_A_SEARCH).await;
+            }
             let ctx = db
                 .get_context_optimized(
                     query.as_deref(),
@@ -1057,7 +1070,13 @@ async fn run_command(
                         imported, skipped
                     ));
                     let has_model = traz_embeddings::is_embedding_model_downloaded();
-                    if imported > 0 && config.embeddings_enabled && has_model {
+                    let is_wanted = imported > 0 && config.embeddings_enabled;
+                    if is_wanted && !has_model {
+                        print_warning(
+                            "The search by meaning does not find them yet, because its model is \
+                             missing. `traz init --with-embeddings` downloads it.",
+                        );
+                    } else if is_wanted {
                         print_info(
                             "Preparing them for the search by meaning. If you stop this with \
                              Ctrl+C, traz does the rest later.",

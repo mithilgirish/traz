@@ -19,6 +19,7 @@ async fn test_semantic_search_snapshot() {
         None,
     );
     db.insert_event(&e1).await.unwrap();
+    db.catch_up(10).await;
 
     let results = db
         .semantic_search("login", &Default::default(), 1)

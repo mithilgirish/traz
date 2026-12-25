@@ -66,6 +66,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `traz setup shell` shows the line for your shell with which `traz agents` sees agents without hooks. It used to name a script that was not part of traz (#85).
 - With the search by meaning on, saving an event no longer waits for its model, which each git commit, hook and `traz add` had to load first. On a test computer, a commit took 22 ms instead of 182 ms on Linux, and 160 ms instead of 436 ms on Windows. The event is found by its words at once. The MCP server or `traz serve` makes its vector while it runs, and a search makes those of the 16 newest events before it looks, so it finds them by meaning, too (#22).
 - `traz import` saves all events first and then makes their vectors. `traz backfill-embeddings` shows how far it is, and has an exit code of 1 if the model does not work (#22).
+- `traz search` and `traz tui` say so if the model for the search by meaning does not work and they only looked for the words (#22).
 - The model uses half of the processor's threads instead of all, so the computer stays usable during a large import (#22).
 
 ### Fixed
