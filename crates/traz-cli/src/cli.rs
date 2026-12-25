@@ -49,7 +49,7 @@ pub enum Commands {
     /// hooks that record every commit, the commits a merging pull brings in
     /// (such as PRs merged on GitHub), branch switches and pushes; and connects the AI
     /// coding tools it finds (Claude Code, Codex, Grok Build, which was called
-    /// Cursor, Antigravity, OpenCode, GitHub Copilot, Kiro, Warp) to traz, asking
+    /// Grok Build, Antigravity, OpenCode, GitHub Copilot, Kiro, Warp) to traz, asking
     /// first. Safe to run again: it repairs what is missing and leaves the rest.
     Init {
         /// Install the git hooks (the default; kept for older scripts)

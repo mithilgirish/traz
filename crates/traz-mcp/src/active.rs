@@ -204,7 +204,7 @@ mod tests {
              changed b.rs, a.rs\n\
              \n\
              Done in the last 24 hours:\n\
-             - Cursor: completed 1h 4m ago after 1m, \"Write docs\", branch main, PID 3\n\
+             - Grok Build: completed 1h 4m ago after 1m, \"Write docs\", branch main, PID 3\n\
              \n\
              At work in other projects: 1."
         );
