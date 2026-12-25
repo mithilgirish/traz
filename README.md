@@ -46,13 +46,13 @@
 
 `traz` is a local-first engineering memory layer designed specifically for AI-augmented development. 
 
-By capturing debugging history, architectural decisions, file modifications, and workflow traces as you code, `traz` establishes a highly searchable, persistent context timeline. This timeline is stored in a local SQLite database (FTS5 keyword index plus optional on-device embeddings) and automatically exposed via the **Model Context Protocol (MCP)**. This enables any compatible AI agent (Claude Code, Codex, Cursor, Antigravity, OpenCode) to instantly synchronize context without manual developer intervention or copy-pasting.
+By capturing debugging history, architectural decisions, file modifications, and workflow traces as you code, `traz` establishes a highly searchable, persistent context timeline. This timeline is stored in a local SQLite database (FTS5 keyword index plus optional on-device embeddings) and automatically exposed via the **Model Context Protocol (MCP)**. This enables any compatible AI agent (Claude Code, Codex, Grok Build, Antigravity, OpenCode) to instantly synchronize context without manual developer intervention or copy-pasting.
 
 ## The Context Fragmentation Problem
 
 Modern software development increasingly relies on multiple, specialized AI agents. A standard workflow might involve:
 1. Triaging a stack trace in Claude Code.
-2. Refactoring a dense component within Cursor IDE.
+2. Refactoring a dense component within Grok Build (formerly Cursor).
 3. Generating unit tests via a terminal agent like Codex or Antigravity.
 
 At every tool boundary, context is lost. The AI in the IDE does not inherently know what the AI in the terminal just fixed. Every new session starts as an isolated environment, forcing developers to manually rebuild the context window.
@@ -70,7 +70,7 @@ The `traz` architecture is built upon three primary pillars:
 ```mermaid
 graph TD
     A[Claude Code] -->|stdio / MCP| C(traz MCP Server)
-    B[Cursor IDE] -->|stdio / MCP| C
+    B[Grok Build] -->|stdio / MCP| C
     D[CLI / Shell Hooks] -->|Commands| C
     C --> E[(SQLite + FTS5 DB)]
     C --> F[fastembed-rs ONNX]
@@ -239,7 +239,7 @@ $ traz agents list
                  may it run `npm test`?
   ● Claude Code  running for 2m  [shop · feat/cart · PID 19404 · 1 file]
                  Fix the login form on mobile
-  ✓ Cursor       completed 1h ago after 12m  [blog · main]
+  ✓ Grok Build   completed 1h ago after 12m  [blog · main]
                  Write the release post
 ```
 `traz agents` opens this as a page that updates by itself. See the [User Guide](./docs/USER_GUIDE.md#coding-agents).
@@ -319,7 +319,7 @@ traz init
 |---|---|
 | Claude Code | Registers the MCP server, installs hooks that record each turn that edits files (your prompt, Claude's reply, the files and their diff), adds rules to `CLAUDE.md` |
 | Codex | Registers the MCP server (`codex mcp add`), adds rules to `AGENTS.md` |
-| Cursor | Adds the server to `~/.cursor/mcp.json`, adds rules to `.cursorrules` |
+| Grok Build, formerly Cursor (app, and from v0.1.2 `grok` in the terminal) | Adds the server to `~/.cursor/mcp.json`, which it still reads, adds rules to `AGENTS.md` (up to v0.1.1 to `.cursorrules`) |
 | Antigravity (`agy` CLI and app) | Adds the server to `~/.gemini/config/mcp_config.json` (and to an older `~/.gemini/antigravity/mcp_config.json` that is in use), adds rules to `AGENTS.md` |
 | OpenCode | Adds the server to `~/.config/opencode/opencode.jsonc`, adds rules to `AGENTS.md` |
 | GitHub Copilot (CLI and VS Code), from v0.1.2 | Registers the MCP server (`copilot mcp add`, or in `~/.copilot/mcp-config.json` without the CLI), adds rules to `AGENTS.md` |
@@ -338,7 +338,7 @@ Every step is safe to repeat: run `traz init` again to repair anything, for exam
 traz init --yes                 # no question (for scripts)
 traz init --tools claude,codex  # only these tools
 traz init --no-tools            # only the project and git hooks
-traz setup cursor               # set up (or repair) one tool
+traz setup codex                # set up (or repair) one tool
 ```
 
 ### Manual MCP Configuration
@@ -395,8 +395,8 @@ Long-running projects accumulate extensive, verbose timelines. Standard JSON ser
 
 ## Troubleshooting & FAQ
 
-**Q: `traz setup cursor` fails to detect my configuration.**
-A: Ensure you have initialized Cursor at least once so the `~/.cursor` configuration directory exists. You can manually append the JSON block defined in the Manual MCP Configuration section.
+**Q: Cursor is called Grok Build now. Does traz still work with it?**
+A: Yes. The app still reads its settings from `~/.cursor`, and `traz setup cursor` still connects it. From v0.1.2, `traz setup grok` does the same, and also connects `grok` in the terminal. Run it once after updating: it adds the rules to `AGENTS.md`, because `.cursorrules` is being phased out.
 
 **Q: Semantic search is returning errors or panicking in CI environments.**
 A: In headless CI environments missing certain runtime libraries, `fastembed-rs` may fail to generate embeddings. Set the `TRAZ_DISABLE_EMBEDDINGS=1` environment variable during automated testing to bypass vector generation.
@@ -410,7 +410,7 @@ A: Delete the project's `.traz/` folder and run `traz init` again. That removes 
 - [x] Local timeline storage (SQLite, full-text search with FTS5)
 - [x] CLI commands (recent, search, timeline, log, recap)
 - [x] Native MCP server
-- [x] One-step setup for Claude Code, Codex, Cursor, Antigravity and OpenCode
+- [x] One-step setup for Claude Code, Codex, Cursor (now Grok Build), Antigravity and OpenCode
 - [x] Automatic recording: git hooks (commits, merges, pulls) and Claude Code turns
 - [x] Branch-aware memory, per-tool checkpoints, rollback and subagent rollups
 - [x] Automatic backups and restore

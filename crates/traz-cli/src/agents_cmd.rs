@@ -343,7 +343,7 @@ fn hook_lines(env: &Env, known: &[LiveAgent]) -> Vec<String> {
     }
     if !off.is_empty() {
         let how = match tools.iter().filter(|(_, on)| !on).collect::<Vec<_>>()[..] {
-            [(tool, _)] => format!("traz setup {}", tool.id()),
+            [(tool, _)] => format!("traz setup {}", tool.command_name()),
             _ => "traz init".to_owned(),
         };
         lines.push(format!(
@@ -448,17 +448,17 @@ mod tests {
         assert_eq!(
             hook_lines(&env, &[]),
             [format!(
-                "{label} None in Codex, Cursor. `traz init` adds them."
+                "{label} None in Codex, Grok Build. `traz init` adds them."
             )]
         );
         traz_integrations::setup::setup(&env, Tool::Codex);
         let trust =
             format!("{label} Codex runs them only after you trust them: type /hooks in it.");
-        let cursor = format!("{label} None in Cursor. `traz setup cursor` adds them.");
+        let grok = format!("{label} None in Grok Build. `traz setup grok` adds them.");
         let on = format!("{label} ✓ Codex");
-        assert_eq!(hook_lines(&env, &[]), [on.clone(), cursor.clone(), trust]);
+        assert_eq!(hook_lines(&env, &[]), [on.clone(), grok.clone(), trust]);
         // Once it has said something, it is clear that they run.
-        assert_eq!(hook_lines(&env, &[agent(&[])]), [on, cursor]);
+        assert_eq!(hook_lines(&env, &[agent(&[])]), [on, grok]);
     }
 
     #[tokio::test]

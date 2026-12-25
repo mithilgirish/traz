@@ -1705,7 +1705,7 @@ pub(crate) mod tests {
         home.add(("cursor", "bug_fix", "b", 0)).await;
         home.add(("cursor", "bug_fix", "c", 0)).await;
         home.come_back(60).await;
-        assert_eq!(home.says(), "While you were away, Cursor fixed 2 bugs.");
+        assert_eq!(home.says(), "While you were away, Grok Build fixed 2 bugs.");
         // Who was here just now needs no hello.
         home.come_back(0).await;
         assert_eq!(home.says(), "I remember 3 things about shop.");
@@ -1716,7 +1716,7 @@ pub(crate) mod tests {
         home.keys("\t").await;
         home.room.seen = Some(Utc::now() - AWAY);
         home.keys("\t\t\t").await;
-        assert_eq!(home.says(), "While you were away, Cursor fixed 2 bugs.");
+        assert_eq!(home.says(), "While you were away, Grok Build fixed 2 bugs.");
         // A file that is no visit is like none.
         leave(&mut home);
         std::fs::write(visit_file(&home).unwrap(), "{").unwrap();

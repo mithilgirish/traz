@@ -16,7 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **Safety copies**: every day, a copy of each project's memory goes to your user data folder, because `git clean -xdf` or deleting the folder removes `.traz/` together with its backups. If a project's memory is missing, traz says so, and `traz init` offers to bring it back. `traz backup --list`, `traz restore` and `traz doctor` include the copies. `safety_copies` in `config.toml` sets how many days to keep (default 3, `0` turns them off), and `TRAZ_SAFETY_DIR` where they go (#77).
 - **Saved prompts**: traz can save every prompt you give Claude Code, with the start of the reply, the branch and commit, the files it changed and the event that holds the change. Each has a number, such as `p12`. It is off until you say yes: `traz init` asks once, and `traz prompts on` and `off` change it. `traz prompts` lists them and has `search`, `show` and `delete`. Agents can read them with the MCP tool `traz_prompts`, which exists only while this is on. Prompts are kept apart from the timeline and are never added to an agent's context (#80).
 - **Coding agents, live**: `traz agents` shows what the coding agents on this computer are doing, in all your projects: on what each one works, for how long, whether it's done, failed or was stopped, and which one waits for you. An agent that crashed or whose window was closed is marked as stale, because traz looks whether its process still runs (#85).
-  - `traz init` adds the hooks with which Claude Code, Codex, Cursor, GitHub Copilot, Kiro, Antigravity and OpenCode tell traz about it. **After updating, run it again in your projects**, and type `/hooks` in Codex to trust them.
+  - `traz init` adds the hooks with which Claude Code, Codex, Grok Build (formerly Cursor), GitHub Copilot, Kiro, Antigravity and OpenCode tell traz about it. **After updating, run it again in your projects**, and type `/hooks` in Codex to trust them.
   - For aider, goose, Amp, Gemini CLI and others without hooks, zsh, bash, fish and PowerShell can do it: `traz setup shell` shows the line for yours.
   - TUI: a page of its own that follows along (`traz agents`, or `a` in `traz tui`), to inspect, filter and clear them. The number in the header says how many are at work, and is yellow while one waits for you.
   - CLI: `traz agents list` (also with `--json`) and `clear`.
@@ -33,6 +33,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The memory of one agent alone: `traz_recent`, `traz_context`, `traz_search` and `traz_recap` over MCP accept `tool` and `agent_id`, the ID that a subagent passed to `traz_add`. If nobody has that name, the answer lists the ones there are. `traz recent`, `context`, `search` and `recap` have `--tool` and `--agent-id`, the REST routes `/events`, `/search` and `/context` take the same two, and `traz add` accepts `--agent-id` (#25).
 - `traz_diff` over MCP and `traz diff <id> <file>` return the change of one file or folder. `traz_diff` also accepts `max_tokens` (#78).
 - `traz init` and `traz setup` also connect **GitHub Copilot** (the CLI and VS Code), **Kiro** (the IDE and the CLI) and **Warp**. `traz setup copilot` used to print outdated instructions (#64).
+- **Grok Build**, which was called Cursor until November 30, 2026: traz uses its new name, and also connects `grok` in the terminal. `traz setup grok` does both, and `traz setup cursor` still means the same. **After updating, run one of them, or `traz init`, in your projects.**
+  - The rules go to `AGENTS.md`. The app is phasing out `.cursorrules`, where they used to be, and `grok` in the terminal never read it. If they are still there, too, setup says so.
+  - `grok` in the terminal gets hooks of its own for `traz agents`, in `~/.grok/hooks/traz.json`.
 - `traz_stats` over MCP says which memory it uses, so you can see whether a tool started traz in your project (#64).
 - `traz context`, `traz recent --dense`, the REST `/context` route and the MCP tools `traz_recent`, `traz_context` and `traz_recap` (`dense` or `toon`) show each event's ID, which `traz show` and `traz_show` take (#12).
 
@@ -44,6 +47,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - MCP: `traz_search` finds a type or tool in every way it is written: `bugfix` finds `bug_fix`, too. If no event has the `type` or `tool`, it lists the ones in this memory instead of "No events found". `traz_add` saves types such as `bugfix` under their usual name (#79).
 - MCP: `traz_show` leaves out a code change of more than 1,000 tokens and shows how many lines changed in each file instead. `traz_diff` returns 8,000 tokens at most and names the files that it left out. A large commit used to return everything, up to 53,000 tokens in traz's own history (#78).
 - MCP: the tools that only read are marked as such (`readOnlyHint`). Codex asked you before it called one of them, and `codex exec` could not use them at all (#85).
+- MCP: the other tools say whether they can replace or delete something (`destructiveHint`). `traz_add` and `traz_checkpoint` cannot, so Codex calls them without asking you, and `codex exec` can use them, too.
+- MCP: traz also speaks the versions 2025-03-26, 2025-06-18 and 2025-11-25 of the protocol, and uses the one that the client asks for. It used to answer 2024-11-05 to every client. It also understands several messages in one line, as 2025-03-26 has them; it used to give no answer to them.
+- MCP: Claude Code has `traz_boot` from the start of a chat. It hides the tools of most servers until it looks for one.
 - `traz show` prints the changed lines of each file (#78).
 - `traz recent`, `context`, `search`, `recap` and `show`, and the lists that AI tools get, name the subagent that wrote an event, as `claude-code/planner` (#25).
 - `traz delete`, `undo`, `rewind`, `rollback`, `rollup` and `compress` list the events they will delete and ask first. `--yes` skips the question. **Scripts, and AI agents that run these commands, must now pass `--yes`**: without a terminal and without `--yes`, nothing is deleted and the command fails (#38).
@@ -54,6 +60,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 - Agents were told that `traz_recent` returns the latest checkpoint, but it returns the latest events: a checkpoint with ten newer ones was never shown. They are now told to call `traz_boot`, which finds it (#14).
+- GitHub Copilot, and Grok Build in the terminal, also run the hooks that traz adds to a project for Claude Code. What they did was saved as the work of Claude Code, and `traz agents` showed Grok Build as Copilot. Both now have their own name.
 - A search for the tag `#auth`, as traz shows it, found nothing. It now finds the same events as `auth` (#11).
 - Some ordinary text was hidden as if it were a secret, such as all the code after a mention of `-----BEGIN PRIVATE KEY-----`, and settings like `TOKENIZER_MODEL=...` (#83).
 - TUI: what you change in the settings is there the next time, in every project, and the settings window no longer cuts off its text (#81).

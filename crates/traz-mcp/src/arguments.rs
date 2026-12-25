@@ -176,6 +176,21 @@ pub(crate) fn only_reads(tool: &str) -> bool {
     nothing_changed(tool).is_empty()
 }
 
+/// What a client is told about a call of `tool`, as the `annotations` that MCP has
+/// for it, so that it can ask the user only before the calls that need it.
+///
+/// Codex asks before it calls a tool that can change something, unless the tool
+/// neither replaces nor deletes anything, and reaches nothing but its own data.
+/// Where it cannot ask, as in `codex exec`, it does not call it.
+pub(crate) fn marks(tool: &str) -> Value {
+    if only_reads(tool) {
+        return json!({ "readOnlyHint": true, "openWorldHint": false });
+    }
+    // `traz_save_note` can replace what the user wrote.
+    let only_adds = matches!(tool, "traz_add" | "traz_checkpoint");
+    json!({ "readOnlyHint": false, "destructiveHint": !only_adds, "openWorldHint": false })
+}
+
 /// Arguments that `tool` accepts although its schema does not have them.
 fn unlisted(tool: &str) -> &'static [&'static str] {
     match tool {

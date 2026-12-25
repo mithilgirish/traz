@@ -483,11 +483,11 @@ mod tests {
         let fix = ("cursor", "bug_fix", "a", 5);
         assert_eq!(
             away(&[old, fix]),
-            "While you were away, Cursor fixed a bug."
+            "While you were away, Grok Build fixed a bug."
         );
         assert_eq!(
             away(&[old, fix, fix, ("cursor", "decision", "b", 4)]),
-            "While you were away, Cursor fixed 2 bugs and made a decision."
+            "While you were away, Grok Build fixed 2 bugs and made a decision."
         );
         assert_eq!(
             away(&[

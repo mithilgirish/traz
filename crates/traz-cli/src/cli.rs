@@ -48,9 +48,9 @@ pub enum Commands {
     /// Creates the project's `.traz/` folder; in a git repository, installs
     /// hooks that record every commit, the commits a merging pull brings in
     /// (such as PRs merged on GitHub), branch switches and pushes; and connects the AI
-    /// coding tools it finds (Claude Code, Codex, Cursor, Antigravity,
-    /// OpenCode, GitHub Copilot, Kiro, Warp) to traz, asking first. Safe to run
-    /// again: it repairs what is missing and leaves the rest.
+    /// coding tools it finds (Claude Code, Codex, Grok Build, which was called
+    /// Cursor, Antigravity, OpenCode, GitHub Copilot, Kiro, Warp) to traz, asking
+    /// first. Safe to run again: it repairs what is missing and leaves the rest.
     Init {
         /// Install the git hooks (the default; kept for older scripts)
         #[arg(long, default_value_t = false, hide = true)]
@@ -61,7 +61,7 @@ pub enum Commands {
         no_hooks: bool,
 
         /// Set up only these AI tools (comma-separated: claude, codex,
-        /// cursor, agy, opencode, copilot, kiro, warp, or gemini for Gemini
+        /// grok, agy, opencode, copilot, kiro, warp, or gemini for Gemini
         /// CLI on a paid plan) instead of the ones found
         #[arg(long, value_name = "LIST")]
         tools: Option<String>,
@@ -508,7 +508,7 @@ pub enum Commands {
 
     /// See what the coding agents on this computer are doing
     ///
-    /// Shows every chat with Claude Code, Codex, Cursor and others: whether it
+    /// Shows every chat with Claude Code, Codex, Grok Build and others: whether it
     /// is running, waiting for you, completed, failed or stale, and its task,
     /// folder and process. `traz setup` adds the hooks for this.
     ///
@@ -622,8 +622,9 @@ pub enum Commands {
 
     /// Connect one AI tool to traz, or show how where traz cannot do it
     Setup {
-        /// Tool name: claude, codex, cursor, agy, opencode, copilot, kiro,
-        /// warp or gemini; or for instructions aider, git or shell
+        /// Tool name: claude, codex, grok (or cursor, its old name), agy,
+        /// opencode, copilot, kiro, warp or gemini; or for instructions aider,
+        /// git or shell
         tool: String,
     },
 

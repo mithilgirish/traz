@@ -2,6 +2,7 @@ mod active;
 mod arguments;
 mod notes;
 mod prompts;
+mod protocol;
 mod search;
 mod server;
 mod session;

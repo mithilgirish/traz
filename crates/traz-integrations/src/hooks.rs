@@ -13,7 +13,11 @@ use traz_core::redact::{Cleaner, ExactTexts, sanitize_text};
 use traz_db::{Db, NewPrompt, PromptAnswer};
 
 use crate::boot::Boot;
-use crate::live::Others;
+use crate::live::{
+    Others, has_grok_changed_nothing, is_grok_in_terminal, is_own_prompt_of_grok,
+    runs_hook_of_claude,
+};
+use crate::setup::Tool;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HookInput {
@@ -114,7 +118,7 @@ pub async fn handle_hook_with(
     stdin_data: &str,
     others_at_work: Option<String>,
 ) -> Result<String> {
-    let input: HookInput = serde_json::from_str(stdin_data).unwrap_or(HookInput {
+    let mut input: HookInput = serde_json::from_str(stdin_data).unwrap_or(HookInput {
         session_id: None,
         transcript_path: None,
         cwd: None,
@@ -130,17 +134,36 @@ pub async fn handle_hook_with(
     });
 
     // Claude Code: one event per turn that changed files (see `claude_turn`).
+    let mut platform = platform;
     if is_claude(platform) {
+        let sent: Value = serde_json::from_str(stdin_data).unwrap_or(Value::Null);
+        let who = who_runs(&sent);
+        if who != CLAUDE_CODE {
+            platform = who;
+        }
+        if input.last_assistant_message.is_none() {
+            let message = sent["lastAssistantMessage"].as_str();
+            input.last_assistant_message = message.map(str::to_owned);
+        }
+        if is_own_prompt_of_grok(&sent) {
+            input.prompt = None;
+        }
+        // In a terminal, a subagent of Grok Build has a chat of its own, whose
+        // prompt is not the user's, and no hook that says when it ends.
+        let is_turn = sent["subagentType"].is_null();
         match event_type {
             "file-edit" | "summarize" => {
-                claude_turn(db, event_type, &input).await?;
+                let is_nothing = event_type == "file-edit" && has_grok_changed_nothing(&sent);
+                if is_turn && !is_nothing {
+                    claude_turn(db, event_type, &input, who).await?;
+                }
                 return Ok(serde_json::to_string(&HookOutput {
                     hookSpecificOutput: None,
                     systemMessage: None,
                     should_continue: true,
                 })?);
             }
-            "session-init" => claude_turn(db, event_type, &input).await?,
+            "session-init" if is_turn => claude_turn(db, event_type, &input, who).await?,
             _ => {}
         }
     }
@@ -471,6 +494,20 @@ fn is_claude(platform: &str) -> bool {
     matches!(platform, "claude" | "claude-code")
 }
 
+/// What the events of Claude Code are called.
+const CLAUDE_CODE: &str = "claude-code";
+
+/// Who runs the hooks of Claude Code with `input`, as their events are called. Grok
+/// Build and GitHub Copilot run the ones in a project as well.
+fn who_runs(input: &Value) -> &'static str {
+    match runs_hook_of_claude(input) {
+        Tool::ClaudeCode => CLAUDE_CODE,
+        // The app still says that it is Cursor.
+        Tool::Cursor if is_grok_in_terminal(input) => "grok-build",
+        tool => tool.id(),
+    }
+}
+
 /// How the names of the files with a [`ClaudeTurn`] start.
 const TURN: &str = "claude_turn_";
 
@@ -490,6 +527,9 @@ struct ClaudeTurn {
     /// The file in which Claude Code keeps the chat.
     #[serde(default)]
     transcript: Option<String>,
+    /// Who works on it, if it is another tool that runs the hooks of Claude Code.
+    #[serde(default)]
+    by_other: Option<String>,
     /// The prompts to add the next reply, files and event to, the latest last.
     #[serde(default)]
     saved: Vec<SavedPrompt>,
@@ -716,7 +756,9 @@ fn edited_file(input: &HookInput) -> Option<String> {
 /// timeline (see [`traz_core::prompt`]): when it is given, so that it stays even
 /// if Claude Code never gets to the end, and the end of the turn adds what came
 /// of it.
-async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()> {
+///
+/// `who` is the tool that did it (see [`who_runs`]).
+async fn claude_turn(db: &Db, event_type: &str, input: &HookInput, who: &str) -> Result<()> {
     let data_dir = db.path().parent().unwrap_or_else(|| Path::new("."));
     let sessions = data_dir.join("sessions");
     let _ = fs::create_dir_all(&sessions);
@@ -729,6 +771,7 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
     if input.transcript_path.is_some() {
         turn.transcript = input.transcript_path.clone();
     }
+    turn.by_other = (who != CLAUDE_CODE).then(|| who.to_owned());
     let cwd = input
         .cwd
         .as_deref()
@@ -755,7 +798,7 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
             }
             let record = prompt_record(&own, &pasted);
             let uuid = match db.config.saves_prompts() {
-                true => save_prompt(db, input, cwd.as_deref(), &record)
+                true => save_prompt(db, input, who, cwd.as_deref(), &record)
                     .await
                     // Claude Code must get the prompt all the same.
                     .inspect_err(|e| eprintln!("traz could not save this prompt: {e:#}"))
@@ -826,7 +869,7 @@ async fn claude_turn(db: &Db, event_type: &str, input: &HookInput) -> Result<()>
 
             let event = match turn.files.is_empty() {
                 true => Ok(None),
-                false => record_work(db, input, &turn).await.map(Some),
+                false => record_work(db, input, who, &turn).await.map(Some),
             };
             if !db.config.saves_prompts() {
                 return event.map(drop);
@@ -930,7 +973,8 @@ pub fn open_turns(data_dir: &Path) -> Vec<OpenTurn> {
         let Ok(turn) = serde_json::from_str::<ClaudeTurn>(&text) else {
             continue;
         };
-        if turn.prompts.is_empty() && turn.files.is_empty() {
+        let is_empty = turn.prompts.is_empty() && turn.files.is_empty();
+        if is_empty || turn.by_other.is_some() {
             continue;
         }
         let transcript = turn.transcript.as_deref();
@@ -987,14 +1031,20 @@ pub(crate) fn end_of_file(path: &str, bytes: u64) -> Option<String> {
 }
 
 /// Write the `task` event of a turn that edited files. Returns its UUID.
-async fn record_work(db: &Db, input: &HookInput, turn: &ClaudeTurn) -> Result<String> {
+async fn record_work(db: &Db, input: &HookInput, who: &str, turn: &ClaudeTurn) -> Result<String> {
     let title = turn
         .title
         .clone()
         // State saved by an older traz has no title.
         .or_else(|| turn.prompts.first().map(|p| prompt_title(p, &[])))
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| format!("Claude Code edited {} file(s)", turn.files.len()));
+        .unwrap_or_else(|| {
+            let name = match Tool::from_client(who) {
+                Some(tool) => tool.name(),
+                None => who,
+            };
+            format!("{name} edited {} file(s)", turn.files.len())
+        });
     let summary = input
         .last_assistant_message
         .as_deref()
@@ -1016,7 +1066,7 @@ async fn record_work(db: &Db, input: &HookInput, turn: &ClaudeTurn) -> Result<St
         metadata["saved_prompts"] = saved.into();
     }
     let mut event = Event::new(
-        "claude-code".to_string(),
+        who.to_string(),
         "task".to_string(),
         clamp_text(title, HOOK_TITLE_MAX),
         summary,
@@ -1038,13 +1088,19 @@ async fn record_work(db: &Db, input: &HookInput, turn: &ClaudeTurn) -> Result<St
 }
 
 /// Save a prompt with where it was given. Returns its UUID.
-async fn save_prompt(db: &Db, input: &HookInput, dir: Option<&Path>, text: &str) -> Result<String> {
+async fn save_prompt(
+    db: &Db,
+    input: &HookInput,
+    who: &str,
+    dir: Option<&Path>,
+    text: &str,
+) -> Result<String> {
     let (branch, commit) = (
         dir.and_then(crate::git::branch_name_in),
         dir.and_then(crate::git::commit_in),
     );
     let new = NewPrompt {
-        tool: "claude-code",
+        tool: who,
         session_id: input.session_id.as_deref(),
         branch: branch.as_deref(),
         commit: commit.as_deref(),
@@ -1794,6 +1850,107 @@ mod tests {
         assert_eq!(prompt.events, [event, event + 1]);
     }
 
+    /// Grok Build and Copilot run the hooks of Claude Code in a project, too.
+    #[tokio::test]
+    async fn work_belongs_to_the_tool_that_did_it() {
+        let time = serde_json::json!("2026-12-24T05:00:00Z");
+        // In a terminal, Grok Build has some names of its own.
+        let grok =
+            serde_json::json!({ "timestamp": time, "workspaceRoot": "/repo", "sessionId": "s" });
+        let app = serde_json::json!({ "cursor_version": "3.9.1" });
+        let copilot = serde_json::json!({ "timestamp": time });
+        for (who, name, sent) in [
+            ("grok-build", "Grok Build", grok.clone()),
+            ("cursor", "Grok Build", app),
+            ("copilot", "GitHub Copilot", copilot),
+            ("claude-code", "Claude Code", serde_json::json!({})),
+        ] {
+            let (db, dir) = saving_db().await;
+            let hook = async |event: &str, more: Value| {
+                let mut input = sent.clone();
+                let more = more.as_object().unwrap().clone();
+                input.as_object_mut().unwrap().extend(more);
+                let input = claude("s", input);
+                handle_hook(&db, "claude", event, &input).await.unwrap();
+            };
+            let edit = serde_json::json!({ "tool_input": { "file_path": "/repo/a.rs" } });
+            let reply = match who {
+                "grok-build" => "lastAssistantMessage",
+                _ => "last_assistant_message",
+            };
+            let reply = serde_json::json!({ reply: "Renamed it." });
+
+            hook("session-init", serde_json::json!({ "prompt": "Rename it" })).await;
+            hook("file-edit", edit.clone()).await;
+            // Cuby says that Claude Code works on it.
+            let is_shown = open_turns(dir.path()).len() == 1;
+            assert_eq!(is_shown, who == "claude-code", "{who}");
+            hook("summarize", reply.clone()).await;
+            let event = db.get_recent_events(1).await.unwrap().remove(0);
+            assert_eq!((&*event.tool, &*event.title), (who, "Rename it"));
+            assert_eq!(event.summary.as_deref(), Some("Renamed it."), "{who}");
+            let prompt = db.get_prompt(1).await.unwrap().unwrap();
+            assert_eq!(prompt.tool, who);
+            assert_eq!(prompt.reply.as_deref(), Some("Renamed it."), "{who}");
+
+            // The hook with the prompt was not there yet.
+            hook("file-edit", edit).await;
+            hook("summarize", reply).await;
+            let events = db.get_recent_events(5).await.unwrap();
+            let title = format!("{name} edited 1 file(s)");
+            assert!(events.iter().any(|event| event.title == title), "{title}");
+        }
+
+        // It goes on by itself when a workflow has ended, and says of an edit, too,
+        // that did not work.
+        let (db, _dir) = saving_db().await;
+        for (event, more) in [
+            (
+                "session-init",
+                serde_json::json!({ "promptId": "p1", "prompt": "Rename it" }),
+            ),
+            (
+                "session-init",
+                serde_json::json!({ "promptId": "workflow-completed-1-2", "prompt": "A background workflow stopped." }),
+            ),
+            (
+                "file-edit",
+                serde_json::json!({
+                    "tool_input": { "file_path": "/repo/a.rs" },
+                    "toolResult": { "type": "SearchReplace", "NoMatchesFound": {} },
+                }),
+            ),
+            ("summarize", serde_json::json!({})),
+        ] {
+            let mut input = grok.clone();
+            let more = more.as_object().unwrap().clone();
+            input.as_object_mut().unwrap().extend(more);
+            handle_hook(&db, "claude", event, &claude("s", input))
+                .await
+                .unwrap();
+        }
+        assert_eq!(db.count_prompts().await.unwrap(), 1);
+        assert_eq!(db.count_events().await.unwrap(), 0);
+
+        // What a subagent of Grok Build is asked is not the user's prompt.
+        let (db, dir) = saving_db().await;
+        let mut sent = grok;
+        sent["subagentType"] = serde_json::json!("explore");
+        sent["prompt"] = serde_json::json!("Look for the clock");
+        sent["tool_input"] = serde_json::json!({ "file_path": "/repo/a.rs" });
+        for event in ["session-init", "file-edit", "summarize"] {
+            handle_hook(&db, "claude", event, &claude("sub", sent.clone()))
+                .await
+                .unwrap();
+        }
+        let kept = (
+            db.count_prompts().await.unwrap(),
+            db.count_events().await.unwrap(),
+        );
+        assert_eq!(kept, (0, 0));
+        assert_eq!(open_turns(dir.path()), []);
+    }
+
     #[tokio::test]
     async fn a_prompt_gets_what_was_done_after_it() {
         let (db, _dir) = saving_db().await;
@@ -2262,7 +2419,7 @@ mod tests {
     fn paths_are_made_relative_to_the_repository() {
         assert_eq!(relative_to("/repo/src/a.rs", Some("/repo")), "src/a.rs");
         assert_eq!(
-            relative_to(r"F:\project\traz\src\a.rs", Some("F:/project/traz")),
+            relative_to(r"C:\work\shop\src\a.rs", Some("C:/work/shop")),
             "src/a.rs"
         );
         assert_eq!(

@@ -5,9 +5,9 @@ const repository = 'https://github.com/mithilgirish/traz'
 const image = `${site}/og.png`
 
 const home = {
-  title: 'traz: shared memory for Claude Code, Cursor and Codex',
+  title: 'traz: shared memory for Claude Code, Codex and Grok Build',
   description:
-    'traz is a free, open-source MCP server that gives Claude Code, Cursor, Codex and other AI coding tools one shared memory of your project, on your machine.',
+    'traz is a free, open-source MCP server that gives Claude Code, Codex, Grok Build (formerly Cursor) and others one shared memory of your project, locally.',
 }
 
 // `name` is the page's name in the breadcrumb. A page missing here keeps its
@@ -18,13 +18,13 @@ const pages = {
     name: 'Quickstart',
     title: 'Install traz and connect your AI coding tools | traz',
     description:
-      'Install traz on Windows, macOS or Linux and run traz init: one command records your commits and connects Claude Code, Codex, Cursor and other AI tools.',
+      'Install traz on Windows, macOS or Linux and run traz init: one command records your commits and connects Claude Code, Codex, Grok Build and others.',
   },
   'SHARED_MEMORY.md': {
     name: 'Shared memory',
-    title: 'Share memory between Claude Code, Cursor and Codex | traz',
+    title: 'Share memory between Claude Code, Codex and Grok Build | traz',
     description:
-      'Switch between Claude Code, Cursor and Codex without explaining your project again. How to give them one local, persistent memory with the traz MCP server.',
+      'Switch between Claude Code, Codex and Grok Build (formerly Cursor) without explaining your project again: one local memory with the traz MCP server.',
   },
   'USER_GUIDE.md': {
     name: 'User guide',
@@ -36,13 +36,13 @@ const pages = {
     name: 'MCP integration',
     title: 'MCP memory server setup for AI coding tools | traz',
     description:
-      'Connect the traz MCP server to Claude Code, Codex, Cursor, GitHub Copilot, Kiro, Warp and others by hand, and see what each of its memory tools does.',
+      'Connect the traz MCP server to Claude Code, Codex, Grok Build, GitHub Copilot, Kiro, Warp and others by hand, and see what each of its memory tools does.',
   },
   'AGENT_INTEGRATION.md': {
     name: 'Agent integration',
     title: 'Give your AI coding agents a memory | traz',
     description:
-      'How Claude Code, Codex, Cursor, GitHub Copilot and others use traz: rules for your agent, checkpoints between chats, subagents, and spending fewer tokens.',
+      'How Claude Code, Codex, Grok Build, GitHub Copilot and others use traz: rules for your agent, checkpoints between chats, subagents, and spending fewer tokens.',
   },
   'ARCHITECTURE.md': {
     name: 'Architecture',

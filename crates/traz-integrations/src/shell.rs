@@ -25,7 +25,7 @@ use crate::process;
 const AGENTS: [(&str, &[&str]); 17] = [
     ("claude", &["claude", "claude-code"]),
     ("codex", &["codex"]),
-    ("cursor", &["cursor-agent"]),
+    ("cursor", &["cursor-agent", "grok"]),
     ("agy", &["agy"]),
     ("gemini", &["gemini", "gemini-cli"]),
     ("opencode", &["opencode", "opencode-ai"]),
@@ -84,6 +84,18 @@ const NO_WORK: [&str; 40] = [
     "usage",
     "version",
     "whoami",
+];
+
+/// The same for `grok`. `grok agent` is what an editor starts.
+const NO_WORK_OF_GROK: [&str; 8] = [
+    "agent",
+    "cloud",
+    "dashboard",
+    "inspect",
+    "memory",
+    "setup",
+    "worktree",
+    "wrap",
 ];
 
 /// Programs that start others, and the words between them and the other.
@@ -247,6 +259,10 @@ fn started_by(command: &str) -> Option<Started> {
             (Some(("goose", _)), _, Some(&("session" | "run" | "web"))) => "goose",
             // There is another program of this name, for databases.
             (Some(("goose", _)), ..) => continue,
+            // What Grok Build does besides that, and the others do not.
+            (Some(("cursor", _)), "grok", Some(&first)) if NO_WORK_OF_GROK.contains(&first) => {
+                continue;
+            }
             (Some((agent, _)), ..) => agent,
             (None, "cursor", Some(&"agent")) => "cursor",
             _ => continue,

@@ -55,9 +55,9 @@ pub fn claude_mcp_config() -> serde_json::Value {
     })
 }
 
-/// Generate MCP configuration JSON for Cursor.
+/// Generate MCP configuration JSON for Grok Build, which was called Cursor.
 ///
-/// Users can add this to their Cursor MCP settings.
+/// Users can add this to `~/.cursor/mcp.json`.
 pub fn cursor_mcp_config() -> serde_json::Value {
     serde_json::json!({
         "mcpServers": {
@@ -138,12 +138,13 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
             serde_json::to_string_pretty(&claude_mcp_config())?
         )),
 
-        "cursor" => Ok(format!(
-            "Cursor MCP Integration\n\
-              ──────────────────────\n\
-              Add this to your Cursor MCP settings:\n\n\
+        "cursor" | "grok" | "grok-build" => Ok(format!(
+            "Grok Build (formerly Cursor) MCP Integration\n\
+              ────────────────────────────────────────────\n\
+              Run `traz setup grok`, or add this to ~/.cursor/mcp.json, which the app\n\
+              and `grok` in a terminal read:\n\n\
               {}\n\n\
-              Go to: Cursor Settings → MCP → Add Server",
+              Grok Build reads the project rules from AGENTS.md.",
             serde_json::to_string_pretty(&cursor_mcp_config())?
         )),
 
@@ -223,7 +224,7 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
                  - CONVENTIONS.md\n\n\
              Note: Aider does not natively support MCP. Traz memory is surfaced via\n\
              CONVENTIONS.md context injection only. For full MCP support, use Claude Code,\n\
-             OpenCode, Codex, or Cursor instead."
+             OpenCode, Codex, or Grok Build (formerly Cursor) instead."
             .to_string()),
 
         _ => Ok("Generic MCP Integration\n\
@@ -236,7 +237,7 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
              Tools traz sets up (or run `traz init` for every one it finds):\n\
                traz setup claude    → Claude Code\n\
                traz setup codex     → OpenAI Codex CLI\n\
-               traz setup cursor    → Cursor\n\
+               traz setup grok      → Grok Build (formerly Cursor)\n\
                traz setup agy       → Antigravity (agy)\n\
                traz setup opencode  → OpenCode\n\
                traz setup copilot   → GitHub Copilot (the CLI and VS Code)\n\
@@ -309,6 +310,7 @@ mod tests {
             "claude",
             "claude-code",
             "cursor",
+            "grok",
             "aider",
             "agy",
             "antigravity",
@@ -333,9 +335,9 @@ mod tests {
                     assert!(instructions.contains("Claude Code"));
                     assert!(instructions.contains("claude_desktop_config.json"));
                 }
-                "cursor" => {
-                    assert!(instructions.contains("Cursor"));
-                    assert!(instructions.contains("Settings"));
+                "cursor" | "grok" => {
+                    assert!(instructions.contains("Grok Build (formerly Cursor)"));
+                    assert!(instructions.contains("~/.cursor/mcp.json"));
                 }
                 "aider" => {
                     assert!(instructions.contains("Aider"));

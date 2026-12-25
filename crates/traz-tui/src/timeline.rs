@@ -11,6 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Row, Table, TableState};
 use traz_core::Event;
+use traz_integrations::setup::Tool;
 
 use crate::app::App;
 use crate::ui::Theme;
@@ -38,7 +39,8 @@ pub fn agent_color(tool: &str, theme: &Theme) -> Color {
         return theme.text_main;
     }
     let slot = match tool.to_ascii_lowercase().as_str() {
-        "cursor" => 0,
+        // Grok Build, which has several names (see [`Tool::from_client`]).
+        _ if Tool::from_client(tool) == Some(Tool::Cursor) => 0,
         "codex" | "openai-codex" => 1,
         "gemini" | "gemini-cli" => 2,
         "claude" | "claude-code" => 3,
@@ -548,6 +550,9 @@ mod tests {
             }
         }
         assert_eq!(agent_color("claude", &t), agent_color("claude-code", &t));
+        for grok in ["grok-build", "grok-shell-traz", "cursor-vscode"] {
+            assert_eq!(agent_color(grok, &t), agent_color("cursor", &t));
+        }
         assert_eq!(agent_color("aider", &t), agent_color("aider", &t));
         for human in ["cli", "git", "CLI"] {
             assert_eq!(agent_color(human, &t), t.text_main);
