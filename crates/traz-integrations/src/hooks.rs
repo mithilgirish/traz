@@ -1032,7 +1032,10 @@ async fn record_work(db: &Db, input: &HookInput, who: &str, turn: &ClaudeTurn) -
         .or_else(|| turn.prompts.first().map(|p| prompt_title(p, &[])))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| {
-            let name = Tool::from_client(who).map_or(who, Tool::name);
+            let name = match Tool::from_client(who) {
+                Some(tool) => tool.name(),
+                None => who,
+            };
             format!("{name} edited {} file(s)", turn.files.len())
         });
     let summary = input
