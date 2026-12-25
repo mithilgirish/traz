@@ -6,6 +6,7 @@ mod confirm;
 mod cuby;
 mod delete_cmd;
 mod display;
+mod doctor_cmd;
 mod note_cmd;
 mod prompt_cmd;
 mod safety_cmd;
@@ -19,10 +20,12 @@ use display::{
     print_context, print_diff, print_empty, print_event_detail, print_events, print_events_json,
     print_header, print_success, print_warning,
 };
+use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use traz_core::{Event, TrazConfig};
 use traz_db::Db;
+use traz_integrations::trouble;
 
 /// Owner recorded for events written by CLI commands that do not take `--tool`.
 const CLI_TOOL: &str = "cli";
@@ -32,13 +35,25 @@ const CLI_TOOL: &str = "cli";
 /// line alone takes more than that.
 const STACK_SIZE: usize = 8 * 1024 * 1024;
 
-fn main() -> Result<()> {
-    std::thread::Builder::new()
+fn main() -> ExitCode {
+    let main = std::thread::Builder::new()
         .name("main".to_owned())
         .stack_size(STACK_SIZE)
-        .spawn(run)?
-        .join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .spawn(run);
+    let result = match main {
+        Ok(main) => main
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(e) => Err(e.into()),
+    };
+    let Err(e) = result else {
+        return ExitCode::SUCCESS;
+    };
+    eprintln!("Error: {e:?}");
+    if let Some(advice) = trouble::advice(&format!("{e:#}"), &TrazConfig::resolve().db_path) {
+        eprintln!("\n{advice}");
+    }
+    ExitCode::FAILURE
 }
 
 #[tokio::main]
@@ -52,6 +67,13 @@ async fn run() -> Result<()> {
     }
 
     let command = match cli.command {
+        // It also says what is wrong with a memory that cannot be opened.
+        Some(Commands::Doctor) => {
+            if !doctor_cmd::run(&TrazConfig::resolve()).await {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Some(command) => match agents_cmd::run_without_memory(command).await? {
             None => return Ok(()),
             command => command,
@@ -203,6 +225,11 @@ async fn run_command(
                             "  {YELLOW}[EXPERIMENTAL]{RESET} Semantic search is experimental in v0.1.\n\
                             \x20\x20First search may be slow (model load ~2s). Report issues at github.com/mithilgirish/traz"
                         );
+                        let missing = db.count_events_without_vector().await.unwrap_or(0);
+                        if missing > 0 {
+                            let missing = safety_cmd::count(missing, "older event");
+                            print_warning(&doctor_cmd::hint_to_backfill(&missing));
+                        }
                     }
                     Err(e) => {
                         spinner_running.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -211,7 +238,10 @@ async fn run_command(
 
                         let _ = config.clone().set_embeddings_enabled(false);
 
-                        eprintln!("Error initializing embedding model: {}", e);
+                        eprintln!(
+                            "Error: the embedding model could not be downloaded or started: {e:#}\n\
+                             Check your internet connection, and run `traz init --with-embeddings` again."
+                        );
                         std::process::exit(1);
                     }
                 }
@@ -730,7 +760,7 @@ async fn run_command(
         // Only the page is left of these: see `agents_cmd::run_without_memory`.
         Commands::Agents { .. } => traz_tui::run_agents(config.db_path.clone()).await?,
 
-        Commands::ShellHook { .. } => {}
+        Commands::Doctor | Commands::ShellHook { .. } => {}
 
         Commands::Show {
             id: Shown::Note(id),
@@ -1099,142 +1129,6 @@ async fn run_command(
             }
         }
 
-        Commands::Doctor => {
-            #[allow(non_snake_case, unused_variables)]
-            let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
-
-            print_header("traz doctor");
-            println!("  Diagnosing local-first engineering memory layer installation...\n");
-
-            // 1. Check Data Directory & DB Path
-            println!("  {BOLD}1. Directory & Storage Checks:{RESET}");
-            println!("     - Shared Data Dir:  {}", config.data_dir().display());
-            println!("     - Database Path:    {}", config.db_path.display());
-
-            let db_status = if config.db_path.exists() {
-                format!("{GREEN}✓ Exists & Active{RESET}")
-            } else {
-                format!("{YELLOW}⚠ Missing (will be created on first write){RESET}")
-            };
-            println!("     - SQLite Database:  {}", db_status);
-
-            // 2. Check SQLite Connection and FTS5 Support
-            println!("\n  {BOLD}2. Database Engine Checks:{RESET}");
-
-            let mut db_healthy = false;
-            let mut fts5_supported = false;
-            let mut copies_work = true;
-            let mut no_secrets = true;
-            let mut readable = true;
-
-            match Db::open(&config.db_path).await {
-                Ok(database) => {
-                    db_healthy = true;
-                    println!("     - Connection:       {GREEN}✓ Connection Succeeded{RESET}");
-
-                    // Run real FTS5 support check in-memory or on database connection
-                    fts5_supported = database.check_fts5_support().await;
-
-                    if fts5_supported {
-                        println!("     - SQLite FTS5:      {GREEN}✓ Enabled & Compiled{RESET}");
-                    } else {
-                        println!(
-                            "     - SQLite FTS5:      {MAGENTA}✗ Disabled/Missing{RESET}\n       {YELLOW}⚠️  [CRITICAL] Keyword search requires FTS5 support in your SQLite compilation.{RESET}"
-                        );
-                    }
-
-                    print_doctor_backups(&database);
-                    copies_work = safety_cmd::print_doctor_safety(&database).await;
-                    print_doctor_capture(config.git_hooks);
-                    if traz_integrations::git::get_current_branch_normalized().is_some() {
-                        let main = main_branch(config).unwrap_or_else(|| {
-                            "main or master (`main_branch` in config.toml names another)".to_owned()
-                        });
-                        println!("     - Main Branch:      {DIM}{main}{RESET}");
-                    }
-                    // A damaged memory is a reason to run this, not to stop.
-                    match scrub_cmd::print_doctor_secrets(&database).await {
-                        Ok(none) => no_secrets = none,
-                        Err(_) => readable = false,
-                    }
-                    agents_cmd::print_doctor(config).await;
-                    println!(
-                        "     - Your Prompts:     {DIM}{}{RESET}",
-                        prompt_cmd::describe(&database)
-                            .await
-                            .unwrap_or_else(|e| format!("cannot be read: {e:#}"))
-                    );
-                }
-                Err(e) => {
-                    println!(
-                        "     - Connection:       {MAGENTA}✗ Failed to Open DB: {}{RESET}",
-                        e
-                    );
-                    println!("     - SQLite FTS5:      {DIM}Skipped (DB failed to open){RESET}");
-                }
-            }
-
-            // 3. Check Embedding Model (ONNX)
-            println!("\n  {BOLD}3. Local Machine Learning Checks:{RESET}");
-            let embeddings_enabled = config.embeddings_enabled;
-            println!(
-                "     - Config Status:    {}",
-                if embeddings_enabled {
-                    format!("{GREEN}Enabled{RESET}")
-                } else {
-                    format!("{DIM}Disabled{RESET}")
-                }
-            );
-
-            let model_ok = traz_embeddings::is_embedding_model_downloaded();
-            if model_ok {
-                println!(
-                    "     - ONNX Model:       {GREEN}✓ Downloaded & Ready{RESET} (all-MiniLM-L6-v2)"
-                );
-            } else {
-                let msg = if embeddings_enabled {
-                    format!(
-                        "{MAGENTA}✗ Missing (Enabled in config but files missing){RESET}\n       {YELLOW}⚠️  [WARNING] Run `traz init --with-embeddings` to download the model files.{RESET}"
-                    )
-                } else {
-                    format!(
-                        "{DIM}Not Downloaded{RESET} (Optional, run `traz init --with-embeddings` to setup)"
-                    )
-                };
-                println!("     - ONNX Model:       {}", msg);
-            }
-
-            // Summary
-            println!("\n  ──────────────────────────────────────────────────────────");
-
-            if db_healthy && !readable {
-                println!(
-                    "  {MAGENTA}❌ This memory cannot be read completely. `traz backup --list` shows its backups, and `traz restore` brings one back.{RESET}"
-                );
-            } else if db_healthy && fts5_supported && !copies_work {
-                println!(
-                    "  {YELLOW}⚠ No safety copy of this memory can be saved. The reason is above.{RESET}"
-                );
-            } else if db_healthy && fts5_supported && !no_secrets {
-                println!(
-                    "  {YELLOW}⚠ traz works, but there are still secrets in the file of this memory. `traz scrub` removes them.{RESET}"
-                );
-            } else if db_healthy && fts5_supported && (!embeddings_enabled || model_ok) {
-                println!(
-                    "  {GREEN}🎉 Everything looks solid! traz is fully healthy on this machine.{RESET}"
-                );
-            } else if !fts5_supported {
-                println!(
-                    "  {MAGENTA}❌ Installation issues found. SQLite FTS5 support is missing on this machine.{RESET}"
-                );
-            } else {
-                println!(
-                    "  {YELLOW}⚠ Setup incomplete. Run `traz init --with-embeddings` to enable semantic capabilities.{RESET}"
-                );
-            }
-            println!();
-        }
-
         // ── Server commands ─────────────────────────────────────────
         Commands::Serve { port } => {
             let token_path = traz_api::token::token_path(&config.db_path);
@@ -1272,6 +1166,7 @@ async fn run_command(
                     println!("{}", response);
                 }
                 Err(e) => {
+                    let e = with_advice(&e, config);
                     eprintln!("Hook execution failed: {}", e);
                     let err_output = serde_json::json!({
                         "continue": true,
@@ -1290,8 +1185,21 @@ async fn run_command(
     Ok(())
 }
 
+/// An error, and what the user can do about it if traz knows that.
+fn with_advice(error: &anyhow::Error, config: &TrazConfig) -> String {
+    let error = format!("{error:#}");
+    match trouble::advice(&error, &config.db_path) {
+        Some(advice) => format!("{error}\n\n{advice}"),
+        None => error,
+    }
+}
+
 /// Run a command that was typed in interactive mode.
 async fn run_typed(command: Commands) -> Result<()> {
+    if let Commands::Doctor = command {
+        doctor_cmd::run(&TrazConfig::resolve()).await;
+        return Ok(());
+    }
     let Some(command) = agents_cmd::run_without_memory(command).await? else {
         return Ok(());
     };
@@ -1442,7 +1350,8 @@ async fn run_interactive() -> Result<()> {
                         }
                         _ => {
                             if let Err(e) = run_typed(cmd).await {
-                                eprintln!("  \x1b[31m✗\x1b[0m Error: {}", e);
+                                let e = with_advice(&e, &TrazConfig::resolve());
+                                eprintln!("  \x1b[31m✗\x1b[0m Error: {e}");
                             }
                         }
                     }
@@ -1578,105 +1487,6 @@ fn safe_write(path: &std::path::Path, content: &str, append: bool) -> std::io::R
     }
 }
 
-/// Report whether git commits and Claude Code turns are being recorded
-/// for the repository in the current directory, which may not want its
-/// commits recorded.
-fn print_doctor_capture(wants_git_hooks: bool) {
-    #[allow(non_snake_case, unused_variables)]
-    let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
-    let Some(root) = traz_integrations::git::repo_root_of_cwd() else {
-        println!("     - Git Hooks:        {DIM}Not in a git repository{RESET}");
-        return;
-    };
-    let list = |items: &[(&str, bool)], on: bool| {
-        items
-            .iter()
-            .filter(|(_, i)| *i == on)
-            .map(|(n, _)| *n)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    match traz_integrations::git::installed_hooks(&root) {
-        Ok(hooks) if hooks.iter().all(|(_, on)| *on) => {
-            println!(
-                "     - Git Hooks:        {GREEN}✓ {}{RESET}",
-                list(&hooks, true)
-            );
-        }
-        Ok(hooks) => match traz_integrations::git::custom_hooks_path(&root) {
-            Some(custom) => println!(
-                "     - Git Hooks:        {YELLOW}⚠ Not installed: git uses the hooks in `{custom}` \
-                 (core.hooksPath).{RESET} Add `traz capture` to its post-commit hook to record commits."
-            ),
-            None if !wants_git_hooks && hooks.iter().all(|(_, on)| !on) => println!(
-                "     - Git Hooks:        {DIM}Not installed. Run `traz init` if you want them after all.{RESET}"
-            ),
-            None => println!(
-                "     - Git Hooks:        {YELLOW}⚠ Missing: {}{RESET}. Run `traz init` to install them.",
-                list(&hooks, false)
-            ),
-        },
-        Err(e) => println!("     - Git Hooks:        {MAGENTA}✗ {e:#}{RESET}"),
-    }
-    if let Some(err) = traz_integrations::git::last_hook_error(&root) {
-        println!("     - Last Hook Error:  {YELLOW}{err}{RESET} (see .git/traz-hooks.log)");
-    }
-    let claude = traz_integrations::claude_settings::installed_claude_hooks(&root);
-    if claude.iter().all(|(_, on)| *on) {
-        println!(
-            "     - Claude Code:      {GREEN}✓ Turns are recorded ({}){RESET}",
-            list(&claude, true)
-        );
-    } else if claude.iter().any(|(_, on)| *on) {
-        println!(
-            "     - Claude Code:      {YELLOW}⚠ Hooks missing: {}{RESET}. Run `traz setup claude`.",
-            list(&claude, false)
-        );
-    } else {
-        println!(
-            "     - Claude Code:      {DIM}Not recording turns. Run `traz setup claude` to add the hooks.{RESET}"
-        );
-    }
-}
-
-/// The backup lines of `traz doctor`.
-fn print_doctor_backups(db: &Db) {
-    #[allow(non_snake_case, unused_variables)]
-    let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
-    let Some(dir) = db.backup_dir() else {
-        println!("     - Backups:          {DIM}None (in-memory database){RESET}");
-        return;
-    };
-    println!("     - Backup Folder:    {}", dir.display());
-    let keep = db.config.backup_keep;
-    let backups = match db.backups() {
-        Ok(backups) => backups,
-        Err(e) => {
-            println!("     - Backups:          {MAGENTA}✗ Could not list: {e:#}{RESET}");
-            return;
-        }
-    };
-    let automatic = backups
-        .iter()
-        .filter(|b| b.kind == traz_db::BackupKind::Automatic)
-        .count();
-    let policy = if keep == 0 {
-        format!("{YELLOW}automatic backups off (backup_keep = 0){RESET}")
-    } else {
-        format!("keeping the newest {keep} automatic")
-    };
-    println!(
-        "     - Backups:          {} automatic, {} manual ({policy})",
-        automatic,
-        backups.len() - automatic
-    );
-    match backups.first() {
-        Some(latest) => println!("     - Latest Backup:    {}", backup_cmd::describe(latest)),
-        None => println!("     - Latest Backup:    {DIM}None yet{RESET}"),
-    }
-}
-
-/// Helper to prompt the user for a Yes/No confirmation interactively.
 /// Set up each of `tools` and print one line per tool saying what was
 /// done, with any step it could not do and what to do instead.
 fn setup_tools(env: &traz_integrations::setup::Env, tools: &[traz_integrations::setup::Tool]) {

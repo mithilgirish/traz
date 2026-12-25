@@ -312,6 +312,12 @@ impl Db {
             .execute_batch(crate::queries::prompts::CREATE_TABLE)
             .await?;
 
+        // Step 7: Note the format. Without that the memory works as well, say in a file
+        // that this user may only read.
+        if let Err(e) = self.note_format().await {
+            tracing::warn!("Could not note the format of the memory: {e:#}");
+        }
+
         Ok(())
     }
 

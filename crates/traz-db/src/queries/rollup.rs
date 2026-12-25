@@ -298,12 +298,7 @@ impl Db {
             .unwrap_or_else(|e| Err(anyhow::anyhow!("Task failed: {}", e)))
         {
             Ok(vec) => Ok(Some(vec.iter().flat_map(|f| f.to_le_bytes()).collect())),
-            Err(e) if !traz_embeddings::is_embedding_model_downloaded() => Err(anyhow::anyhow!(
-                "Embedding model is not downloaded ({e}). Run `traz init --with-embeddings` to generate semantic vectors."
-            )),
-            Err(e) => Err(anyhow::anyhow!(
-                "Failed to generate event embedding: {e}. Run `traz init --with-embeddings` to re-download if corrupted."
-            )),
+            Err(e) => anyhow::bail!(traz_embeddings::explain(&e)),
         }
     }
 }

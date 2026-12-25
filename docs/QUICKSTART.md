@@ -31,6 +31,8 @@ cargo install --git https://github.com/mithilgirish/traz.git --tag v0.1.1 traz
 
 :::
 
+To build from source on Windows, put the `usr\bin` folder of Git for Windows on your `PATH` first, for example `C:\Program Files\Git\usr\bin`. The build of SQLite (`libsql-ffi`) runs `cp`, and fails without it. The other ways to install don't need this.
+
 Check it worked:
 
 ```bash
@@ -97,7 +99,7 @@ From v0.1.2, `traz agents` shows what your AI tools are doing right now. Codex r
 traz doctor
 ```
 
-Checks the database and its search index, the embedding model, git hooks, Claude Code recording and backups, and says what to fix.
+Checks the database and its search index, the embedding model, git hooks, Claude Code recording and backups, and says what to fix. From v0.1.2 it also says which of your AI tools start traz, and lists what there is to do at the end. More about it is in the [user guide](./USER_GUIDE.md#troubleshooting).
 
 ---
 

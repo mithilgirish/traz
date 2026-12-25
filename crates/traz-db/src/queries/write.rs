@@ -95,12 +95,7 @@ impl Db {
                     Some(bytes)
                 }
                 Err(e) => {
-                    warning = Some(match traz_embeddings::is_embedding_model_downloaded() {
-                        false => "Embedding model is not downloaded. Run `traz init --with-embeddings` to generate semantic vectors.".to_owned(),
-                        true => format!(
-                            "Failed to generate event embedding: {e}. Run `traz init --with-embeddings` to re-download if corrupted."
-                        ),
-                    });
+                    warning = Some(traz_embeddings::explain(&e));
                     None
                 }
             }
@@ -284,7 +279,7 @@ impl Db {
 
     pub async fn backfill_missing_embeddings(&self) -> Result<usize> {
         if !self.config.embeddings_enabled {
-            anyhow::bail!("Embeddings are not enabled in the configuration");
+            anyhow::bail!("Search by meaning is off. `traz init --with-embeddings` turns it on.");
         }
 
         let mut missing_ids = Vec::new();
@@ -301,6 +296,13 @@ impl Db {
                 let id: i64 = row.get(0)?;
                 missing_ids.push(id);
             }
+        }
+
+        // Say what is wrong with the model once, not for each event.
+        if !missing_ids.is_empty() {
+            tokio::task::spawn_blocking(traz_embeddings::get_embedder)
+                .await?
+                .map_err(|e| anyhow::anyhow!(traz_embeddings::explain(&e)))?;
         }
 
         self.embed_events(&missing_ids).await

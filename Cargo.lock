@@ -4661,6 +4661,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "traz-core",
  "traz-db",
  "uuid",

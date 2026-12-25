@@ -83,8 +83,18 @@ pub(crate) fn put_entry(path: &Path, section: &str, ours: Value) -> Outcome {
 
 /// The server that is called traz in the settings file at `path`.
 pub(crate) fn traz_entry(path: &Path) -> Option<Value> {
+    entry_in(path, "mcpServers")
+}
+
+/// The same for a tool that has its servers in another `section`.
+pub(crate) fn entry_in(path: &Path, section: &str) -> Option<Value> {
+    read(path)?[section].get("traz").cloned()
+}
+
+/// What the settings file at `path` says.
+pub(crate) fn read(path: &Path) -> Option<Value> {
     let (config, _) = parse(&std::fs::read_to_string(path).ok()?).ok()?;
-    config["mcpServers"].get("traz").cloned()
+    Some(config)
 }
 
 /// Whether a program that reads and writes the settings file at `path` as plain
