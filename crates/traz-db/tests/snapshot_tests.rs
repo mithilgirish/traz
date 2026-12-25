@@ -19,6 +19,8 @@ async fn test_semantic_search_snapshot() {
         None,
     );
     db.insert_event(&e1).await.unwrap();
+    // Without this, the model may not be downloaded yet, and `catch_up` leaves it so.
+    traz_embeddings::get_embedder().unwrap();
     db.catch_up(10).await;
 
     let results = db

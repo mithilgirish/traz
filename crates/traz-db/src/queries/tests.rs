@@ -7,6 +7,10 @@ mod tests {
     use traz_core::Event;
 
     async fn test_db_with_embeddings(embeddings_enabled: bool) -> Db {
+        if embeddings_enabled {
+            // `Db::catch_up` does not download it.
+            traz_embeddings::get_embedder().unwrap();
+        }
         let db_builder = libsql::Builder::new_local(":memory:")
             .build()
             .await
