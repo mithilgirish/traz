@@ -66,6 +66,7 @@ Outside a project, traz uses a shared database in your system's data folder:
 - `TRAZ_LIVE_DB=/another/folder/live.db` (from v0.1.2) is the file that holds what your [coding agents](#coding-agents) are doing. It has to be a full path.
 - `TRAZ_CLIENT_NAME=claude` sets the name `traz mcp` records as the author of every event it writes, instead of the name the MCP client reports. `traz_rollback` and `traz_rollup` need a client name: set this for clients that send none. See [Event ownership](./MCP_INTEGRATION.md#event-ownership).
 - `TRAZ_DISABLE_EMBEDDINGS=1` turns embeddings off, for example in CI.
+- `TRAZ_ASCII`, `TRAZ_COLORS`, `NO_COLOR` and `FORCE_HYPERLINK` change [what traz shows in your terminal](#colours-symbols-and-links).
 
 A `config.toml` next to the database holds the same settings:
 
@@ -351,6 +352,25 @@ From v0.1.2, the Tab key can complete traz's commands and options: `traz se` bec
 `traz completions` shows the same table. In zsh, bash and fish, the Tab key also knows some values, such as the names of tools after `traz setup`. Delete the line to undo it.
 
 If PowerShell says that running scripts is disabled, it does not read `$PROFILE`. `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` allows your own scripts.
+
+### Colours, symbols and links
+
+From v0.1.2, traz looks at the terminal it runs in and uses what that can show. In a pipe or a file, there is only text. `traz doctor` says what traz uses in your terminal, and which variable decided it. If it guesses wrong, these environment variables change it:
+
+| Variable | What it does |
+|---|---|
+| `TRAZ_ASCII=1` | Plain characters instead of lines and symbols, for example if you see boxes. `0` keeps the symbols |
+| `TRAZ_COLORS=256` or `full` | How many colours `traz tui` uses, for example if its colours look wrong |
+| `NO_COLOR=1` | No colours and no links |
+| `FORCE_HYPERLINK=1` or `0` | Links on or off |
+
+**Links:** the ID of a commit opens its page on GitHub, GitLab, Bitbucket, Codeberg or SourceHut, and the name of a file opens the file. In most terminals, you hold `Ctrl` (`Cmd` on macOS) and click. They work in Ghostty, iTerm2, WezTerm, kitty, Alacritty, Windows Terminal, VS Code, GNOME Terminal and some others. Everything else shows plain text. The page of a commit is only there after you push it.
+
+- traz makes each link itself, from the remote of your repository or from a file in the project. An address in a commit message or a note never becomes a link, and a password in the remote is left out.
+- Files that a click would start, such as programs and, on Windows, scripts, are not links. Neither are files outside of the project, on a network drive or behind a symbolic link.
+- File names are not links over SSH, in WSL and in dev containers, because the terminal is not where the files are, nor in Warp, which does not open them yet.
+- In tmux, links need `set -ga terminal-features "*:hyperlinks"` in its settings, and `FORCE_HYPERLINK=1`.
+- `traz tui` has no links.
 
 ---
 
@@ -721,6 +741,8 @@ From v0.1.2, errors about the memory also say what to do:
 | `attempt to write a readonly database` | You may read the file, but not change it. Check the permissions of the file and of its folder. |
 | `database or disk is full` | Free some room on the disk. |
 | `file is not a database`, `database disk image is malformed` | The file is damaged. Move `traz.db`, `traz.db-wal` and `traz.db-shm` to another folder. Then bring back a [backup](#backups-and-restoring) with `traz restore`, or run `traz init` in the project, which offers the latest [safety copy](#safety-copies). |
+
+If traz looks wrong in your terminal, look at “Terminal” in `traz doctor` (from v0.1.2), and see [Colours, symbols and links](#colours-symbols-and-links).
 
 If an AI tool doesn't know traz, look at “AI Tools on This Computer” in `traz doctor`:
 

@@ -195,15 +195,15 @@ $ traz recent --limit 5
 
   Recent Events (3)
   ───────────────────
-  ◆  📌  Keep sessions in SQLite, not Redis  [cli · just now]
+  ◆  decision  Keep sessions in SQLite, not Redis  [cli · just now]
   │  type:  decision
 
-  ◆  🐛  Fixed JWT refresh race condition  [claude-code · just now]
+  ◆  fix  Fixed JWT refresh race condition  [claude-code · just now]
   │  type:  bug_fix
   │  info:  Two requests refreshed the token at once; a mutex now guards the refresh.
   │  files: src/auth.rs
 
-  ◆  ✨  Updated auth middleware retry logic  [cursor · just now]
+  ◆  feat  Updated auth middleware retry logic  [cursor · just now]
   │  type:  feature
   │  files: src/middleware/auth.rs
 ```
