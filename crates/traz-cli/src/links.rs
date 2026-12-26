@@ -26,19 +26,35 @@ pub struct Links {
 }
 
 impl Links {
-    /// For the memory that traz uses in this folder. The shared memory has no links: its
-    /// events can be from anywhere.
+    /// For the memory that traz uses in this folder.
     pub fn here() -> Self {
         let terminal = screen::out();
         if !terminal.links.value {
             return Self::default();
         }
         let dir = std::env::current_dir().unwrap_or_default();
-        let project = TrazConfig::of_folder(&dir).project_of(&dir);
+        match project_of(&TrazConfig::of_folder(&dir).db_path) {
+            Some(project) => Self::of(project, &dir, terminal.file_links.value),
+            None => Self::default(),
+        }
+    }
+
+    /// For the memory of `project`, seen from `dir`.
+    fn of(project: PathBuf, dir: &Path, files: bool) -> Self {
+        let project = worktree_in(&project, dir).unwrap_or(project);
+        let is_project = |root: &Path| match (root.canonicalize(), project.canonicalize()) {
+            (Ok(root), Ok(project)) => root == project,
+            _ => false,
+        };
+        // Git can write the same folder in another way.
+        let repository = git::repo_root_in(&project).map(|root| match is_project(&root) {
+            true => project.clone(),
+            false => root,
+        });
         Self {
-            repository: project.as_deref().and_then(git::repo_root_in),
-            project,
-            files: terminal.file_links.value,
+            project: Some(project),
+            repository,
+            files,
             remote: OnceCell::new(),
         }
     }
@@ -69,16 +85,18 @@ impl Links {
             return name.to_owned();
         }
         let path = traz_core::diff::unquoted(name);
-        // An agent can name files as it sees them from the folder of the project, also if
-        // that is only a part of the repository.
-        let folders = match event.tool == "git" {
-            true => [&self.repository, &self.repository],
-            false => [&self.project, &self.repository],
-        };
-        let mut folders = folders.into_iter().flatten();
-        match folders.find_map(|folder| address_of_file(folder, &path)) {
-            Some(address) => linked(name, &address),
-            None => name.to_owned(),
+        // Git and the hooks of the coding agents count from the root of the repository.
+        // Others can also count from the project, if that is only a part of it.
+        let is_from_root = event.tool == "git" || has_metadata(event, "prompts");
+        let project = self.project.as_ref();
+        let project = project.filter(|_| !is_from_root || self.repository.is_none());
+        let folders = [self.repository.as_ref(), project].into_iter().flatten();
+        let mut found = folders.filter_map(|folder| address_of_file(folder, &path));
+        let first = found.next();
+        match first {
+            // Of two files with this name, nobody can tell which one it was.
+            Some(address) if found.all(|other| other == address) => linked(name, &address),
+            _ => name.to_owned(),
         }
     }
 
@@ -87,6 +105,35 @@ impl Links {
         let remote = self.remote.get_or_init(|| git::origin_of(repository));
         page_of_commit(remote.as_deref()?, commit)
     }
+}
+
+/// The project whose memory is at `db_path`. `None` for the shared memory, and for one that
+/// `$TRAZ_DB` puts anywhere else: their events can be from any project.
+fn project_of(db_path: &Path) -> Option<PathBuf> {
+    let db_path = std::path::absolute(db_path).ok()?;
+    let folder = db_path.parent()?;
+    let is_in_project = folder.file_name().is_some_and(|name| name == ".traz");
+    is_in_project.then(|| folder.parent().map(Path::to_path_buf))?
+}
+
+/// The git worktree that `dir` is in, if it is a folder inside of `project`, where some
+/// coding agents make them. It has the memory of the project, but files of its own.
+fn worktree_in(project: &Path, dir: &Path) -> Option<PathBuf> {
+    if !dir.starts_with(project) {
+        return None;
+    }
+    let mut inside = dir.ancestors().take_while(|dir| *dir != project);
+    let root = inside.find(|dir| dir.join(".git").exists())?;
+    // A submodule has such a file as well, but is a repository of its own.
+    let text = std::fs::read_to_string(root.join(".git")).ok()?;
+    let data = Path::new(text.trim().strip_prefix("gitdir:")?.trim());
+    let is_worktree = data.parent()?.file_name()? == "worktrees";
+    is_worktree.then(|| root.to_path_buf())
+}
+
+fn has_metadata(event: &Event, name: &str) -> bool {
+    let metadata = event.metadata.as_ref();
+    metadata.is_some_and(|metadata| metadata.get(name).is_some())
 }
 
 fn metadata<'e>(event: &'e Event, name: &str) -> Option<&'e str> {
@@ -190,7 +237,7 @@ fn address_of_file(folder: &Path, name: &str) -> Option<String> {
         }
     }
     let metadata = found?;
-    if !metadata.is_file() || starts_something(&path, &metadata) {
+    if !metadata.is_file() || !opens_as_text(&path, &metadata) {
         return None;
     }
     let path = path.to_str()?;
@@ -217,93 +264,26 @@ fn is_local(folder: &Path) -> bool {
         }
 }
 
-/// Files that a click would not show but start: a commit of somebody else can bring one.
-fn starts_something(path: &Path, metadata: &Metadata) -> bool {
-    const ALWAYS: &[&str] = &[
-        "app",
-        "appimage",
-        "command",
-        "desktop",
-        "dmg",
-        "fileloc",
-        "inetloc",
-        "jar",
-        "mobileconfig",
-        "mpkg",
-        "pkg",
-        "prefpane",
-        "run",
-        "scpt",
-        "terminal",
-        "tool",
-        "webloc",
-        "workflow",
-    ];
-    /// Windows gives most scripts to what runs them, and installs or mounts the others. Some
-    /// only name another place, which can be a server.
-    const ON_WINDOWS: &[&str] = &[
-        "ahk",
-        "appinstaller",
-        "application",
-        "appref-ms",
-        "appx",
-        "appxbundle",
-        "au3",
-        "bat",
-        "chm",
-        "cmd",
-        "com",
-        "cpl",
-        "diagcab",
-        "exe",
-        "gadget",
-        "hta",
-        "img",
-        "inf",
-        "iso",
-        "js",
-        "jse",
-        "library-ms",
-        "lnk",
-        "lua",
-        "msc",
-        "msi",
-        "msix",
-        "msixbundle",
-        "msp",
-        "msu",
-        "pif",
-        "pl",
-        "ps1",
-        "py",
-        "pyc",
-        "pyw",
-        "pyz",
-        "rb",
-        "reg",
-        "scf",
-        "scr",
-        "sct",
-        "search-ms",
-        "searchconnector-ms",
-        "settingcontent-ms",
-        "sh",
-        "theme",
-        "themepack",
-        "url",
-        "vb",
-        "vbe",
-        "vbs",
-        "vhd",
-        "vhdx",
-        "website",
-        "ws",
-        "wsc",
-        "wsf",
-        "wsh",
-        "xbap",
-        "xll",
-    ];
+/// What a click shows, by the end of the name. All other kinds of files are no links: a commit
+/// of somebody else can bring one that a click starts, and there are too many to know them.
+const SHOWN: &str = "\
+    adoc asm astro babelrc bib bicep c cc cfg cjsx clj cljs cmake conf cpp cs css cts cu cxx d \
+    dart diff dockerfile dockerignore edn editorconfig ejs elm env erb eslintrc fs fsi gif \
+    gitattributes gitignore gitkeep gitmodules glsl go gql gradle graphql h hbs hcl hh hpp htm \
+    html hxx ini ipynb java jpeg jpg json json5 jsonc jsonl kt kts less lock log m markdown md \
+    mdc mdx mjml mk ml mli mm mod mts nim nix npmignore npmrc nvmrc org patch pdf php plist png \
+    po prettierrc prisma properties proto pug pyi typed qmd r rmd rs rst s sass scala scss \
+    sol sql sum sv svelte svg swift tex tf tfvars toml tpl ts tsx txt typ v vert vhdl vim vue \
+    webp wgsl xhtml xml yaml yml zig";
+
+/// Scripts. Windows gives most of them to what runs them.
+const SCRIPTS: &str = "cjs erl ex exs groovy hs jl js jsx lhs lua mjs pl pm ps1 psm1 rb tcl";
+
+/// Scripts that a click can also run on macOS.
+const SCRIPTS_OF_UNIX: &str = "bash fish ksh py sh zsh";
+
+/// Whether a click on this file shows it, and does not start it or something else.
+fn opens_as_text(path: &Path, metadata: &Metadata) -> bool {
     #[cfg(unix)]
     let is_program = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 != 0;
     #[cfg(not(unix))]
@@ -311,11 +291,18 @@ fn starts_something(path: &Path, metadata: &Metadata) -> bool {
         let _ = metadata;
         false
     };
-    // Windows ignores dots and spaces at the end of a name.
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    let kind = name.rsplit_once('.').map_or("", |(_, kind)| kind);
-    is_program || ALWAYS.contains(&kind) || (cfg!(windows) && ON_WINDOWS.contains(&kind))
+    // Windows takes `.bat` for the kind of a file, not for its name.
+    let kind = name.rsplit_once('.').map(|(_, kind)| kind);
+    let Some(kind) = kind.map(str::to_ascii_lowercase) else {
+        // Such as LICENSE or Makefile: Windows asks what to open it with.
+        return !is_program;
+    };
+    let is_in = |list: &str| list.split_ascii_whitespace().any(|known| known == kind);
+    !is_program
+        && (is_in(SHOWN)
+            || (!cfg!(windows) && is_in(SCRIPTS))
+            || (!cfg!(windows) && !cfg!(target_os = "macos") && is_in(SCRIPTS_OF_UNIX)))
 }
 
 /// `path` with everything replaced that means something else in an address.
@@ -554,17 +541,124 @@ mod tests {
 
     #[test]
     fn a_click_starts_no_program() {
-        let names = ["a.desktop", "Setup.command", "x.jar", "notes.md"];
-        let (dir, links) = project(&names);
-        let is_link = |name: &str| links.file(&commit(), name) != name;
-        assert_eq!(names.map(is_link), [false, false, false, true]);
-
-        std::fs::write(dir.path().join("Run.BAT"), "text").unwrap();
-        std::fs::write(dir.path().join("setup.py"), "text").unwrap();
-        std::fs::write(dir.path().join("docs.library-ms"), "text").unwrap();
-        for name in ["Run.BAT", "setup.py", "docs.library-ms"] {
-            assert_eq!(is_link(name), !cfg!(windows), "{name}");
+        let shown = [
+            "notes.md",
+            "src/Main.RS",
+            "LICENSE",
+            ".gitignore",
+            "a.b.json",
+        ];
+        // Some of these start, and others are only not known.
+        let not_shown = [
+            "a.desktop",
+            "Setup.command",
+            "x.jar",
+            "Run.BAT",
+            ".bat",
+            "docs.library-ms",
+            "server.rdp",
+            "a.wsb",
+            "a.md.exe",
+            "a.unknown",
+            "a.",
+        ];
+        let (dir, links) = project(&shown);
+        for name in not_shown {
+            std::fs::write(dir.path().join(name), "text").unwrap();
         }
+        let is_link = |name: &str| links.file(&commit(), name) != name;
+        assert_eq!(shown.map(is_link), [true; 5]);
+        assert_eq!(not_shown.map(is_link), [false; 11]);
+
+        // A script opens in an editor on some systems, and runs on others.
+        for name in ["setup.js", "setup.py"] {
+            std::fs::write(dir.path().join(name), "text").unwrap();
+        }
+        assert_eq!(is_link("setup.js"), !cfg!(windows));
+        assert_eq!(is_link("setup.py"), cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn each_kind_of_file_is_in_one_list() {
+        let all = [SHOWN, SCRIPTS, SCRIPTS_OF_UNIX].join(" ");
+        let mut kinds: Vec<_> = all.split(' ').collect();
+        let count = kinds.len();
+        kinds.sort_unstable();
+        kinds.dedup();
+        assert_eq!(kinds.len(), count);
+        for kind in kinds {
+            let is_kind = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+            assert!(!kind.is_empty() && kind.chars().all(is_kind), "{kind:?}");
+        }
+    }
+
+    /// `traz init --here` gives a part of a repository its own memory.
+    #[test]
+    fn the_same_name_in_two_folders_does_not_open_the_wrong_file() {
+        let (dir, links) = project(&["README.md", "b.md", "part/README.md", "part/a.md"]);
+        let links = Links {
+            project: Some(dir.path().join("part")),
+            ..links
+        };
+        let event =
+            |tool: &str| Event::new(tool.into(), "task".into(), "x".into(), None, None, None);
+        let end = |event: &Event, name: &str| {
+            let shown = links.file(event, name);
+            let address = shown.split("\x1b\\").next().unwrap().to_owned();
+            address.rsplit_once("/part/").map_or(
+                address
+                    .rsplit_once('/')
+                    .map_or(String::new(), |(_, name)| name.to_owned()),
+                |(_, name)| format!("part/{name}"),
+            )
+        };
+        // Git and the hooks count from the root of the repository.
+        let turn = event("claude-code").with_metadata(serde_json::json!({ "prompts": ["Do it"] }));
+        for event in [&commit(), &turn] {
+            assert_eq!(end(event, "README.md"), "README.md");
+            assert_eq!(end(event, "part/a.md"), "part/a.md");
+            assert_eq!(links.file(event, "a.md"), "a.md");
+        }
+        // An agent can count from both.
+        let agent = event("codex");
+        assert_eq!(links.file(&agent, "README.md"), "README.md");
+        assert_eq!(end(&agent, "a.md"), "part/a.md");
+        assert_eq!(end(&agent, "b.md"), "b.md");
+    }
+
+    #[test]
+    fn only_the_memory_of_a_project_has_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let of = |path: &str| project_of(&project.join(path));
+        assert_eq!(of(".traz/traz.db").as_deref(), Some(project));
+        // `$TRAZ_DB` can name one database for all projects.
+        assert_eq!(of("all.db"), None);
+        assert_eq!(of("traz/traz.db"), None);
+    }
+
+    #[test]
+    fn a_worktree_has_files_of_its_own() {
+        let (dir, _) = project(&["a.md", "trees/new/src/a.md", "lib/src/a.md"]);
+        let project = dir.path();
+        let git = |folder: &str, data: &str| {
+            let text = format!("gitdir: {data}\n");
+            std::fs::write(project.join(folder).join(".git"), text).unwrap();
+        };
+        git("trees/new", "/shop/.git/worktrees/new");
+        git("lib", "../.git/modules/lib");
+        let of = |dir: &str| worktree_in(project, &project.join(dir));
+        let tree = Some(project.join("trees").join("new"));
+        assert_eq!(of("trees/new"), tree);
+        assert_eq!(of("trees/new/src"), tree);
+        for other in ["", "trees", "lib/src"] {
+            assert_eq!(of(other), None, "{other}");
+        }
+        // The memory of another project, which `$TRAZ_DB` names.
+        assert_eq!(
+            worktree_in(&project.join("lib"), &project.join("trees/new")),
+            None
+        );
     }
 
     #[cfg(unix)]

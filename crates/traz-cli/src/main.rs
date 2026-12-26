@@ -112,10 +112,7 @@ async fn run() -> Result<()> {
             if is_server {
                 // Logs MUST go to stderr: for `traz mcp`, stdout is the JSON-RPC channel
                 // and any log line written there corrupts the protocol stream.
-                tracing_subscriber::fmt()
-                    .with_writer(std::io::stderr)
-                    .with_ansi(screen::colors_errors())
-                    .init();
+                tracing_subscriber::fmt().with_writer(screen::errors).init();
             }
 
             let db_existed = config.db_path.exists();

@@ -10,7 +10,7 @@
 use anstream::{AutoStream, ColorChoice};
 use std::borrow::Cow;
 use std::fmt::Arguments;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::sync::OnceLock;
 use traz_core::terminal::{Colors, Terminal, to_ascii};
 
@@ -26,9 +26,14 @@ fn err() -> &'static Terminal {
     ERR.get_or_init(|| Terminal::of(&io::stderr()))
 }
 
-/// Whether what goes to stderr is coloured, for what does not go through here.
-pub fn colors_errors() -> bool {
-    err().colors.value != Colors::None
+/// Where errors go, and the log.
+pub fn errors() -> AutoStream<io::Stderr> {
+    let codes = match err().colors.value {
+        Colors::None => ColorChoice::Never,
+        // Where a console has no escape codes, this gives it the colours in another way.
+        Colors::Palette | Colors::Full => ColorChoice::Always,
+    };
+    AutoStream::new(io::stderr(), codes)
 }
 
 /// What `print!` does.
@@ -40,7 +45,10 @@ pub fn print(text: Arguments) {
         std::print!("{text}");
         return;
     }
-    check(AutoStream::new(io::stdout(), codes(out())).write_all(text.as_bytes()));
+    check(match out().colors.value {
+        Colors::None => AutoStream::never(io::stdout()).write_all(text.as_bytes()),
+        Colors::Palette | Colors::Full => with_codes().write_all(text.as_bytes()),
+    });
 }
 
 /// What `eprint!` does.
@@ -52,7 +60,7 @@ pub fn print_error(text: Arguments) {
         return;
     }
     // Nobody can be told that this does not work.
-    let _ = AutoStream::new(io::stderr(), codes(err())).write_all(text.as_bytes());
+    let _ = errors().write_all(text.as_bytes());
 }
 
 /// What `print_data!` does: print `text` as it is.
@@ -63,7 +71,7 @@ pub fn print_data(text: Arguments) {
     }
     check(match out().colors.value {
         Colors::None => io::stdout().write_fmt(text),
-        _ => AutoStream::new(io::stdout(), ColorChoice::Always).write_fmt(text),
+        Colors::Palette | Colors::Full => with_codes().write_fmt(text),
     });
 }
 
@@ -72,7 +80,7 @@ pub fn print_data(text: Arguments) {
 pub fn draw(text: &str) {
     if out().can_move {
         let text = fitting(text, out());
-        let mut stdout = AutoStream::new(io::stdout(), ColorChoice::Always);
+        let mut stdout = with_codes();
         check(stdout.write_all(text.as_bytes()));
         check(stdout.flush());
     }
@@ -85,12 +93,16 @@ fn fitting<'t>(text: &'t str, terminal: &Terminal) -> Cow<'t, str> {
     }
 }
 
-/// Whether escape codes stay in what is printed.
-fn codes(terminal: &Terminal) -> ColorChoice {
-    match terminal.colors.value {
-        Colors::None => ColorChoice::Never,
-        Colors::Palette | Colors::Full => ColorChoice::Always,
-    }
+/// Stdout, with escape codes turned on in a console of Windows.
+fn with_codes() -> AutoStream<io::Stdout> {
+    // The library turns them on for stdout and then for stderr. If only stderr goes to a
+    // file, it takes that for a console without them, and would drop links and what moves
+    // the cursor.
+    let codes = match io::stderr().is_terminal() {
+        true => ColorChoice::Always,
+        false => ColorChoice::AlwaysAnsi,
+    };
+    AutoStream::new(io::stdout(), codes)
 }
 
 /// `traz recent | head -1` closes the pipe before traz is done, and that is fine.
