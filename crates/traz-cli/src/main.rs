@@ -1048,7 +1048,7 @@ fn go_to_project(command: &Commands) -> Result<()> {
         && let Some(project) = init_cmd::enter_project(*here)?
     {
         print_info(&format!(
-            "This folder is part of a repository, so traz sets up all of it: {}. To give the \
+            "This folder is part of a project, so traz sets up all of it: {}. To give the \
              folder a memory of its own instead: `traz init --here`",
             project.display()
         ));
@@ -1065,6 +1065,16 @@ async fn run_typed(command: Commands) -> Result<()> {
     let Some(command) = agents_cmd::run_without_memory(command).await? else {
         return Ok(());
     };
+    // `init` works in the folder of the project. What is typed next starts here again.
+    let folder = std::env::current_dir();
+    let done = run_in_project(command).await;
+    if let Ok(folder) = folder {
+        std::env::set_current_dir(folder)?;
+    }
+    done
+}
+
+async fn run_in_project(command: Commands) -> Result<()> {
     go_to_project(&command)?;
     // Read anew each time: `prompts on` changes the settings, and so can another
     // traz meanwhile.
@@ -1095,19 +1105,22 @@ async fn set_up_project(tools: Vec<traz_integrations::setup::Tool>) -> Result<()
     Ok(())
 }
 
-/// Whether traz has nothing to do with this folder yet: it is in no project, and the
-/// memory that all other folders share has no events.
+/// Whether traz should say what it can do here: in a project without a memory, and
+/// outside of projects as long as the memory for all other folders is empty.
 async fn is_first_start(config: &TrazConfig) -> Result<bool> {
     let folder = std::env::current_dir().unwrap_or_default();
     if config.project_of(&folder).is_some() {
         return Ok(false);
     }
+    if init_cmd::current_project().is_some() {
+        return Ok(true);
+    }
     // Opening it would create it.
-    Ok(!config.db_path.exists() || open_memory(config).await?.count_events().await? == 0)
+    Ok(!config.db_path.exists() || open_memory(config).await?.is_empty().await?)
 }
 
 async fn run_interactive() -> Result<()> {
-    let config = TrazConfig::resolve();
+    let mut config = TrazConfig::resolve();
     if is_first_start(&config).await? {
         banner::print_banner();
         safety_cmd::warn_about_loss(None, &config);
@@ -1124,7 +1137,7 @@ async fn run_interactive() -> Result<()> {
     }
     banner::print_interactive_welcome();
 
-    let db = open_memory(&config).await?;
+    let mut db = open_memory(&config).await?;
     safety_cmd::save_meanwhile(&db);
     if matches!(db.count_events().await, Ok(0)) {
         print_info(
@@ -1187,9 +1200,11 @@ async fn run_interactive() -> Result<()> {
         }
 
         let tokens = shell_split(input);
-        let argv: Vec<&str> = std::iter::once("traz")
-            .chain(tokens.iter().map(|s| s.as_str()))
-            .collect();
+        let mut argv: Vec<&str> = tokens.iter().map(|s| s.as_str()).collect();
+        // The messages of traz name its commands with it, such as `traz init`.
+        if argv.first() != Some(&"traz") {
+            argv.insert(0, "traz");
+        }
 
         match Cli::try_parse_from(&argv) {
             Ok(parsed) => {
@@ -1208,6 +1223,14 @@ async fn run_interactive() -> Result<()> {
                         _ => {
                             if let Err(e) = run_typed(cmd).await {
                                 eprintln!("  \x1b[31m✗\x1b[0m Error: {e:#}");
+                            }
+                            // `init` gives the project a memory of its own.
+                            let found = TrazConfig::resolve();
+                            if found.db_path != config.db_path
+                                && let Ok(memory) = open_memory(&found).await
+                            {
+                                safety_cmd::save_meanwhile(&memory);
+                                (config, db) = (found, memory);
                             }
                         }
                     }

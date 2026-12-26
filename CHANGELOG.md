@@ -76,6 +76,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 - `traz init` in a folder of a repository made a memory there that the git hooks never used, so commits went elsewhere. It now sets up the whole repository, and says so (#43).
 - `traz init` typed in interactive mode did not make a memory for the project. It connected the tools and used the shared one (#43).
+- `traz init` said that commits are recorded, also for a folder of a repository whose commits go to another memory. It now says to which one (#43).
+- Without a terminal, `traz init --no-hooks` suggested a command that installs the git hooks (#43).
+- Interactive mode understands `traz init` as well as `init`, since that is how traz names its commands (#43).
 - `traz` without a terminal, as scripts and AI agents run it, failed with an error in a new project. It now says how to set it up without a question (#43).
 - Ctrl+D at a question of `traz init` counted as a yes (#43).
 - Agents were told that `traz_recent` returns the latest checkpoint, but it returns the latest events: a checkpoint with ten newer ones was never shown. They are now told to call `traz_boot`, which finds it (#14).

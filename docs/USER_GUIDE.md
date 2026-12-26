@@ -48,7 +48,7 @@ traz capture --commit a1b2c3d        # one commit
 
 `traz init` creates `.traz/traz.db` in your project. traz uses the nearest `.traz/traz.db` in the current folder or any parent folder, so each project keeps its own timeline.
 
-From v0.1.2, `traz init` in a folder of a git repository sets up the whole repository, because the git hooks use its memory. To give a part of a repository a memory of its own, run `traz init --here` in that part. The commits still go to the memory of the repository, if it has one.
+From v0.1.2, `traz init` in a folder of a git repository sets up the whole repository, because the git hooks use its memory. To give a part of a repository a memory of its own, run `traz init --here` in that part. The commits still go to the memory of the repository, or to the shared one below if the repository has none: `traz init --here` tells you which.
 
 Outside a project, traz uses a shared database in your system's data folder:
 

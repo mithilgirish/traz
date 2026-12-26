@@ -45,11 +45,10 @@ pub enum Tools {
 pub fn enter_project(here: bool) -> Result<Option<PathBuf>> {
     let folder = std::env::current_dir().context("The current folder is gone")?;
     let project = match here {
-        true => folder.clone(),
-        false => {
-            project_of(&folder, setup::home_dir().as_deref()).unwrap_or_else(|| folder.clone())
-        }
+        true => None,
+        false => current_project(),
     };
+    let project = project.unwrap_or_else(|| folder.clone());
     std::env::set_current_dir(&project)
         .with_context(|| format!("Could not go to {}", project.display()))?;
     let memory = Path::new(".traz");
@@ -61,22 +60,41 @@ pub fn enter_project(here: bool) -> Result<Option<PathBuf>> {
     Ok((project != folder).then_some(project))
 }
 
+/// The project of the folder where traz runs, if it is in a git repository.
+pub fn current_project() -> Option<PathBuf> {
+    let folder = std::env::current_dir().ok()?;
+    let lost = safety_cmd::lost_memory(&TrazConfig::resolve()).map(|lost| lost.project);
+    project_of(&folder, setup::home_dir().as_deref(), lost.as_deref())
+}
+
 /// The project that `folder` is in, if it is in a git repository: the part of it with a
-/// memory of its own, or else all of it. The git hooks use that memory, too.
+/// memory of its own, or else all of it. The part whose memory is `lost` counts, too,
+/// because `traz init` brings that back.
 ///
 /// A `home` folder that is a repository holds settings. With a memory in it, every
 /// folder in it would seem to be part of one project.
-pub fn project_of(folder: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let full = |path: &Path| std::fs::canonicalize(path).ok();
-    let repository = folder.ancestors().find(|dir| dir.join(".git").exists())?;
-    if home.is_some_and(|home| full(home) == full(repository)) {
+fn project_of(folder: &Path, home: Option<&Path>, lost: Option<&Path>) -> Option<PathBuf> {
+    let repository = repository_of(folder)?;
+    if home.is_some_and(|home| is_same(home, repository)) {
         return None;
     }
+    let is_lost = |dir: &Path| lost.is_some_and(|lost| is_same(lost, dir));
     let mut inside = folder
         .ancestors()
         .take_while(|dir| dir.starts_with(repository));
-    let part = inside.find(|dir| dir.join(".traz").is_dir());
+    let part = inside.find(|dir| dir.join(".traz").is_dir() || is_lost(dir));
     Some(part.unwrap_or(repository).to_path_buf())
+}
+
+/// The root of the git repository that `folder` is in.
+fn repository_of(folder: &Path) -> Option<&Path> {
+    folder.ancestors().find(|dir| dir.join(".git").exists())
+}
+
+/// Whether both paths lead to the same place.
+fn is_same(a: &Path, b: &Path) -> bool {
+    let full = |path: &Path| std::fs::canonicalize(path).ok();
+    a == b || full(a).is_some_and(|a| Some(a) == full(b))
 }
 
 /// Keep the memory out of git.
@@ -125,16 +143,16 @@ pub async fn run(db: &Db, config: &TrazConfig, db_existed: bool, init: Init) -> 
     if let Err(e) = config.clone().set_git_hooks(init.git_hooks) {
         print_warning(&format!("Could not save the choice about git hooks: {e:#}"));
     }
+    let mut next = Vec::new();
     if init.git_hooks {
-        install_git_hooks();
+        next.extend(install_git_hooks(config));
     }
 
-    let mut next = Vec::new();
     if !matches!(init.tools, Tools::None) {
         let project =
             git::repo_root_of_cwd().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let env = Env::new(project)?;
-        next.extend(connect(&env, init.tools, init.yes)?);
+        next.extend(connect(&env, init.tools, init.yes, init.git_hooks)?);
         prompt_cmd::offer(db, &env.project, Confirmation::from_yes(init.yes))?;
     }
     if init.git_hooks && matches!(db.count_events().await, Ok(0)) {
@@ -190,17 +208,23 @@ async fn enable_embeddings(db: &Db, config: &TrazConfig) {
     }
 }
 
-fn install_git_hooks() {
+/// Install the git hooks, and return what the user has to do then. `config` is that of
+/// the memory that is set up.
+fn install_git_hooks(config: &TrazConfig) -> Option<String> {
     let bin = std::env::current_exe().unwrap_or_else(|_| "traz".into());
     match git::install_hooks(Path::new("."), &bin) {
         Ok(paths) => {
             let dir = paths.first().and_then(|p| p.parent());
             let dir = dir.unwrap_or(Path::new(""));
+            let folder = std::env::current_dir().unwrap_or_default();
+            let commits = Commits::of(repository_of(&folder).unwrap_or(&folder), config);
             print_success(&format!(
                 "Git hooks installed in {}: commits, merges and pulls (including PRs merged \
-                 on GitHub), branch switches and pushes are recorded.",
-                dir.strip_prefix(".").unwrap_or(dir).display()
+                 on GitHub), branch switches and pushes are recorded{}.",
+                dir.strip_prefix(".").unwrap_or(dir).display(),
+                commits.place()
             ));
+            return commits.next_step();
         }
         Err(_) if git::get_current_branch_normalized().is_none() => {
             #[allow(non_snake_case, unused_variables)]
@@ -209,12 +233,62 @@ fn install_git_hooks() {
         }
         Err(e) => print_warning(&format!("Could not install git hooks: {e}")),
     }
+    None
+}
+
+/// The memory that the git hooks use. Git runs them in the root of the repository, so it
+/// can be another one than that of a folder in it.
+#[derive(Debug, PartialEq)]
+enum Commits {
+    /// The one that is set up.
+    Here,
+    /// The one of this project.
+    In(PathBuf),
+    /// The shared one, because the repository at this folder has none.
+    Shared(PathBuf),
+}
+
+impl Commits {
+    /// For the repository at `root`, while the memory of `config` is set up.
+    fn of(root: &Path, config: &TrazConfig) -> Self {
+        let hooks = TrazConfig::of_folder(root);
+        if is_same(&hooks.db_path, &config.db_path) {
+            return Self::Here;
+        }
+        match hooks.project_of(root) {
+            Some(project) => Self::In(project),
+            None => Self::Shared(root.to_path_buf()),
+        }
+    }
+
+    /// What to add to "are recorded".
+    fn place(&self) -> String {
+        match self {
+            Self::Here => String::new(),
+            Self::In(project) => {
+                format!(" in the memory of {}, not in this one", project.display())
+            }
+            Self::Shared(_) => " in the shared memory, not in this one".to_owned(),
+        }
+    }
+
+    fn next_step(&self) -> Option<String> {
+        match self {
+            Self::Here | Self::In(_) => None,
+            Self::Shared(root) => Some(format!(
+                "Run `traz init` in {} to give the whole repository a memory, which its \
+                 commits go to.",
+                root.display()
+            )),
+        }
+    }
 }
 
 // ── The AI tools ────────────────────────────────────────────────────
 
-/// Connect `tools` to traz, and return what the user has to do then.
-fn connect(env: &Env, tools: Tools, yes: bool) -> Result<Vec<String>> {
+/// Connect `tools` to traz, and return what the user has to do then. `git_hooks` is
+/// whether the user wants them.
+fn connect(env: &Env, tools: Tools, yes: bool, git_hooks: bool) -> Result<Vec<String>> {
     let (chosen, agreed, list) = match tools {
         Tools::None => return Ok(Vec::new()),
         Tools::Found => (env.detected(), yes, None),
@@ -222,11 +296,12 @@ fn connect(env: &Env, tools: Tools, yes: bool) -> Result<Vec<String>> {
         Tools::Agreed(tools) => (tools, true, None),
     };
     if chosen.is_empty() {
-        return Ok(vec![
-            "Install an AI coding tool, since traz found none, and run `traz init` again. Or name \
-             yours: `traz init --tools claude`."
-                .to_owned(),
-        ]);
+        return Ok(vec![format!(
+            "Install an AI coding tool, since traz found none, and run `{}` again. Or name \
+             yours: `{}`.",
+            init_again(git_hooks, false, None),
+            init_again(git_hooks, false, Some("claude"))
+        )]);
     }
     let names = joined(&chosen.iter().map(|t| t.full_name()).collect::<Vec<_>>());
     let goes_ahead = match Confirmation::usually_yes(agreed) {
@@ -234,17 +309,29 @@ fn connect(env: &Env, tools: Tools, yes: bool) -> Result<Vec<String>> {
         Confirmation::Ask(ask) => ask(&format!("\n  Connect traz to {names}?")),
         // A script or an AI agent runs this.
         Confirmation::Unavailable => {
-            let tools = list.map(|list| format!(" --tools {list}"));
-            return Ok(vec![format!(
-                "Run `traz init --yes{}` to connect traz to {names}.",
-                tools.unwrap_or_default()
-            )]);
+            let command = init_again(git_hooks, true, list.as_deref());
+            return Ok(vec![format!("Run `{command}` to connect traz to {names}.")]);
         }
     };
     Ok(match goes_ahead {
         true => set_up(env, &chosen).next_steps(),
         false => Vec::new(),
     })
+}
+
+/// The command to run next. It keeps to a no to the git hooks.
+fn init_again(git_hooks: bool, yes: bool, tools: Option<&str>) -> String {
+    let mut command = "traz init".to_owned();
+    if yes {
+        command.push_str(" --yes");
+    }
+    if !git_hooks {
+        command.push_str(" --no-hooks");
+    }
+    if let Some(tools) = tools {
+        command.push_str(&format!(" --tools {tools}"));
+    }
+    command
 }
 
 /// The tools in `list`, as `--tools` takes it.
@@ -421,10 +508,8 @@ pub enum First {
 /// Offer to set up the project of this folder, which traz does not know yet.
 pub fn first_start() -> Result<First> {
     println!("  Welcome to traz, one memory for all your AI coding tools.\n");
-    let folder = std::env::current_dir().context("The current folder is gone")?;
-    let project = project_of(&folder, setup::home_dir().as_deref());
     let somebody_answers = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let Some(project) = project else {
+    let Some(project) = current_project() else {
         println!("{}", in_no_project());
         return Ok(match somebody_answers {
             true => First::End,
@@ -448,7 +533,10 @@ pub fn first_start() -> Result<First> {
         return Ok(First::SetUp(tools));
     }
     println!();
-    print_info("Nothing was changed. `traz init` sets it up whenever you want.");
+    print_info(
+        "Nothing was changed. `traz init` sets it up whenever you want. Until then, traz uses \
+         the shared memory here.",
+    );
     println!();
     Ok(First::GoOn)
 }
@@ -508,15 +596,21 @@ mod tests {
         let (_dir, root) = folder(&["repo/.git", "repo/src/deep", "elsewhere"]);
         let repo = root.join("repo");
         for inside in ["repo", "repo/src", "repo/src/deep"] {
-            assert_eq!(project_of(&root.join(inside), None), Some(repo.clone()));
+            assert_eq!(
+                project_of(&root.join(inside), None, None),
+                Some(repo.clone())
+            );
         }
-        assert_eq!(project_of(&root.join("elsewhere"), None), None);
+        assert_eq!(project_of(&root.join("elsewhere"), None, None), None);
 
         // In a worktree, and in a submodule, `.git` is a file.
         std::fs::create_dir_all(repo.join("worktree/src")).unwrap();
         std::fs::write(repo.join("worktree/.git"), "gitdir: ../.git").unwrap();
         let worktree = repo.join("worktree");
-        assert_eq!(project_of(&worktree.join("src"), None), Some(worktree));
+        assert_eq!(
+            project_of(&worktree.join("src"), None, None),
+            Some(worktree)
+        );
     }
 
     #[test]
@@ -524,19 +618,70 @@ mod tests {
         let (_dir, root) = folder(&[".traz", "repo/.git", "repo/app/.traz", "repo/app/src"]);
         let repo = root.join("repo");
         let app = repo.join("app");
-        assert_eq!(project_of(&app.join("src"), None), Some(app.clone()));
-        assert_eq!(project_of(&app, None), Some(app));
+        assert_eq!(project_of(&app.join("src"), None, None), Some(app.clone()));
+        assert_eq!(project_of(&app, None, None), Some(app));
         // The memory of a folder around the repository is not its own.
-        assert_eq!(project_of(&repo, None), Some(repo));
+        assert_eq!(project_of(&repo, None, None), Some(repo));
     }
 
     #[test]
     fn a_home_folder_is_no_project() {
         let (_dir, home) = folder(&[".git", "notes", "repo/.git"]);
-        assert_eq!(project_of(&home, Some(&home)), None);
-        assert_eq!(project_of(&home.join("notes"), Some(&home)), None);
+        assert_eq!(project_of(&home, Some(&home), None), None);
+        assert_eq!(project_of(&home.join("notes"), Some(&home), None), None);
         let repo = home.join("repo");
-        assert_eq!(project_of(&repo, Some(&home)), Some(repo));
+        assert_eq!(project_of(&repo, Some(&home), None), Some(repo));
+    }
+
+    #[test]
+    fn a_part_that_lost_its_memory_is_found_again() {
+        let (_dir, root) = folder(&["repo/.git", "repo/.traz", "repo/app/src", "other"]);
+        let repo = root.join("repo");
+        let app = repo.join("app");
+        for inside in [&app, &app.join("src")] {
+            assert_eq!(project_of(inside, None, Some(&app)), Some(app.clone()));
+        }
+        // One around the repository, or beside it, is another project.
+        for lost in [&root, &root.join("other"), &root.join("gone")] {
+            assert_eq!(project_of(&app, None, Some(lost)), Some(repo.clone()));
+        }
+    }
+
+    #[test]
+    fn a_folder_with_its_own_memory_does_not_get_the_commits() {
+        let (_dir, root) = folder(&["repo/.git", "repo/app/.traz"]);
+        let repo = root.join("repo");
+        let config_of = |dir: &Path| {
+            let config = TrazConfig::of_folder(dir);
+            std::fs::write(&config.db_path, "").unwrap();
+            config
+        };
+        let app = config_of(&repo.join("app"));
+        assert_ne!(Commits::of(&repo, &app), Commits::Here);
+        let commits = Commits::Shared(repo.clone());
+        assert!(commits.place().contains("not in this one"));
+        let step = commits.next_step().unwrap();
+        assert!(step.contains(&format!("`traz init` in {}", repo.display())));
+
+        std::fs::create_dir(repo.join(".traz")).unwrap();
+        let commits = Commits::of(&repo, &app);
+        assert_eq!(commits, Commits::In(repo.clone()));
+        assert!(commits.place().contains(&repo.display().to_string()));
+        assert_eq!(commits.next_step(), None);
+
+        let commits = Commits::of(&repo, &config_of(&repo));
+        assert_eq!(commits, Commits::Here);
+        assert_eq!((commits.place().as_str(), commits.next_step()), ("", None));
+    }
+
+    #[test]
+    fn the_next_command_keeps_to_what_the_user_wants() {
+        assert_eq!(init_again(true, false, None), "traz init");
+        assert_eq!(init_again(true, true, None), "traz init --yes");
+        assert_eq!(
+            init_again(false, true, Some("claude,codex")),
+            "traz init --yes --no-hooks --tools claude,codex"
+        );
     }
 
     #[test]
