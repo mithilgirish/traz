@@ -193,8 +193,18 @@ fn name(around: &Surroundings) -> String {
         }
         None => name.to_owned(),
     };
+    // These run in another terminal, whose variables can still be there.
+    if around.is_in_tmux() && !around.is("TERM_PROGRAM", "tmux") {
+        return "tmux".to_owned();
+    }
+    if around.is_in_screen() {
+        return "GNU screen".to_owned();
+    }
     if let Some((_, name, _)) = around.program() {
         return with_version(name);
+    }
+    if around.is("TERM", "linux") {
+        return "the console of Linux".to_owned();
     }
     if around.has("WT_SESSION") {
         return "Windows Terminal".to_owned();
@@ -639,6 +649,10 @@ mod tests {
             (vec![("TERM_PROGRAM", "vscode"), version], "VS Code 1.107.0"),
             (vec![XTERM, ("WT_SESSION", "a-b")], "Windows Terminal"),
             (vec![("TERM", "xterm-kitty")], "kitty"),
+            (vec![("TERM", "screen-256color"), ("TMUX", "x")], "tmux"),
+            (vec![("TERM_PROGRAM", "vscode"), ("TMUX", "x")], "tmux"),
+            (vec![("TERM", "screen")], "GNU screen"),
+            (vec![("TERM", "linux")], "the console of Linux"),
             (vec![XTERM], "not known to traz (TERM=xterm-256color)"),
             (vec![], "not known to traz"),
         ] {
