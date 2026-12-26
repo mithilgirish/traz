@@ -23,6 +23,8 @@ keywords = ["mcp", "ai", "claude", "llm", "context"]
 categories = ["development-tools", "command-line-utilities"]
 
 [workspace.dependencies]
+# clap has it, too: it removes colours, or turns them on in the console of Windows.
+anstream = "1.0"
 anyhow = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.4", features = ["derive"] }

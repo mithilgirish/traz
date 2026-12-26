@@ -1,3 +1,30 @@
+// All output goes through `screen`, which knows what the terminal can show. These take the
+// place of the macros with the same names in every module below.
+macro_rules! print {
+    ($($text:tt)*) => { $crate::screen::print(format_args!($($text)*)) };
+}
+macro_rules! println {
+    () => { $crate::screen::print(format_args!("\n")) };
+    ($($text:tt)*) => {
+        $crate::screen::print(format_args!("{}\n", format_args!($($text)*)))
+    };
+}
+macro_rules! eprint {
+    ($($text:tt)*) => { $crate::screen::print_error(format_args!($($text)*)) };
+}
+macro_rules! eprintln {
+    () => { $crate::screen::print_error(format_args!("\n")) };
+    ($($text:tt)*) => {
+        $crate::screen::print_error(format_args!("{}\n", format_args!($($text)*)))
+    };
+}
+/// `println!` for what a program reads, such as JSON: nothing in it is changed.
+macro_rules! print_data {
+    ($($text:tt)*) => {
+        $crate::screen::print_data(format_args!("{}\n", format_args!($($text)*)))
+    };
+}
+
 mod agents_cmd;
 mod backup_cmd;
 mod banner;
@@ -9,9 +36,11 @@ mod delete_cmd;
 mod display;
 mod doctor_cmd;
 mod init_cmd;
+mod links;
 mod note_cmd;
 mod prompt_cmd;
 mod safety_cmd;
+mod screen;
 mod scrub_cmd;
 mod vectors_cmd;
 
@@ -53,7 +82,7 @@ async fn run() -> Result<()> {
 
     if cli.print_share_dir {
         let config = TrazConfig::resolve();
-        println!("{}", config.data_dir().display());
+        print_data!("{}", config.data_dir().display());
         return Ok(());
     }
 
@@ -85,6 +114,7 @@ async fn run() -> Result<()> {
                 // and any log line written there corrupts the protocol stream.
                 tracing_subscriber::fmt()
                     .with_writer(std::io::stderr)
+                    .with_ansi(screen::colors_errors())
                     .init();
             }
 
@@ -318,6 +348,7 @@ async fn run_command(
                     results.len()
                 ));
 
+                let links = links::Links::here();
                 // Results are ordered by RRF score; raw RRF values are not percentages.
                 for (idx, (event, _)) in results.iter().enumerate() {
                     let num = idx + 1;
@@ -333,9 +364,10 @@ async fn run_command(
                         })
                         .unwrap_or_default();
 
-                    let highlighted_title = highlight_term(&event.title, &query);
+                    let (commit, title) = links.title(event);
+                    let highlighted_title = highlight_term(title, &query);
 
-                    println!("  {:>2}. {}", num, highlighted_title);
+                    println!("  {:>2}. {commit}{}", num, highlighted_title);
                     println!(
                         "      {DIM}Tool:{RESET} {:<12} {DIM}Type:{RESET} {:<12} {DIM}Age:{RESET} {:<10} {DIM}Tags:{RESET} {}",
                         event.owner().to_string(),
@@ -601,7 +633,7 @@ async fn run_command(
             Some(event) => {
                 if json {
                     let j = serde_json::to_string_pretty(&event).unwrap_or_else(|_| "{}".into());
-                    println!("{}", j);
+                    print_data!("{}", j);
                 } else {
                     let (older, newer) = db.superseded(&event).await?;
                     print_event_detail(&event, older.as_ref(), &newer);
@@ -697,7 +729,7 @@ async fn run_command(
                     "version": env!("CARGO_PKG_VERSION"),
                     "token_estimate": traz_core::estimate_tokens(&ctx),
                 });
-                println!(
+                print_data!(
                     "{}",
                     serde_json::to_string_pretty(&data).unwrap_or_default()
                 );
@@ -763,7 +795,7 @@ async fn run_command(
                     "by_tool": tools,
                     "version": env!("CARGO_PKG_VERSION"),
                 });
-                println!(
+                print_data!(
                     "{}",
                     serde_json::to_string_pretty(&data).unwrap_or_default()
                 );
@@ -811,11 +843,11 @@ async fn run_command(
             println!("  {BOLD}Last Event:{RESET}");
             if let Some(last_id) = db.get_last_event_id().await? {
                 if let Some(event) = db.get_event(last_id).await? {
-                    let icon = display::type_icon(&event.event_type);
+                    let kind = display::type_word(&event.event_type);
                     let rel = display::relative_time(&event.timestamp);
                     println!(
-                        "    {} {BOLD}{}{RESET} {DIM}({} · {}){RESET}",
-                        icon, event.title, event.tool, rel
+                        "    {kind}  {BOLD}{}{RESET} {DIM}({} · {}){RESET}",
+                        event.title, event.tool, rel
                     );
                 } else {
                     println!("    {DIM}(None){RESET}");
@@ -876,14 +908,14 @@ async fn run_command(
         }
 
         Commands::Tui => {
-            let db_path = config.db_path.clone();
-            traz_tui::run(db_path).await?;
+            banner::announce_tui().await;
+            traz_tui::run(config.db_path.clone()).await?;
         }
 
         Commands::Export => {
             let events = db.get_all_events().await?;
             let json = serde_json::to_string_pretty(&events)?;
-            println!("{}", json);
+            print_data!("{}", json);
         }
 
         Commands::Import => {
@@ -1011,7 +1043,7 @@ async fn run_command(
             use traz_integrations::hooks::handle_hook_with;
             match handle_hook_with(&db, &platform, &event, &stdin_data, others).await {
                 Ok(response) => {
-                    println!("{}", response);
+                    print_data!("{}", response);
                 }
                 Err(e) => {
                     let e = with_advice(e, config);
@@ -1020,7 +1052,7 @@ async fn run_command(
                         "continue": true,
                         "systemMessage": format!("traz hook execution failed: {e:#}")
                     });
-                    println!("{}", err_output);
+                    print_data!("{}", err_output);
                 }
             }
         }
@@ -1182,7 +1214,7 @@ async fn run_interactive() -> Result<()> {
                 continue;
             }
             "clear" | "cls" => {
-                print!("\x1b[2J\x1b[H");
+                screen::draw("\x1b[2J\x1b[H");
                 continue;
             }
             "banner" => {
@@ -1190,8 +1222,8 @@ async fn run_interactive() -> Result<()> {
                 continue;
             }
             "tui" => {
-                let db_path = config.db_path.clone();
-                if let Err(e) = traz_tui::run(db_path).await {
+                banner::announce_tui().await;
+                if let Err(e) = traz_tui::run(config.db_path.clone()).await {
                     eprintln!("  \x1b[31m✗\x1b[0m Failed to launch TUI: {}", e);
                 }
                 continue;

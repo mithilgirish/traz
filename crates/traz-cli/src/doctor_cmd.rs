@@ -3,9 +3,10 @@
 
 use crate::display::{get_colors, print_header};
 use crate::safety_cmd::count;
-use crate::{agents_cmd, backup_cmd, main_branch, prompt_cmd, safety_cmd, scrub_cmd};
+use crate::{agents_cmd, backup_cmd, main_branch, prompt_cmd, safety_cmd, screen, scrub_cmd};
 use std::time::Instant;
 use traz_core::TrazConfig;
+use traz_core::terminal::{Colors, Terminal};
 use traz_db::{Backup, BackupKind, Db, MEMORY_FORMAT};
 use traz_integrations::connection::{Connection, Server, connection};
 use traz_integrations::recording::{Recorded, Stopped, records_commits, stopped};
@@ -131,12 +132,40 @@ pub async fn run(config: &TrazConfig) -> bool {
     println!("\n  {BOLD}5. Local Machine Learning Checks:{RESET}");
     look_at_model(config, db.as_ref(), &mut findings).await;
 
+    println!("\n  {BOLD}6. Terminal:{RESET}");
+    for (name, text) in describe_terminal(screen::out()) {
+        line(name, &format!("{DIM}{text}{RESET}"));
+    }
+
     println!("\n  ──────────────────────────────────────────────────────────");
     for line in findings.summary() {
         println!("  {line}");
     }
     println!();
     findings.broken.is_empty()
+}
+
+/// What traz uses in this terminal, and what decided it.
+fn describe_terminal(terminal: &Terminal) -> [(&'static str, String); 5] {
+    let because = |what: &str, why: &str| format!("{what} ({why})");
+    let on = |on| if on { "on" } else { "off" };
+    let colors = match terminal.colors.value {
+        Colors::None => "none",
+        Colors::Palette => "256",
+        Colors::Full => "all, 24-bit",
+    };
+    let symbols = match terminal.plain.value {
+        true => "plain characters",
+        false => "on",
+    };
+    let (links, files) = (&terminal.links, &terminal.file_links);
+    [
+        ("Terminal", terminal.name.clone()),
+        ("Colours", because(colors, &terminal.colors.why)),
+        ("Symbols", because(symbols, &terminal.plain.why)),
+        ("Links", because(on(links.value), &links.why)),
+        ("Links to Files", because(on(files.value), &files.why)),
+    ]
 }
 
 async fn look_at_memory(db: &Db, findings: &mut Findings) {
@@ -506,6 +535,14 @@ mod tests {
         assert_eq!(lines[1], "   - The disk is full.");
         assert!(lines[2].contains("something else to do"), "{lines:?}");
         assert_eq!(lines[3..], ["   - Update it."]);
+    }
+
+    #[test]
+    fn it_says_why_the_terminal_gets_what() {
+        // Tests have no terminal, or that of whoever runs them.
+        for (name, text) in &describe_terminal(screen::out())[1..] {
+            assert!(text.contains(" (") && text.ends_with(')'), "{name}: {text}");
+        }
     }
 
     #[test]

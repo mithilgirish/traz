@@ -43,7 +43,7 @@ pub(crate) const FORMATS: [&str; 3] = ["markdown", "dense", "toon"];
 /// Run the MCP (Model Context Protocol) stdio server. `notice` is something
 /// that the agent should know from the start.
 pub async fn run_mcp_server(db: Arc<Db>, notice: Option<String>) -> Result<()> {
-    eprintln!("🚀 traz MCP server is running and listening on stdio.");
+    eprintln!("traz MCP server is running and listening on stdio.");
     eprintln!("   (Note: this mode is for AI clients. Press Ctrl+C to exit.)");
 
     let experimental = std::env::var("TRAZ_EXPERIMENTAL").unwrap_or_default() == "1";

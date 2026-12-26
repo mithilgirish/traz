@@ -55,7 +55,7 @@ pub async fn run_prompts(db: &Db, command: Option<PromptsCommand>) -> Result<()>
 pub async fn run_show(db: &Db, id: i64, json: bool) -> Result<()> {
     let prompt = known(db, id).await?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&prompt)?);
+        print_data!("{}", serde_json::to_string_pretty(&prompt)?);
         return Ok(());
     }
     println!();
@@ -212,7 +212,7 @@ async fn print_list(db: &Db, query: &str, limit: usize, json: bool) -> Result<()
     let more = prompts.len() > limit;
     prompts.truncate(limit);
     if json {
-        println!("{}", serde_json::to_string_pretty(&prompts)?);
+        print_data!("{}", serde_json::to_string_pretty(&prompts)?);
         return Ok(());
     }
     if prompts.is_empty() {

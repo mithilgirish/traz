@@ -245,10 +245,27 @@ pub fn newest_commits(dir: &Path, limit: usize) -> usize {
 
 /// The root of the git repository containing the current directory.
 pub fn repo_root_of_cwd() -> Option<std::path::PathBuf> {
-    git_in(None, &["rev-parse", "--show-toplevel"])
+    repo_root(None)
+}
+
+/// The root of the git repository that `dir` is in.
+pub fn repo_root_in(dir: &Path) -> Option<std::path::PathBuf> {
+    repo_root(Some(dir))
+}
+
+fn repo_root(dir: Option<&Path>) -> Option<std::path::PathBuf> {
+    git_in(dir, &["rev-parse", "--show-toplevel"])
         .ok()
         .map(|p| std::path::PathBuf::from(p.trim()))
         .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// The address of the remote `origin` of the repository at `dir`. It can hold a password,
+/// so it must not be shown or stored as it is.
+pub fn origin_of(dir: &Path) -> Option<String> {
+    let url = git_in(Some(dir), &["remote", "get-url", "origin"]).ok()?;
+    let url = url.trim();
+    (!url.is_empty()).then(|| url.to_owned())
 }
 
 /// The branch checked out in the repository at `dir`, as stored in events.

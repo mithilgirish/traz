@@ -141,7 +141,7 @@ pub async fn run_notes(db: &Db, db_path: &Path, command: Option<NotesCommand>) -
 pub async fn run_show(db: &Db, id: i64, json: bool) -> Result<()> {
     let note = db.get_note(id).await?.ok_or(NoteError::NotFound(id))?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&note)?);
+        print_data!("{}", serde_json::to_string_pretty(&note)?);
     } else {
         print_note(&note);
     }
@@ -305,7 +305,7 @@ async fn print_list(db: &Db, state: Option<NoteState>, json: bool) -> Result<()>
 }
 
 fn print_json(notes: &[Note]) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(notes)?);
+    print_data!("{}", serde_json::to_string_pretty(notes)?);
     Ok(())
 }
 
