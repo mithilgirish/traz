@@ -1,3 +1,4 @@
+use crate::screen;
 use anyhow::Result;
 use std::sync::Arc;
 use traz_core::Event;
@@ -189,11 +190,11 @@ pub async fn handle_cuby_command(subcommand: &str, args: &[String], db: Arc<Db>)
 
                 for (idx, event) in results.iter().enumerate() {
                     let rel = crate::display::relative_time(&event.timestamp);
-                    let icon = crate::display::type_icon(&event.event_type);
+                    let kind = crate::display::type_word(&event.event_type);
                     lines.push(format!(
                         " {}. {} {} {}  {}[{} · {}]{}",
                         idx + 1,
-                        icon,
+                        kind,
                         BOLD,
                         event.title,
                         DIM,
@@ -508,11 +509,8 @@ const DANCE: [(usize, &str, &str); 13] = [
 /// Cuby dances in its place: each step is drawn over the one before, and the
 /// rest of the terminal stays as it is.
 fn dance() {
-    use std::io::{IsTerminal, Write};
-
-    let is_live = std::io::stdout().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb");
     println!();
-    if !is_live {
+    if !screen::out().can_move {
         // A file or a pipe has no use for the steps in between.
         print!("{}", dance_step(DANCE.len() - 1, ""));
         println!();
@@ -521,10 +519,9 @@ fn dance() {
     for step in 0..DANCE.len() {
         if step > 0 {
             std::thread::sleep(std::time::Duration::from_millis(170));
-            print!("\x1b[{CUBY_ROWS}A");
+            screen::draw(&format!("\x1b[{CUBY_ROWS}A"));
         }
-        print!("{}", dance_step(step, "\x1b[K"));
-        let _ = std::io::stdout().flush();
+        screen::draw(&dance_step(step, "\x1b[K"));
     }
     println!();
 }

@@ -26,7 +26,7 @@ traz runs entirely on your machine. There is no account or cloud service, and no
 | Crate | What it does |
 |---|---|
 | `traz` (`crates/traz-cli`) | The `traz` command: argument parsing, output, `init`, `setup`, `doctor`, `hook`, Cuby |
-| `traz-core` | The `Event` model, configuration, and the dense output format |
+| `traz-core` | The `Event` model, configuration, the dense output format, and what a terminal can show |
 | `traz-db` | SQLite storage (`libsql`, async): schema and migrations, writes, search, branches and ownership, backups |
 | `traz-embeddings` | Optional local embeddings: `all-MiniLM-L6-v2` through `fastembed`, run on your CPU |
 | `traz-mcp` | The MCP server behind `traz mcp` |

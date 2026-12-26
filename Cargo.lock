@@ -4575,6 +4575,7 @@ dependencies = [
 name = "traz"
 version = "0.1.1"
 dependencies = [
+ "anstream",
  "anyhow",
  "axum",
  "chrono",

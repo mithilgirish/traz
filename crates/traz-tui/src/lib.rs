@@ -1,5 +1,4 @@
 use anyhow::Result;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,6 +19,7 @@ mod notes_view;
 pub mod pixels;
 pub mod room;
 mod room_view;
+mod screen;
 pub mod timeline;
 pub mod ui;
 
@@ -57,28 +57,6 @@ impl Drop for RawModeGuard {
 
 /// Run the TUI on the timeline.
 pub async fn run(db_path: PathBuf) -> Result<()> {
-    // Say what is about to open, on the plain terminal.
-    println!();
-    println!(
-        "  \x1b[38;5;51m◆\x1b[0m \x1b[1mtraz-tui\x1b[0m \x1b[38;5;240m•\x1b[0m interactive timeline explorer \x1b[38;5;245m(v{})\x1b[0m",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!("  \x1b[38;5;240m├─\x1b[0m \x1b[38;5;77m✓\x1b[0m local-first engine online");
-    println!(
-        "  \x1b[38;5;240m├─\x1b[0m \x1b[38;5;245mnavigate:  \x1b[1mj\x1b[0m/\x1b[1mk\x1b[0m or \x1b[1m↑\x1b[0m/\x1b[1m↓\x1b[0m  │  select: \x1b[1mEnter\x1b[0m  │  settings: \x1b[1ms\x1b[0m or \x1b[1m,\x1b[0m"
-    );
-    println!(
-        "  \x1b[38;5;240m└─\x1b[0m \x1b[38;5;245mcommands:  \x1b[1md\x1b[0m diff      │  \x1b[1mn\x1b[0m notes    │  \x1b[1mr\x1b[0m rewind    │  \x1b[1mq\x1b[0m quit"
-    );
-    println!();
-    println!("  \x1b[38;5;208m⚡ Entering visual workspace...\x1b[0m");
-    let _ = std::io::stdout().flush();
-    tokio::time::sleep(Duration::from_millis(1800)).await;
-    for _ in 0..8 {
-        print!("\x1b[1A\x1b[2K");
-    }
-    let _ = std::io::stdout().flush();
-
     let mut app = load_app(&db_path).await?;
     run_app(&mut app).await
 }
@@ -176,6 +154,7 @@ async fn event_loop(
     app: &mut App,
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
 ) -> Result<()> {
+    let mut look = screen::Look::of_terminal();
     loop {
         // Periodically clear transient status message
         app.check_status_message();
@@ -188,7 +167,10 @@ async fn event_loop(
         room::live(app).await;
         agents::look(app).await;
 
-        terminal.draw(|f| draw(f, app))?;
+        terminal.draw(|f| {
+            draw(f, app);
+            look.adapt(f.buffer_mut());
+        })?;
 
         let events = read_events(room::patience(app))?;
         if input::handle_events(app, events, cfg!(windows)).await? {

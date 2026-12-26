@@ -36,6 +36,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `traz init --with-embeddings` says how many older events need `traz backfill-embeddings` (#42).
 - **Tab completion**: with one line in the file that your shell reads, the Tab key completes traz's commands, options and, except in PowerShell, known values such as the names of tools. `traz completions` shows the line for zsh, bash, fish and PowerShell (#43).
 - `traz init --here` gives a part of a repository a memory of its own (#43).
+- **Links in the terminal**: in `traz recent`, `timeline`, `search` and `show`, the ID of a commit opens its page on GitHub, GitLab, Bitbucket, Codeberg or SourceHut, and the name of a file opens the file. This works in terminals that show links, such as Ghostty, iTerm2, WezTerm, kitty, Windows Terminal and VS Code; everything else shows plain text. traz makes each link itself: nothing in a commit message can become one, a password in the remote stays out of it, and only files that a click shows are links, not programs (#65).
+- `traz doctor` has a section about your terminal: which colours, symbols and links traz uses there, and which variable decided it (#65).
+- `TRAZ_ASCII=1` replaces lines and symbols with plain characters, in the commands and in `traz tui`. `TRAZ_COLORS=256` or `full` sets the colours of `traz tui` (#65).
 - MCP: `traz_rollback`, `traz_rollup` and `traz_compress` accept `dry_run: true`, which lists the events they would delete and deletes nothing. Deleting more than 20 events needs `confirm: true`; without it the call is refused and says what it would delete. `confirm_above` in `config.toml` changes the limit (#38).
 - MCP: `traz_search` accepts `limit`, `format` (`markdown`, `dense` or `toon`) and `max_tokens` (#12).
 - MCP: `traz_add` accepts `tags`, `session_id` and `supersedes`, the ID of an earlier event that the new one replaces. `traz_show` and `traz show` name the other event for both, and an export keeps it. `traz add --supersedes` and `POST /events` can do it, too (#11).
@@ -68,12 +71,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `traz init` ends with what to do next: which tools to restart, or how to connect them if nobody can answer a question. In a new memory, it also shows the command that adds your last commits (#43).
 - `traz_compress` and `traz_delete` refuse arguments they do not know, as `traz_rollback` and `traz_rollup` already did, so a misspelled `dryRun` cannot delete anything (#38).
 - `traz setup shell` shows the line for your shell with which `traz agents` sees agents without hooks. It used to name a script that was not part of traz (#85).
+- `traz recent`, `timeline`, `show`, `status` and `cuby ask` show the type of an event as a short word, such as `fix` or `feat`, as `traz tui` does. They used emoji, which take more room in some terminals than in others (#65).
+- `traz show` has a line with the ID of the commit (#65).
 - With the search by meaning on, saving an event no longer waits for its model, which each git commit, hook and `traz add` had to load first. On a test computer, a commit took 22 ms instead of 182 ms on Linux, and 160 ms instead of 436 ms on Windows. The event is found by its words at once. The MCP server or `traz serve` makes its vector while it runs, and a search makes those of the 16 newest events before it looks, so it finds them by meaning, too (#22).
 - `traz import` saves all events first and then makes their vectors. `traz backfill-embeddings` shows how far it is, and has an exit code of 1 if the model does not work (#22).
 - `traz search` and `traz tui` say so if the model for the search by meaning does not work and they only looked for the words (#22).
 - The model uses half of the processor's threads instead of all, so the computer stays usable during a large import (#22).
 
 ### Fixed
+- `traz tui` had wrong colours in terminals without 24-bit colours, such as macOS Terminal before macOS 26 and GNU screen. It now uses the nearest of their 256 colours there (#65).
+- `traz tui` showed boxes in its header and status bar without a Nerd Font. It needs no special font any more (#65).
+- `NO_COLOR` and `TERM=dumb` had no effect on the banner, the interactive mode and the start of `traz tui`. Errors were coloured in a file if only the normal output went to a terminal. `NO_COLOR` set to nothing no longer counts, as [no-color.org](https://no-color.org) says (#65).
+- In a console of Windows where escape codes are off, the commands printed them as text, such as `←[1m`. They now turn them on (#65).
+- `traz recent | head -1` ended with an error, because `head` closes the pipe early (#65).
 - `traz init` in a folder of a repository made a memory there that the git hooks never used, so commits went elsewhere. It now sets up the whole repository, and says so (#43).
 - `traz init` typed in interactive mode did not make a memory for the project. It connected the tools and used the shared one (#43).
 - `traz init` said that commits are recorded, also for a folder of a repository whose commits go to another memory. It now says to which one (#43).

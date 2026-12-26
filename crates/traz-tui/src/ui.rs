@@ -276,7 +276,7 @@ fn draw_header(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
         Span::styled(format!("{space}{name}{space}"), style)
     };
     let left = |pages: &[AppMode], space: &str| {
-        let wedge = |from, to| Span::styled("", Style::default().fg(from).bg(to));
+        let wedge = |from, to| Span::styled("▌", Style::default().fg(from).bg(to));
         let (mut left, mut color) = crate::cuby::logo(app, theme);
         for (n, page) in pages.iter().enumerate() {
             let tab = tab(page, space);
@@ -738,7 +738,7 @@ fn draw_diff_view(f: &mut Frame, app: &mut App, id: i64, theme: &Theme, area: Re
         .border_style(Style::default().fg(theme.yellow))
         .style(Style::default().bg(theme.panel_bg))
         .title(format!(
-            "  diffview ━ {} ",
+            " diffview ━ {} ",
             event_opt.map(|e| e.title.as_str()).unwrap_or("diff")
         ));
 
@@ -1486,7 +1486,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     // The database, where there is room for it besides the key hints
     if area.width >= 100 && page_below(app) != AppMode::Cuby {
         left_spans.push(Span::styled(
-            "",
+            "▌",
             Style::default().bg(theme.panel_bg).fg(mode_color),
         ));
         left_spans.push(Span::styled(
@@ -1497,12 +1497,12 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
         left_spans.push(Span::styled(
-            "",
+            "▌",
             Style::default().bg(theme.bg_dark).fg(theme.panel_bg),
         ));
     } else {
         left_spans.push(Span::styled(
-            "",
+            "▌",
             Style::default().bg(theme.bg_dark).fg(mode_color),
         ));
     }
@@ -1610,7 +1610,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     // Right status panel (System context & theme tag)
     let mut right_spans = Vec::new();
     right_spans.push(Span::styled(
-        "",
+        "▐",
         Style::default().bg(theme.bg_dark).fg(theme.panel_bg),
     ));
 
@@ -1625,7 +1625,7 @@ fn draw_status_bar(f: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     ));
 
     right_spans.push(Span::styled(
-        "",
+        "▐",
         Style::default().bg(theme.panel_bg).fg(mode_color),
     ));
     right_spans.push(Span::styled(
@@ -1981,8 +1981,7 @@ mod tests {
         app.mode = AppMode::Cuby;
         (app.room.pet.name, app.room.pet.color) = ("Nimbus".into(), 3);
         let last = |app: &mut App, width| screen(app, width, 24).pop().unwrap();
-        let all =
-            "NIMBUS  \u{e0b0}  ←/→ Walk  •  a Ask  •  f Feed  •  b Backup  •  p Pet  •  ? All keys";
+        let all = "NIMBUS  ▌  ←/→ Walk  •  a Ask  •  f Feed  •  b Backup  •  p Pet  •  ? All keys";
         assert_eq!(last(&mut app, 104).trim(), all);
         // Those that do not fit are left out, but not how to see all of them.
         let narrow = last(&mut app, 43);

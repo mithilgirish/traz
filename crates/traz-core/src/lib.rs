@@ -6,6 +6,7 @@ pub mod live;
 pub mod note;
 pub mod prompt;
 pub mod redact;
+pub mod terminal;
 pub mod tokenopt;
 pub mod tui_settings;
 

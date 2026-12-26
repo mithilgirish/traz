@@ -1,10 +1,12 @@
+use crate::screen;
 use std::io::IsTerminal;
+use std::time::Duration;
 
 /// The traz ASCII art banner with gradient coloring
 pub fn print_banner() {
-    let is_color = std::io::stdout().is_terminal();
+    let has_blocks = std::io::stdout().is_terminal() && !screen::out().plain.value;
 
-    if is_color {
+    if has_blocks {
         print_color_banner();
     } else {
         print_plain_banner();
@@ -160,6 +162,36 @@ pub fn print_prompt() {
         print!("  > traz ");
     }
     std::io::stdout().flush().ok();
+}
+
+/// Say for a moment what is about to open.
+pub async fn announce_tui() {
+    if !screen::out().can_move {
+        return;
+    }
+    let (r, b) = ("\x1b[0m", "\x1b[1m");
+    let (line, text) = ("\x1b[38;5;240m", "\x1b[38;5;245m");
+    let rows = [
+        String::new(),
+        format!(
+            "  \x1b[38;5;51m◆{r} {b}traz-tui{r} {line}•{r} interactive timeline explorer {text}(v{}){r}",
+            env!("CARGO_PKG_VERSION")
+        ),
+        format!("  {line}├─{r} \x1b[38;5;77m✓{r} local-first engine online"),
+        format!(
+            "  {line}├─{r} {text}navigate:  {b}j{r}/{b}k{r} or {b}↑{r}/{b}↓{r}  │  select: {b}Enter{r}  │  settings: {b}s{r} or {b},{r}"
+        ),
+        format!(
+            "  {line}└─{r} {text}commands:  {b}d{r} diff      │  {b}n{r} notes    │  {b}r{r} rewind    │  {b}q{r} quit"
+        ),
+        String::new(),
+        format!("  \x1b[38;5;208m⚡ Entering visual workspace...{r}"),
+    ];
+    for row in &rows {
+        println!("{row}");
+    }
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    screen::draw(&"\x1b[1A\x1b[2K".repeat(rows.len()));
 }
 
 pub fn print_farewell() {

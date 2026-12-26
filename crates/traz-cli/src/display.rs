@@ -1,24 +1,12 @@
-use std::io::IsTerminal;
-use std::sync::OnceLock;
+use crate::links::Links;
+use crate::screen;
 use traz_core::Event;
+use traz_core::terminal::Colors;
+use traz_tui::timeline::{Tone, type_label};
 
-static COLOR_SUPPORTED: OnceLock<bool> = OnceLock::new();
-
-/// Whether output is coloured: only on a terminal, and never when
-/// `NO_COLOR` is set (to any value, see <https://no-color.org>) or
-/// `TERM=dumb`.
+/// Whether output is coloured (see [`traz_core::terminal`]).
 pub fn use_color() -> bool {
-    *COLOR_SUPPORTED.get_or_init(|| {
-        color_allowed(
-            std::env::var_os("NO_COLOR").is_some(),
-            std::env::var("TERM").ok().as_deref(),
-            std::io::stdout().is_terminal(),
-        )
-    })
-}
-
-fn color_allowed(no_color: bool, term: Option<&str>, is_terminal: bool) -> bool {
-    !no_color && term != Some("dumb") && is_terminal
+    screen::out().colors.value != Colors::None
 }
 
 fn c(ansi: &'static str) -> &'static str {
@@ -79,39 +67,38 @@ pub fn relative_time(then: &chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
-pub fn type_icon(event_type: &str) -> &'static str {
-    match event_type {
-        "bug_fix" => "🐛",
-        "feature" => "✨",
-        "refactor" => "♻️ ",
-        "decision" => "📌",
-        "commit" => "📝",
-        "debug" => "🔍",
-        "test" => "🧪",
-        "deploy" => "🚀",
-        "revert" => "⏪",
-        _ => "•",
-    }
+/// The type of an event in one short word, such as `fix`, with its colour.
+pub fn type_word(event_type: &str) -> String {
+    #[allow(non_snake_case, unused_variables)]
+    let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = get_colors();
+    let (word, tone) = type_label(event_type);
+    let color = match tone {
+        Tone::Plain => MAGENTA,
+        Tone::Warn => YELLOW,
+        Tone::Marker => GREEN,
+    };
+    format!("{color}{}{RESET}", one_line(&word))
 }
 
 pub fn print_events(events: &[Event]) {
+    let links = Links::here();
     for (i, event) in events.iter().enumerate() {
         if i > 0 {
             println!();
         }
-        print_event(event);
+        print_event(event, &links);
     }
 }
 
-pub fn print_event(event: &Event) {
+fn print_event(event: &Event, links: &Links) {
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = get_colors();
-    let icon = type_icon(&event.event_type);
+    let kind = type_word(&event.event_type);
     let rel = relative_time(&event.timestamp);
+    let (commit, title) = links.title(event);
 
     println!(
-        "  {CYAN}◆{RESET}  {icon}  {BOLD}{}{RESET}  {DIM}[{CYAN}{}{RESET}{DIM} · {}{DIM}]{RESET}",
-        event.title,
+        "  {CYAN}◆{RESET}  {kind}  {BOLD}{commit}{title}{RESET}  {DIM}[{CYAN}{}{RESET}{DIM} · {}{DIM}]{RESET}",
         event.owner(),
         rel,
     );
@@ -131,7 +118,7 @@ pub fn print_event(event: &Event) {
     {
         let file_list = files
             .iter()
-            .map(|f| format!("{BLUE}{f}{RESET}"))
+            .map(|f| format!("{BLUE}{}{RESET}", links.file(event, f)))
             .collect::<Vec<_>>()
             .join(&format!("{DIM}, {RESET}"));
         println!("  {DIM}│{RESET}  {DIM}files:{RESET} {}", file_list);
@@ -195,7 +182,7 @@ fn one_line(text: &str) -> String {
 
 pub fn print_events_json(events: &[Event]) {
     let json = serde_json::to_string_pretty(events).unwrap_or_else(|_| "[]".into());
-    println!("{}", json);
+    print_data!("{}", json);
 }
 
 /// Print full details of a single event (for `traz show`): `older` is the one
@@ -203,14 +190,16 @@ pub fn print_events_json(events: &[Event]) {
 pub fn print_event_detail(event: &Event, older: Option<&Event>, newer: &[Event]) {
     #[allow(non_snake_case, unused_variables)]
     let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = get_colors();
-    let icon = type_icon(&event.event_type);
+    let kind = type_word(&event.event_type);
+    let links = Links::here();
+    let (commit, title) = links.title(event);
     let rel = relative_time(&event.timestamp);
     let ts = event.timestamp.format("%Y-%m-%d %H:%M:%S UTC");
     let parts = event.diff.as_deref().map(traz_core::diff::split);
     let parts = parts.unwrap_or_default();
 
     println!();
-    println!("  {CYAN}◆{RESET}  {BOLD}{icon} {}{RESET}", event.title);
+    println!("  {CYAN}◆{RESET}  {kind}  {BOLD}{commit}{title}{RESET}");
     println!(
         "  {DIM}├──{RESET} {DIM}ID:{RESET}        {CYAN}#{}{RESET}",
         event.id.unwrap_or(0)
@@ -237,6 +226,10 @@ pub fn print_event_detail(event: &Event, older: Option<&Event>, newer: &[Event])
             "  {DIM}├──{RESET} {DIM}Branch:{RESET}    {GREEN}{}{RESET}",
             branch
         );
+    }
+
+    if let Some(commit) = links.commit(event) {
+        println!("  {DIM}├──{RESET} {DIM}Commit:{RESET}    {YELLOW}{commit}{RESET}");
     }
 
     if let Some(ref session) = event.session_id {
@@ -288,7 +281,7 @@ pub fn print_event_detail(event: &Event, older: Option<&Event>, newer: &[Event])
                 }
                 _ => String::new(),
             };
-            println!("{guide}{BLUE}{f}{RESET}{lines}");
+            println!("{guide}{BLUE}{}{RESET}{lines}", links.file(event, f));
         }
     }
 
@@ -342,8 +335,8 @@ pub fn print_diff(diff: &str) {
             _ => None,
         };
         match code {
-            Some(code) => println!("\x1b[{code}m{line}\x1b[0m"),
-            None => println!("{line}"),
+            Some(code) => print_data!("\x1b[{code}m{line}\x1b[0m"),
+            None => print_data!("{line}"),
         }
     }
 }
@@ -409,17 +402,6 @@ mod tests {
     use traz_core::Event;
 
     #[test]
-    fn color_only_on_a_terminal_without_no_color_or_term_dumb() {
-        assert!(color_allowed(false, Some("xterm-256color"), true));
-        assert!(color_allowed(false, None, true));
-        // NO_COLOR, set to anything (even empty), turns colour off.
-        assert!(!color_allowed(true, Some("xterm-ghostty"), true));
-        assert!(!color_allowed(false, Some("dumb"), true));
-        // Piped or redirected output is never coloured.
-        assert!(!color_allowed(false, Some("xterm-256color"), false));
-    }
-
-    #[test]
     fn test_relative_time() {
         let now = Utc::now();
 
@@ -466,17 +448,17 @@ mod tests {
     }
 
     #[test]
-    fn test_type_icon() {
-        assert_eq!(type_icon("bug_fix"), "🐛");
-        assert_eq!(type_icon("feature"), "✨");
-        assert_eq!(type_icon("refactor"), "♻️ ");
-        assert_eq!(type_icon("decision"), "📌");
-        assert_eq!(type_icon("commit"), "📝");
-        assert_eq!(type_icon("debug"), "🔍");
-        assert_eq!(type_icon("test"), "🧪");
-        assert_eq!(type_icon("deploy"), "🚀");
-        assert_eq!(type_icon("revert"), "⏪");
-        assert_eq!(type_icon("unknown_type"), "•");
+    fn a_type_is_one_short_word() {
+        for (event_type, word) in [
+            ("bug_fix", "fix"),
+            ("feature", "feat"),
+            ("decision", "decision"),
+            ("commit", "commit"),
+            ("build_failure", "build fail"),
+            ("my\nown", "my own"),
+        ] {
+            assert_eq!(type_word(event_type), word);
+        }
     }
 
     #[test]
@@ -502,7 +484,6 @@ mod tests {
         .with_diff("--- a/file_a.txt\n+++ b/file_a.txt\n+added".to_string());
 
         // Run printers to ensure they don't panic on empty or populated options
-        print_event(&event);
         print_events(std::slice::from_ref(&event));
         print_events_json(std::slice::from_ref(&event));
         print_event_detail(&event, None, &[]);

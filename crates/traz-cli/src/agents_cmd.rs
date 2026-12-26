@@ -161,7 +161,7 @@ async fn print_list(config: &TrazConfig, all: bool, json: bool) -> Result<()> {
     let known = agents.len();
     agents.retain(|agent| all || agent.is_open() || now - agent.last_change() < LISTED);
     if json {
-        println!("{}", serde_json::to_string_pretty(&agents)?);
+        print_data!("{}", serde_json::to_string_pretty(&agents)?);
         return Ok(());
     }
     if agents.is_empty() {
