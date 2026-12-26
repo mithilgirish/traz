@@ -1141,7 +1141,7 @@ async fn run_interactive() -> Result<()> {
     safety_cmd::save_meanwhile(&db);
     if matches!(db.count_events().await, Ok(0)) {
         print_info(
-            "Nothing is recorded here yet. `log <text>` records something, and `doctor` says \
+            "Nothing is recorded here yet. `log \"<text>\"` records something, and `doctor` says \
              whether traz sees your commits and AI tools.",
         );
         println!();
