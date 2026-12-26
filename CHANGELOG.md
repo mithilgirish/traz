@@ -82,7 +82,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `traz tui` had wrong colours in terminals without 24-bit colours, such as macOS Terminal before macOS 26 and GNU screen. It now uses the nearest of their 256 colours there (#65).
 - `traz tui` showed boxes in its header and status bar without a Nerd Font. It needs no special font any more (#65).
 - `NO_COLOR` and `TERM=dumb` had no effect on the banner, the interactive mode and the start of `traz tui`. Errors were coloured in a file if only the normal output went to a terminal. `NO_COLOR` set to nothing no longer counts, as [no-color.org](https://no-color.org) says (#65).
-- The commands turn on colours in the old console of Windows. They relied on another program having done that (#65).
+- In a console of Windows where escape codes are off, the commands printed them as text, such as `←[1m`. They now turn them on (#65).
 - `traz recent | head -1` ended with an error, because `head` closes the pipe early (#65).
 - `traz init` in a folder of a repository made a memory there that the git hooks never used, so commits went elsewhere. It now sets up the whole repository, and says so (#43).
 - `traz init` typed in interactive mode did not make a memory for the project. It connected the tools and used the shared one (#43).
