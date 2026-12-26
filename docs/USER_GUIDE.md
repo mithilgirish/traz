@@ -367,7 +367,7 @@ From v0.1.2, traz looks at the terminal it runs in and uses what that can show. 
 **Links:** the ID of a commit opens its page on GitHub, GitLab, Bitbucket, Codeberg or SourceHut, and the name of a file opens the file. In most terminals, you hold `Ctrl` (`Cmd` on macOS) and click. They work in Ghostty, iTerm2, WezTerm, kitty, Alacritty, Windows Terminal, VS Code, GNOME Terminal and some others. Everything else shows plain text. The page of a commit is only there after you push it.
 
 - traz makes each link itself, from the remote of your repository or from a file in the project. An address in a commit message or a note never becomes a link, and a password in the remote is left out.
-- Files that a click would start, such as programs and, on Windows, scripts, are not links. Neither are files outside of the project, on a network drive or behind a symbolic link.
+- Files that a click would start, such as programs and, on Windows, scripts, are not links. Neither are files outside of the project, behind a symbolic link, or in a project that is opened from a server (`\\server\folder`).
 - File names are not links over SSH, in WSL and in dev containers, because the terminal is not where the files are, nor in Warp, which does not open them yet.
 - In tmux, links need `set -ga terminal-features "*:hyperlinks"` in its settings, and `FORCE_HYPERLINK=1`.
 - `traz tui` has no links.

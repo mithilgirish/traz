@@ -219,28 +219,59 @@ fn is_local(folder: &Path) -> bool {
 
 /// Files that a click would not show but start: a commit of somebody else can bring one.
 fn starts_something(path: &Path, metadata: &Metadata) -> bool {
-    const ALWAYS: [&str; 12] = [
-        "app", "appimage", "command", "desktop", "dmg", "jar", "pkg", "run", "scpt", "terminal",
-        "tool", "workflow",
+    const ALWAYS: &[&str] = &[
+        "app",
+        "appimage",
+        "command",
+        "desktop",
+        "dmg",
+        "fileloc",
+        "inetloc",
+        "jar",
+        "mobileconfig",
+        "mpkg",
+        "pkg",
+        "prefpane",
+        "run",
+        "scpt",
+        "terminal",
+        "tool",
+        "webloc",
+        "workflow",
     ];
-    /// Windows gives most scripts to what runs them.
-    const ON_WINDOWS: [&str; 36] = [
+    /// Windows gives most scripts to what runs them, and installs or mounts the others. Some
+    /// only name another place, which can be a server.
+    const ON_WINDOWS: &[&str] = &[
+        "ahk",
+        "appinstaller",
+        "application",
         "appref-ms",
+        "appx",
+        "appxbundle",
+        "au3",
         "bat",
         "chm",
         "cmd",
         "com",
         "cpl",
+        "diagcab",
         "exe",
         "gadget",
         "hta",
+        "img",
         "inf",
+        "iso",
         "js",
         "jse",
+        "library-ms",
         "lnk",
+        "lua",
         "msc",
         "msi",
+        "msix",
+        "msixbundle",
         "msp",
+        "msu",
         "pif",
         "pl",
         "ps1",
@@ -250,16 +281,27 @@ fn starts_something(path: &Path, metadata: &Metadata) -> bool {
         "pyz",
         "rb",
         "reg",
+        "scf",
         "scr",
+        "sct",
+        "search-ms",
+        "searchconnector-ms",
         "settingcontent-ms",
         "sh",
+        "theme",
+        "themepack",
         "url",
         "vb",
         "vbe",
         "vbs",
+        "vhd",
+        "vhdx",
+        "website",
         "ws",
+        "wsc",
         "wsf",
         "wsh",
+        "xbap",
         "xll",
     ];
     #[cfg(unix)]
@@ -519,7 +561,8 @@ mod tests {
 
         std::fs::write(dir.path().join("Run.BAT"), "text").unwrap();
         std::fs::write(dir.path().join("setup.py"), "text").unwrap();
-        for name in ["Run.BAT", "setup.py"] {
+        std::fs::write(dir.path().join("docs.library-ms"), "text").unwrap();
+        for name in ["Run.BAT", "setup.py", "docs.library-ms"] {
             assert_eq!(is_link(name), !cfg!(windows), "{name}");
         }
     }
