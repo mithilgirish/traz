@@ -49,6 +49,8 @@ In your project folder:
 traz init
 ```
 
+From v0.1.2, you can also just type `traz` in a new project. It says what it would set up, asks once, and then does the same.
+
 This one command:
 
 1. Creates a `.traz/` folder for the project's timeline and adds it to `.gitignore`.
@@ -62,6 +64,8 @@ This one command:
 
     Restart Claude Code, Codex, OpenCode so they load traz. Check everything any time with traz doctor.
 ```
+
+From v0.1.2, `traz init` ends with what to do next. In a project that has commits already, that includes the command to add the last ones, so your AI tools know what happened before traz.
 
 Running `traz init` again is safe: it repairs what's missing and changes nothing else. To connect one tool later, run `traz setup <tool>` (`claude`, `codex`, `agy`, `cursor` or `opencode`; from v0.1.2 also `grok`, the new name of Cursor, `copilot`, `kiro` or `warp`; or `gemini` for Gemini CLI on a paid plan).
 
@@ -90,6 +94,12 @@ traz recap                                   # what happened in the last 24 hour
 Then start a new session in your AI tool and ask what you were working on. It reads the answer from `traz_recent`, or from v0.1.2 from `traz_boot`. `traz boot` shows you the same.
 
 From v0.1.2, `traz agents` shows what your AI tools are doing right now. Codex runs the hooks for that only after you trust them: type `/hooks` in it.
+
+---
+
+## Tab completion
+
+From v0.1.2, the Tab key can complete traz's commands and options. `traz completions` shows the line that your shell needs. More about it is in the [user guide](./USER_GUIDE.md#tab-completion).
 
 ---
 

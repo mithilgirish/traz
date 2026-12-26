@@ -232,6 +232,17 @@ pub fn commits_in_range_in(dir: Option<&Path>, range: &str) -> Result<Vec<String
     Ok(commits)
 }
 
+/// How many commits the branch checked out at `dir` has, up to `limit`. Those of a
+/// branch that was merged into it count as one.
+pub fn newest_commits(dir: &Path, limit: usize) -> usize {
+    let max = format!("--max-count={limit}");
+    let count = ["rev-list", "--first-parent", "--count", &max, "HEAD"];
+    git_in(Some(dir), &count)
+        .ok()
+        .and_then(|count| count.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// The root of the git repository containing the current directory.
 pub fn repo_root_of_cwd() -> Option<std::path::PathBuf> {
     git_in(None, &["rev-parse", "--show-toplevel"])
@@ -1667,6 +1678,10 @@ mod tests {
         let mut want = vec![t1.clone(), t2.clone(), m1];
         want.sort();
         assert_eq!(got, want, "the merge commit itself is left out");
+        // The base, the commit on main and the merge.
+        assert_eq!(newest_commits(&dir.0, 10), 3);
+        assert_eq!(newest_commits(&dir.0, 2), 2);
+        assert_eq!(newest_commits(&repo().0, 10), 0);
         let ordered = commits_in_range_in(Some(&dir.0), &format!("{base}..topic")).unwrap();
         assert_eq!(ordered, vec![t1, t2]);
         // A merge commit captured on its own shows its first-parent diff.

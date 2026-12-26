@@ -318,7 +318,8 @@ impl Env {
     }
 }
 
-pub(crate) fn home_dir() -> Option<PathBuf> {
+/// The home folder of the user.
+pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())

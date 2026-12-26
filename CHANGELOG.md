@@ -34,6 +34,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - At the end, it lists everything there is to do, with the command for it. If traz does not work, the exit code is 1.
 - Errors about the memory say what to do: which programs have it open if it is locked, how to bring back a damaged one, and what to check if traz may not change the file or the disk is full. AI agents get this over MCP, too (#42).
 - `traz init --with-embeddings` says how many older events need `traz backfill-embeddings` (#42).
+- **Tab completion**: with one line in the file that your shell reads, the Tab key completes traz's commands, options and, except in PowerShell, known values such as the names of tools. `traz completions` shows the line for zsh, bash, fish and PowerShell (#43).
+- `traz init --here` gives a part of a repository a memory of its own (#43).
 - MCP: `traz_rollback`, `traz_rollup` and `traz_compress` accept `dry_run: true`, which lists the events they would delete and deletes nothing. Deleting more than 20 events needs `confirm: true`; without it the call is refused and says what it would delete. `confirm_above` in `config.toml` changes the limit (#38).
 - MCP: `traz_search` accepts `limit`, `format` (`markdown`, `dense` or `toon`) and `max_tokens` (#12).
 - MCP: `traz_add` accepts `tags`, `session_id` and `supersedes`, the ID of an earlier event that the new one replaces. `traz_show` and `traz show` name the other event for both, and an export keeps it. `traz add --supersedes` and `POST /events` can do it, too (#11).
@@ -62,6 +64,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `traz delete`, `undo`, `rewind`, `rollback`, `rollup` and `compress` list the events they will delete and ask first. `--yes` skips the question. **Scripts, and AI agents that run these commands, must now pass `--yes`**: without a terminal and without `--yes`, nothing is deleted and the command fails (#38).
 - `traz init --no-hooks` is remembered in `config.toml` (`git_hooks = false`), and `traz doctor` no longer calls these hooks missing (#81).
 - `traz cuby play` opens Cuby's room instead of the pet game, whose hunger and happiness had nothing to do with your project. `traz cuby feed` saves a `note`; it used to save a `decision`. `traz cuby ask` understands a question in your own words; it used to find nothing unless an event had every word of it (#82).
+- **The first start**: `traz` in a new project says what it would set up and asks once. It then does all that `traz init` does. There used to be a menu, and its choices left the git hooks out, so commits were not recorded. Outside of a project, it says where to start (#43).
+- `traz init` ends with what to do next: which tools to restart, or how to connect them if nobody can answer a question. In a new memory, it also shows the command that adds your last commits (#43).
 - `traz_compress` and `traz_delete` refuse arguments they do not know, as `traz_rollback` and `traz_rollup` already did, so a misspelled `dryRun` cannot delete anything (#38).
 - `traz setup shell` shows the line for your shell with which `traz agents` sees agents without hooks. It used to name a script that was not part of traz (#85).
 - With the search by meaning on, saving an event no longer waits for its model, which each git commit, hook and `traz add` had to load first. On a test computer, a commit took 22 ms instead of 182 ms on Linux, and 160 ms instead of 436 ms on Windows. The event is found by its words at once. The MCP server or `traz serve` makes its vector while it runs, and a search makes those of the 16 newest events before it looks, so it finds them by meaning, too (#22).
@@ -70,6 +74,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The model uses half of the processor's threads instead of all, so the computer stays usable during a large import (#22).
 
 ### Fixed
+- `traz init` in a folder of a repository made a memory there that the git hooks never used, so commits went elsewhere. It now sets up the whole repository, and says so (#43).
+- `traz init` typed in interactive mode did not make a memory for the project. It connected the tools and used the shared one (#43).
+- `traz init` said that commits are recorded, also for a folder of a repository whose commits go to another memory. It now says to which one (#43).
+- Without a terminal, `traz init --no-hooks` suggested a command that installs the git hooks (#43).
+- Interactive mode understands `traz init` as well as `init`, since that is how traz names its commands (#43).
+- `traz` without a terminal, as scripts and AI agents run it, failed with an error in a new project. It now says how to set it up without a question (#43).
+- Ctrl+D at a question of `traz init` counted as a yes (#43).
 - Agents were told that `traz_recent` returns the latest checkpoint, but it returns the latest events: a checkpoint with ten newer ones was never shown. They are now told to call `traz_boot`, which finds it (#14).
 - `traz doctor` ended with an error before it said anything if the memory could not be opened, which is when you need it most (#42).
 - With the environment variable `HF_HOME` set, the model for the search by meaning was downloaded to that folder and used, but `traz doctor` and `traz setup model` said that it was missing (#42).

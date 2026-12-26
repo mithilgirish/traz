@@ -48,6 +48,8 @@ traz capture --commit a1b2c3d        # one commit
 
 `traz init` creates `.traz/traz.db` in your project. traz uses the nearest `.traz/traz.db` in the current folder or any parent folder, so each project keeps its own timeline.
 
+From v0.1.2, `traz init` in a folder of a git repository sets up the whole repository, because the git hooks use its memory. To give a part of a repository a memory of its own, run `traz init --here` in that part. The commits still go to the memory of the repository, or to the shared one below if the repository has none: `traz init --here` tells you which.
+
 Outside a project, traz uses a shared database in your system's data folder:
 
 | System | Path |
@@ -328,11 +330,27 @@ The shared memory for work outside of projects has no safety copies, and neither
 | `traz doctor` | Checks the database, embedding model, git hooks, Claude Code recording and backups, and says what to fix. From v0.1.2 it also looks for stored secrets, and says which AI tools start traz and which tell it what they do. See [Troubleshooting](#troubleshooting) |
 | `traz setup <tool>` | Connects one tool: `claude`, `codex`, `agy`, `cursor` or `opencode`, and from v0.1.2 `grok` (the new name of Cursor), `copilot`, `kiro` or `warp` (and `gemini` for Gemini CLI on a paid plan) |
 | `traz setup shell` | From v0.1.2: shows the line with which your shell tells traz about [agents without hooks](#agents-without-hooks) |
+| `traz completions <shell>` | From v0.1.2: lets the Tab key [complete traz's commands](#tab-completion) |
 | `traz hook` | Run by the hooks of Claude Code, and from v0.1.2 of other coding agents; you don't run it yourself |
 | `traz mcp` | The MCP server your AI tools start |
 | `traz serve` | A local REST API on port 4000, with a token (see [The REST API](#the-rest-api)) |
 | `traz tui` | The terminal UI |
 | `traz cuby play` | From v0.1.2: opens [Cuby's room](#cubys-room), which shows what your project did |
+
+### Tab completion
+
+From v0.1.2, the Tab key can complete traz's commands and options: `traz se` becomes `traz search`, and `traz recent --` shows what else you can add. Put the line of your shell at the end of its file, and open a new terminal:
+
+| Shell | Its file | The line |
+|---|---|---|
+| zsh | `~/.zshrc` | `eval "$(traz completions zsh)"` |
+| bash | `~/.bashrc` | `eval "$(traz completions bash)"` |
+| fish | `~/.config/fish/config.fish` | `traz completions fish \| source` |
+| PowerShell | `$PROFILE` | `traz completions powershell \| Out-String \| Invoke-Expression` |
+
+`traz completions` shows the same table. In zsh, bash and fish, the Tab key also knows some values, such as the names of tools after `traz setup`. Delete the line to undo it.
+
+If PowerShell says that running scripts is disabled, it does not read `$PROFILE`. `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` allows your own scripts.
 
 ---
 

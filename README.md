@@ -142,6 +142,13 @@ Running `traz init` performs the following automated steps:
 1. Creates the `.traz/` local directory.
 2. Initializes the SQLite schema (`traz.db`) and FTS5 full-text index.
 3. Automatically appends `.traz/` to your `.gitignore` to prevent committing the database to remote version control.
+4. Installs the git hooks and connects your AI tools, as described in [Agent Integration](#agent-integration-mcp).
+
+From v0.1.2, you can also just type `traz` in a new project: it says what it would set up, and asks once.
+
+### Tab completion
+
+From v0.1.2, the Tab key can complete traz's commands and options: `traz se` becomes `traz search`. `traz completions` shows the line to add for zsh, bash, fish and PowerShell. See the [User Guide](./docs/USER_GUIDE.md#tab-completion).
 
 ## Command Line Interface Reference
 
@@ -338,6 +345,7 @@ Every step is safe to repeat: run `traz init` again to repair anything, for exam
 traz init --yes                 # no question (for scripts)
 traz init --tools claude,codex  # only these tools
 traz init --no-tools            # only the project and git hooks
+traz init --here                # a memory for one folder of a repository (from v0.1.2)
 traz setup codex                # set up (or repair) one tool
 ```
 

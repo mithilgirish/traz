@@ -2,11 +2,13 @@ mod agents_cmd;
 mod backup_cmd;
 mod banner;
 mod cli;
+mod completions_cmd;
 mod confirm;
 mod cuby;
 mod delete_cmd;
 mod display;
 mod doctor_cmd;
+mod init_cmd;
 mod note_cmd;
 mod prompt_cmd;
 mod safety_cmd;
@@ -21,6 +23,7 @@ use display::{
     print_context, print_diff, print_empty, print_event_detail, print_events, print_events_json,
     print_header, print_info, print_success, print_warning,
 };
+use init_cmd::{First, Init, Tools};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use traz_core::{Event, TrazConfig};
@@ -69,27 +72,10 @@ async fn run() -> Result<()> {
         None => None,
     };
 
-    let mut config = TrazConfig::resolve();
-
-    // Handle project-local initialization before opening the database
-    if let Some(Commands::Init { .. }) = &command {
-        let local_dir = std::path::Path::new(".traz");
-        if !local_dir.exists() {
-            std::fs::create_dir_all(local_dir)?;
-            let gitignore_path = std::path::Path::new(".gitignore");
-            let contents = std::fs::read_to_string(gitignore_path).unwrap_or_default();
-            if !contents.contains(".traz/") {
-                let to_append = if !contents.ends_with('\n') && !contents.is_empty() {
-                    "\n.traz/\n"
-                } else {
-                    ".traz/\n"
-                };
-                let _ = safe_write(gitignore_path, to_append, true);
-            }
-            // Re-resolve so we pick up the new local directory
-            config = TrazConfig::resolve();
-        }
+    if let Some(command) = &command {
+        go_to_project(command)?;
     }
+    let config = TrazConfig::resolve();
 
     match command {
         Some(command) => {
@@ -159,177 +145,19 @@ async fn run_command(
             no_tools,
             yes,
             with_embeddings,
+            here: _,
         } => {
-            #[allow(non_snake_case, unused_variables)]
-            let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
-
-            if db_existed {
-                let count = db.count_events().await?;
-                println!(
-                    "  {GREEN}✓{RESET} {BOLD}Traz already initialized{RESET} (DB: {}, {} events)",
-                    config.db_path.display(),
-                    count
-                );
-            } else {
-                println!("  {GREEN}✓{RESET} {BOLD}Traz initialized{RESET}");
-                println!("    {DIM}DB:{RESET}   {}", config.db_path.display());
-            }
-            if let Some(dir) = db.safety_dir() {
-                println!("    {DIM}Copy:{RESET} {} (every day)", dir.display());
-            }
-            let confirmation = if yes {
-                Confirmation::Given
-            } else if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                Confirmation::Ask(&confirm_prompt)
-            } else {
-                Confirmation::Unavailable
+            let init = Init {
+                git_hooks: !no_hooks,
+                tools: match tools {
+                    _ if no_tools => Tools::None,
+                    Some(list) => Tools::Named(list),
+                    None => Tools::Found,
+                },
+                yes,
+                with_embeddings,
             };
-            safety_cmd::offer_lost_memory(&db, confirmation).await;
-            if db_existed && let Some(hint) = scrub_cmd::hint(&db).await {
-                print_warning(&hint);
-            }
-
-            if with_embeddings {
-                println!("  Downloading embedding model (all-MiniLM-L6-v2, ~90MB)...");
-                let spinner_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-                let spinner_running_clone = spinner_running.clone();
-                let spinner_handle = std::thread::spawn(move || {
-                    while spinner_running_clone.load(std::sync::atomic::Ordering::Relaxed) {
-                        print!(".");
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                    }
-                });
-
-                match traz_embeddings::get_embedder() {
-                    Ok(_) => {
-                        spinner_running.store(false, std::sync::atomic::Ordering::Relaxed);
-                        let _ = spinner_handle.join();
-                        println!();
-
-                        if let Err(e) = config.clone().set_embeddings_enabled(true) {
-                            eprintln!("Error saving configuration: {e:#}");
-                            std::process::exit(1);
-                        }
-
-                        println!(
-                            "  {GREEN}✓{RESET} {BOLD}Semantic search enabled{RESET}. Re-run `traz search` to use it."
-                        );
-                        println!(
-                            "  {YELLOW}[EXPERIMENTAL]{RESET} Semantic search is experimental in v0.1.\n\
-                            \x20\x20First search may be slow (model load ~2s). Report issues at github.com/mithilgirish/traz"
-                        );
-                        let missing = db.count_events_without_vector().await.unwrap_or(0);
-                        if missing > 0 {
-                            let missing = safety_cmd::count(missing, "older event");
-                            print_warning(&doctor_cmd::hint_to_backfill(&missing));
-                        }
-                    }
-                    Err(e) => {
-                        spinner_running.store(false, std::sync::atomic::Ordering::Relaxed);
-                        let _ = spinner_handle.join();
-                        println!();
-
-                        let _ = config.clone().set_embeddings_enabled(false);
-
-                        eprintln!(
-                            "Error: the embedding model could not be downloaded or started: {e:#}\n\
-                             Check your internet connection, and run `traz init --with-embeddings` again."
-                        );
-                        std::process::exit(1);
-                    }
-                }
-            }
-
-            if let Err(e) = config.clone().set_git_hooks(!no_hooks) {
-                print_warning(&format!("Could not save the choice about git hooks: {e:#}"));
-            }
-            if !no_hooks {
-                let bin = std::env::current_exe().unwrap_or_else(|_| "traz".into());
-                match traz_integrations::git::install_hooks(std::path::Path::new("."), &bin) {
-                    Ok(paths) => {
-                        let dir = paths
-                            .first()
-                            .and_then(|p| p.parent())
-                            .map(|d| d.display().to_string())
-                            .unwrap_or_default();
-                        print_success(&format!(
-                            "Git hooks installed in {dir}: commits, merges and pulls \
-                             (including PRs merged on GitHub), branch switches and pushes \
-                             are recorded."
-                        ));
-                    }
-                    Err(_) if traz_integrations::git::get_current_branch_normalized().is_none() => {
-                        println!(
-                            "    {DIM}Not a git repository, so no git hooks were installed.{RESET}"
-                        );
-                    }
-                    Err(e) => print_warning(&format!("Could not install git hooks: {e}")),
-                }
-            }
-
-            if !no_tools {
-                let project = traz_integrations::git::repo_root_of_cwd()
-                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                let env = traz_integrations::setup::Env::new(project)?;
-                let chosen = match tools.as_deref() {
-                    Some(list) if list.split(',').all(|t| t.trim().is_empty()) => {
-                        anyhow::bail!(
-                            "`--tools` needs at least one tool: {}",
-                            traz_integrations::setup::Tool::ALL
-                                .iter()
-                                .map(|t| t.command_name())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    }
-                    Some(list) => list
-                        .split(',')
-                        .filter(|t| !t.trim().is_empty())
-                        .map(|t| {
-                            traz_integrations::setup::Tool::from_id(t).with_context(|| {
-                                format!(
-                                    "Unknown tool `{}`. traz sets up: {}",
-                                    t.trim(),
-                                    traz_integrations::setup::Tool::ALL
-                                        .iter()
-                                        .map(|t| t.command_name())
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                )
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                    None => env.detected(),
-                };
-                let names = chosen
-                    .iter()
-                    .map(|t| t.full_name())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if chosen.is_empty() {
-                    println!(
-                        "\n    {DIM}No AI coding tools found. Install one, then run `traz init` again,\n    \
-                         or name it: `traz init --tools claude`.{RESET}"
-                    );
-                } else if yes
-                    || (std::io::IsTerminal::is_terminal(&std::io::stdin())
-                        && confirm_prompt(&format!("\n  Connect traz to {names}?")))
-                {
-                    setup_tools(&env, &chosen);
-                } else if !yes && !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                    println!(
-                        "\n    {DIM}Found {names}. Run `traz init --yes{}` to connect traz to {}.{RESET}",
-                        tools
-                            .as_deref()
-                            .map(|t| format!(" --tools {t}"))
-                            .unwrap_or_default(),
-                        if chosen.len() == 1 { "it" } else { "them" }
-                    );
-                }
-                prompt_cmd::offer(&db, &env.project, Confirmation::from_yes(yes))?;
-            }
-            println!();
+            init_cmd::run(&db, config, db_existed, init).await?;
         }
 
         // ── Read commands ───────────────────────────────────────────
@@ -754,7 +582,7 @@ async fn run_command(
         // Only the page is left of these: see `agents_cmd::run_without_memory`.
         Commands::Agents { .. } => traz_tui::run_agents(config.db_path.clone()).await?,
 
-        Commands::Doctor | Commands::ShellHook { .. } => {}
+        Commands::Doctor | Commands::ShellHook { .. } | Commands::Completions { .. } => {}
 
         Commands::Show {
             id: Shown::Note(id),
@@ -1098,7 +926,14 @@ async fn run_command(
                 let project = traz_integrations::git::repo_root_of_cwd()
                     .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                 let env = traz_integrations::setup::Env::new(project)?;
-                setup_tools(&env, &[known]);
+                let next = init_cmd::set_up(&env, &[known]).next_steps();
+                if !next.is_empty() {
+                    println!();
+                    print_info(&format!(
+                        "{} Check everything any time with `traz doctor`.",
+                        next.join(" ")
+                    ));
+                }
             } else if tool_lower == "model" || tool_lower == "onnx" || tool_lower == "embeddings" {
                 #[allow(non_snake_case, unused_variables)]
                 let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
@@ -1207,6 +1042,20 @@ fn with_advice(error: anyhow::Error, config: &TrazConfig) -> anyhow::Error {
     }
 }
 
+/// For `traz init`: go to the project that it sets up. Its memory is the one to open.
+fn go_to_project(command: &Commands) -> Result<()> {
+    if let Commands::Init { here, .. } = command
+        && let Some(project) = init_cmd::enter_project(*here)?
+    {
+        print_info(&format!(
+            "This folder is part of a project, so traz sets up all of it: {}. To give the \
+             folder a memory of its own instead: `traz init --here`",
+            project.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Run a command that was typed in interactive mode.
 async fn run_typed(command: Commands) -> Result<()> {
     if let Commands::Doctor = command {
@@ -1216,77 +1065,86 @@ async fn run_typed(command: Commands) -> Result<()> {
     let Some(command) = agents_cmd::run_without_memory(command).await? else {
         return Ok(());
     };
+    // `init` works in the folder of the project. What is typed next starts here again.
+    let folder = std::env::current_dir();
+    let done = run_in_project(command).await;
+    if let Ok(folder) = folder {
+        std::env::set_current_dir(folder)?;
+    }
+    done
+}
+
+async fn run_in_project(command: Commands) -> Result<()> {
+    go_to_project(&command)?;
     // Read anew each time: `prompts on` changes the settings, and so can another
     // traz meanwhile.
     let config = TrazConfig::resolve();
+    let db_existed = config.db_path.exists();
     let db = open_memory(&config).await?;
-    run_command(command, &config, db, true)
+    run_command(command, &config, db, db_existed)
         .await
         .map_err(|e| with_advice(e, &config))
 }
 
-async fn run_interactive() -> Result<()> {
+/// Set up the project of this folder with `tools`, as the user has agreed to.
+async fn set_up_project(tools: Vec<traz_integrations::setup::Tool>) -> Result<()> {
+    init_cmd::enter_project(false)?;
     let config = TrazConfig::resolve();
+    let db_existed = config.db_path.exists();
     let db = open_memory(&config).await?;
-    safety_cmd::warn_about_loss(None, &config);
-    safety_cmd::save_meanwhile(&db);
+    let init = Init {
+        git_hooks: true,
+        tools: Tools::Agreed(tools),
+        yes: false,
+        with_embeddings: false,
+    };
+    init_cmd::run(&db, &config, db_existed, init)
+        .await
+        .map_err(|e| with_advice(e, &config))?;
+    safety_cmd::save(&db).await;
+    Ok(())
+}
 
-    let is_first_run = db.count_events().await.unwrap_or(0) == 0;
+/// Whether traz should say what it can do here: in a project without a memory, and
+/// outside of projects as long as the memory for all other folders is empty.
+async fn is_first_start(config: &TrazConfig) -> Result<bool> {
+    let folder = std::env::current_dir().unwrap_or_default();
+    if config.project_of(&folder).is_some() {
+        return Ok(false);
+    }
+    if init_cmd::current_project().is_some() {
+        return Ok(true);
+    }
+    // Opening it would create it.
+    Ok(!config.db_path.exists() || open_memory(config).await?.is_empty().await?)
+}
 
-    if is_first_run {
+async fn run_interactive() -> Result<()> {
+    let mut config = TrazConfig::resolve();
+    if is_first_start(&config).await? {
         banner::print_banner();
-        println!("  Welcome to traz! The shared memory layer for AI coding tools.\n");
-        use dialoguer::{Input, Select, theme::ColorfulTheme};
-        let selections = &[
-            "🔌 Setup an AI tool (Claude Code, Codex, etc)",
-            "📝 Log my first manual event",
-            "📖 Skip to interactive REPL",
-            "🚪 Exit",
-        ];
-        let selection = Select::with_theme(&ColorfulTheme::default())
-            .with_prompt("It looks like this is your first time here. What would you like to do?")
-            .default(0)
-            .items(&selections[..])
-            .interact()?;
-
-        println!();
-        match selection {
-            0 => {
-                let tool: String = Input::with_theme(&ColorfulTheme::default())
-                    .with_prompt(
-                        "Which tool? (claude, codex, grok, agy, opencode, copilot, kiro, warp)",
-                    )
-                    .interact_text()?;
-                run_typed(Commands::Setup {
-                    tool: tool.to_lowercase(),
-                })
-                .await?;
-            }
-            1 => {
-                let message: String = Input::with_theme(&ColorfulTheme::default())
-                    .with_prompt("What are you working on right now?")
-                    .interact_text()?;
-                run_typed(Commands::Log {
-                    message,
-                    summary: None,
-                    files: None,
-                    event_type: "decision".to_string(),
-                    tool: "cli".to_string(),
-                    diff: false,
-                })
-                .await?;
-            }
-            3 => {
-                banner::print_farewell();
-                return Ok(());
-            }
-            _ => {}
+        safety_cmd::warn_about_loss(None, &config);
+        match init_cmd::first_start()? {
+            First::SetUp(tools) => return set_up_project(tools).await,
+            First::End => return Ok(()),
+            First::GoOn => {}
         }
     } else {
+        safety_cmd::warn_about_loss(None, &config);
         println!();
         println!("  \x1b[38;5;240m─────────────────────────────────────────────────────\x1b[0m");
         println!();
-        banner::print_interactive_welcome();
+    }
+    banner::print_interactive_welcome();
+
+    let mut db = open_memory(&config).await?;
+    safety_cmd::save_meanwhile(&db);
+    if matches!(db.count_events().await, Ok(0)) {
+        print_info(
+            "Nothing is recorded here yet. `log \"<text>\"` records something, and `doctor` says \
+             whether traz sees your commits and AI tools.",
+        );
+        println!();
     }
 
     // Set up Ctrl+C handler for graceful exit
@@ -1325,9 +1183,6 @@ async fn run_interactive() -> Result<()> {
             }
             "clear" | "cls" => {
                 print!("\x1b[2J\x1b[H");
-                if is_first_run {
-                    banner::print_banner();
-                }
                 continue;
             }
             "banner" => {
@@ -1345,9 +1200,11 @@ async fn run_interactive() -> Result<()> {
         }
 
         let tokens = shell_split(input);
-        let argv: Vec<&str> = std::iter::once("traz")
-            .chain(tokens.iter().map(|s| s.as_str()))
-            .collect();
+        let mut argv: Vec<&str> = tokens.iter().map(|s| s.as_str()).collect();
+        // The messages of traz name its commands with it, such as `traz init`.
+        if argv.first() != Some(&"traz") {
+            argv.insert(0, "traz");
+        }
 
         match Cli::try_parse_from(&argv) {
             Ok(parsed) => {
@@ -1366,6 +1223,15 @@ async fn run_interactive() -> Result<()> {
                         _ => {
                             if let Err(e) = run_typed(cmd).await {
                                 eprintln!("  \x1b[31m✗\x1b[0m Error: {e:#}");
+                            }
+                            // `init` gives the project a memory of its own.
+                            let found = TrazConfig::resolve();
+                            if found.db_path != config.db_path
+                                && let Ok(memory) = open_memory(&found).await
+                            {
+                                safety_cmd::save(&db).await;
+                                safety_cmd::save_meanwhile(&memory);
+                                (config, db) = (found, memory);
                             }
                         }
                     }
@@ -1499,84 +1365,6 @@ fn safe_write(path: &std::path::Path, content: &str, append: bool) -> std::io::R
     } else {
         std::fs::write(path, content)
     }
-}
-
-/// Set up each of `tools` and print one line per tool saying what was
-/// done, with any step it could not do and what to do instead.
-fn setup_tools(env: &traz_integrations::setup::Env, tools: &[traz_integrations::setup::Tool]) {
-    use traz_integrations::setup::Outcome;
-    #[allow(non_snake_case, unused_variables)]
-    let (RESET, BOLD, DIM, CYAN, GREEN, YELLOW, MAGENTA, BLUE) = display::get_colors();
-    println!();
-    let width = tools.iter().map(|t| t.name().len()).max().unwrap_or(0);
-    let mut restart = Vec::new();
-    for &tool in tools {
-        let steps = traz_integrations::setup::setup(env, tool);
-        let mark = if steps
-            .iter()
-            .any(|s| matches!(s.outcome, Outcome::Failed(_)))
-        {
-            format!("{MAGENTA}✗{RESET}")
-        } else if steps
-            .iter()
-            .any(|s| matches!(s.outcome, Outcome::Manual(_)) || s.hint.is_some())
-        {
-            format!("{YELLOW}!{RESET}")
-        } else {
-            format!("{GREEN}✓{RESET}")
-        };
-        let parts: Vec<String> = steps
-            .iter()
-            .map(|s| match s.outcome {
-                Outcome::Done => format!("{} added", s.what),
-                Outcome::Unchanged => format!("{} {DIM}up to date{RESET}", s.what),
-                Outcome::Manual(_) => format!("{} {YELLOW}needs you{RESET}", s.what),
-                Outcome::Failed(_) => format!("{} {MAGENTA}failed{RESET}", s.what),
-            })
-            .collect();
-        println!(
-            "  {mark} {BOLD}{:<width$}{RESET}  {}",
-            tool.name(),
-            parts.join(", ")
-        );
-        for step in &steps {
-            let how = match &step.outcome {
-                Outcome::Manual(how) | Outcome::Failed(how) => Some(how.as_str()),
-                _ => step.hint,
-            };
-            for line in how.unwrap_or_default().lines() {
-                println!("      {DIM}{line}{RESET}");
-            }
-        }
-        // One with a hint about the server has its own way to start traz.
-        let has_own_way = |s: &traz_integrations::setup::Step| {
-            s.hint.is_some() && s.what == traz_integrations::setup::SERVER_STEP
-        };
-        if steps.iter().any(|s| s.outcome == Outcome::Done) && !steps.iter().any(has_own_way) {
-            restart.push(tool.name());
-        }
-    }
-    if !restart.is_empty() {
-        println!(
-            "\n    Restart {} so {} traz. Check everything any time with {CYAN}traz doctor{RESET}.",
-            restart.join(", "),
-            if restart.len() == 1 {
-                "it loads"
-            } else {
-                "they load"
-            }
-        );
-    }
-}
-
-fn confirm_prompt(prompt_msg: &str) -> bool {
-    use std::io::Write;
-    print!("{} [Y/n] ", prompt_msg);
-    std::io::stdout().flush().ok();
-    let mut response = String::new();
-    std::io::stdin().read_line(&mut response).ok();
-    let trimmed = response.trim().to_lowercase();
-    trimmed.is_empty() || trimmed == "y" || trimmed == "yes"
 }
 
 pub async fn do_import(db: &traz_db::Db, input: &str) -> anyhow::Result<(usize, usize)> {

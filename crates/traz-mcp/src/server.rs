@@ -4,6 +4,7 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
 use traz_core::Event;
+use traz_core::event::EVENT_TYPES;
 use traz_core::note::parse_note_id;
 use traz_core::prompt::parse_prompt_id;
 use traz_db::Db;
@@ -38,11 +39,6 @@ const MAX_LINE_LEN: usize = 10 * 1024 * 1024;
 
 /// What `format` can be.
 pub(crate) const FORMATS: [&str; 3] = ["markdown", "dense", "toon"];
-
-/// The types that agents are told to give their events. Others are allowed.
-const EVENT_TYPES: [&str; 8] = [
-    "bug_fix", "refactor", "feature", "decision", "debug", "test", "deploy", "revert",
-];
 
 /// Run the MCP (Model Context Protocol) stdio server. `notice` is something
 /// that the agent should know from the start.

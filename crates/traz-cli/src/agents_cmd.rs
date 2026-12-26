@@ -15,6 +15,7 @@ use traz_integrations::shell::{self, Shell};
 use traz_integrations::{live, live_hooks, process};
 
 use crate::cli::{AgentsCommand, Commands};
+use crate::completions_cmd;
 use crate::display::{get_colors, print_empty, print_header, print_info, print_success, shorten};
 
 /// What `traz hook` is called with by a shell in place of an agent.
@@ -31,6 +32,7 @@ pub async fn run_without_memory(command: Commands) -> Result<Option<Commands>> {
             run_hook(&platform, &event).await;
         }
         Commands::ShellHook { shell } => print_shell_hook(shell),
+        Commands::Completions { shell } => completions_cmd::run(shell),
         Commands::Agents { command: None } if on_a_terminal() => {
             return Ok(Some(Commands::Agents { command: None }));
         }

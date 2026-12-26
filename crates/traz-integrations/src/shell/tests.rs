@@ -206,11 +206,10 @@ fn a_shell_reports_where_an_agent_starts() {
 fn every_shell_has_a_name_and_a_line() {
     for shell in Shell::ALL {
         assert_eq!(Shell::from_name(shell.name()), Some(shell));
-        assert!(
-            shell
-                .line()
-                .contains(&format!("traz shell-hook {}", shell.name()))
-        );
+        for command in ["shell-hook", "completions"] {
+            let line = shell.line(command);
+            assert!(line.contains(&format!("traz {command} {}", shell.name())));
+        }
         assert!(shell.file().starts_with(['~', '$']));
         let script = shell.script(Path::new("/opt/it's/traz"));
         assert!(!script.contains("__TRAZ__") && !script.contains("__AGENTS__"));
