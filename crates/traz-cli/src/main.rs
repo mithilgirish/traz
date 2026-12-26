@@ -1229,6 +1229,7 @@ async fn run_interactive() -> Result<()> {
                             if found.db_path != config.db_path
                                 && let Ok(memory) = open_memory(&found).await
                             {
+                                safety_cmd::save(&db).await;
                                 safety_cmd::save_meanwhile(&memory);
                                 (config, db) = (found, memory);
                             }
