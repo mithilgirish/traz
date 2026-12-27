@@ -50,6 +50,12 @@ const pages = {
     description:
       'How traz works inside: a local SQLite timeline with full-text and semantic search, git hooks that record commits, and an MCP server written in Rust.',
   },
+  'PERFORMANCE.md': {
+    name: 'Performance',
+    title: 'Performance: how fast traz searches 10,000 events | traz',
+    description:
+      'Measured on Linux, macOS and Windows: how long traz takes to start and to search 10,000 events, from the command line and over MCP, with median and p95.',
+  },
 }
 
 /** The clean address of a page, as in the sitemap. */

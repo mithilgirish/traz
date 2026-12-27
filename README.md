@@ -77,7 +77,7 @@ graph TD
     E --> G[Timeline Engine]
 ```
 
-For an in-depth review of the underlying schema, migration logic, and RRF mathematics, please refer to the [Architecture Documentation](./docs/ARCHITECTURE.md).
+For an in-depth review of the underlying schema, migration logic, and RRF mathematics, please refer to the [Architecture Documentation](./docs/ARCHITECTURE.md). How fast it is, and how that is measured, is in the [Performance report](./docs/PERFORMANCE.md).
 
 ## Installation Guide
 

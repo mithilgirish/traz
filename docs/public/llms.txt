@@ -49,4 +49,5 @@ traz_recent, traz_recap, traz_context, traz_search, traz_show, traz_diff, traz_s
 - [MCP integration](https://traz.mithilgirish.dev/MCP_INTEGRATION): the server, its tools, manual setup per client
 - [Agent integration](https://traz.mithilgirish.dev/AGENT_INTEGRATION): rules, checkpoints, subagents, fewer tokens
 - [Architecture](https://traz.mithilgirish.dev/ARCHITECTURE): how it works inside
+- [Performance](https://traz.mithilgirish.dev/PERFORMANCE): how long it takes to start and to search, measured on three systems
 - [Source code](https://github.com/mithilgirish/traz): MIT license

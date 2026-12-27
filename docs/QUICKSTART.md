@@ -119,3 +119,4 @@ Checks the database and its search index, the embedding model, git hooks, Claude
 - [User Guide](./USER_GUIDE.md): every command
 - [MCP Integration](./MCP_INTEGRATION.md): connecting each AI tool
 - [Architecture](./ARCHITECTURE.md): how it works
+- [Performance](./PERFORMANCE.md): how fast it is

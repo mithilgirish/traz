@@ -44,16 +44,25 @@ impl Project {
         self.dir.path().join("project")
     }
 
-    /// The database. `config.toml` is beside it.
+    /// The database.
     pub fn memory(&self) -> PathBuf {
         self.folder().join(".traz").join("traz.db")
     }
 
-    /// `traz mcp` in this project.
-    pub fn mcp(&self) -> Command {
+    /// Give the project these settings, as the text of its `config.toml`.
+    pub fn configure(&self, settings: &str) {
+        fs::write(self.memory().with_file_name("config.toml"), settings).unwrap();
+    }
+
+    /// `traz` in this project, with these arguments.
+    pub fn traz(&self, arguments: &[&str]) -> Command {
         let mut traz = self.command(env!("CARGO_BIN_EXE_traz"));
-        traz.arg("mcp");
+        traz.args(arguments);
         traz
+    }
+
+    pub fn mcp(&self) -> Command {
+        self.traz(&["mcp"])
     }
 
     /// `program` in this project, without the settings of whoever runs the tests.
