@@ -417,8 +417,11 @@ async fn look_at_recording(config: &TrazConfig, db: Option<&Db>, findings: &mut 
         let items = items.iter().filter(|(_, it)| *it == state);
         items.map(|(name, _)| *name).collect::<Vec<_>>().join(", ")
     }
+    let has_traz = |(_, state): &(&str, HookState)| {
+        !matches!(state, HookState::Missing | HookState::LeftAlone)
+    };
     let hooks = match git::installed_hooks(&root) {
-        Ok(hooks) if !config.git_hooks && hooks.iter().all(|(_, it)| *it != HookState::On) => {
+        Ok(hooks) if !config.git_hooks && !hooks.iter().any(has_traz) => {
             format!("{DIM}Not installed. Run `traz init` if you want them after all.{RESET}")
         }
         Ok(hooks) => match git::custom_hooks_path(&root) {
@@ -439,28 +442,33 @@ async fn look_at_recording(config: &TrazConfig, db: Option<&Db>, findings: &mut 
                 if !on.is_empty() {
                     parts.push(format!("{GREEN}✓ {on}{RESET}"));
                 }
-                let off = list(&hooks, HookState::Off);
-                if !off.is_empty() {
-                    findings.to_do.push(format!(
-                        "Git hooks are missing or out of date ({off}). `traz init` puts that right."
-                    ));
-                    parts.push(format!("{YELLOW}⚠ Missing or out of date: {off}{RESET}"));
+                for (state, what) in [
+                    (HookState::Missing, "missing"),
+                    (HookState::OutOfDate, "out of date"),
+                ] {
+                    let names = list(&hooks, state);
+                    if !names.is_empty() {
+                        findings.to_do.push(format!(
+                            "Git hooks are {what} ({names}). `traz init` puts that right."
+                        ));
+                        parts.push(format!("{YELLOW}⚠ {names}: {what}{RESET}"));
+                    }
                 }
                 for (state, why) in [
                     (
                         HookState::LeftAlone,
-                        "Not a shell script, so traz leaves it alone",
+                        "not a shell script, so traz leaves it alone",
                     ),
                     (
                         HookState::Skipped,
-                        "Can end (`exit`, `exec`) before it gets to traz",
+                        "can end (`exit`, `exec`) before it gets to traz",
                     ),
                 ] {
                     let names = list(&hooks, state);
                     if names.is_empty() {
                         continue;
                     }
-                    parts.push(format!("{YELLOW}⚠ {why}: {names}{RESET}"));
+                    parts.push(format!("{YELLOW}⚠ {names}: {why}{RESET}"));
                     if names.contains("post-commit") && !are_recorded() {
                         findings.to_do.push(
                             "Your commits are not recorded, because of your own post-commit hook: \
