@@ -1103,6 +1103,7 @@ pub fn custom_hooks_path(repo_path: &Path) -> Option<String> {
 }
 
 /// What [`install_hooks`] did.
+#[derive(Debug)]
 pub struct InstalledHooks {
     pub paths: Vec<std::path::PathBuf>,
     /// Why the other hooks are not installed.
