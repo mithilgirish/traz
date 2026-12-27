@@ -755,8 +755,14 @@ fn program(path: &str) -> &str {
     file.trim_end_matches('"').trim_end_matches(".exe")
 }
 
-/// Whether hook `text` is a script for a shell that understands traz's part.
-/// Without a `#!` line, git runs it with `sh`.
+/// The shells that understand traz's part.
+const SHELLS: [&str; 13] = [
+    "sh", "bash", "rbash", "dash", "ash", "ksh", "lksh", "mksh", "oksh", "pdksh", "rksh", "yash",
+    "zsh",
+];
+
+/// Whether hook `text` is a script for one of [`SHELLS`]. Without a `#!` line, git
+/// runs it with `sh`.
 fn is_for_a_shell(text: &str) -> bool {
     // The shell need not come first, as in `env -u NAME bash` and `busybox sh`,
     // and a path can have spaces.
@@ -764,11 +770,7 @@ fn is_for_a_shell(text: &str) -> bool {
         command.split_whitespace().any(|word| {
             // Without a version, as in `bash-5.2` and `ksh93`.
             let name = program(word).split('-').next().unwrap_or_default();
-            let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-            let others = [
-                "fish", "csh", "tcsh", "pwsh", "xonsh", "elvish", "tclsh", "wish",
-            ];
-            name.ends_with("sh") && !others.contains(&name)
+            SHELLS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
         })
     };
     // For `nix-shell`, a second line names the program.
@@ -839,15 +841,27 @@ fn commands(text: &str) -> Vec<(bool, Vec<String>)> {
     commands
 }
 
-/// Whether the commands in `text` seem to end the hook, also if nothing failed.
-fn ends_without_a_failure(text: &str) -> bool {
-    commands(text).iter().any(|(after_a_failure, words)| {
+/// Whether the first line of the hook `own` tells the shell to stop at an error.
+fn stops_at_an_error(own: &str) -> bool {
+    let first = own.lines().next().unwrap_or_default();
+    let mut options = first.split_whitespace().skip(1);
+    first.starts_with("#!") && options.any(|it| it.starts_with('-') && it.contains('e'))
+}
+
+/// Whether the commands `above` traz's part in hook `name` seem to skip it at times.
+/// In a `pre-push` that is right after a failure, because git does not push then.
+/// In the others, git is done whatever the hook says.
+fn can_skip_traz(above: &str, name: &str) -> bool {
+    let failures_count = name != "pre-push";
+    let commands = commands(above);
+    let ends = |(after_a_failure, words): &(bool, Vec<String>)| {
         // `NAME=value` can come before the command.
         let words = words.iter().map(String::as_str);
-        let mut words = words.skip_while(|word| word.contains('='));
+        let mut words = words.skip_while(|word| word.contains('=')).peekable();
         let command = words.next().unwrap_or_default();
-        let next = words.next().unwrap_or_default();
+        let next = words.peek().copied().unwrap_or_default();
         match command {
+            "exit" if failures_count => true,
             "exit" if matches!(next, "" | "$?") => !after_a_failure,
             "exit" => !next.parse::<i64>().is_ok_and(|status| status % 256 != 0),
             // `exec 2>&1` only says where the output goes.
@@ -855,39 +869,43 @@ fn ends_without_a_failure(text: &str) -> bool {
                 let next = next.trim_start_matches(|c: char| c.is_ascii_digit());
                 !next.is_empty() && !next.starts_with(['<', '>'])
             }
+            "set" if failures_count => {
+                words.any(|it| it == "errexit" || (it.starts_with('-') && it.contains('e')))
+            }
             _ => false,
         }
-    })
+    };
+    commands.iter().any(ends)
+        || (failures_count && stops_at_an_error(above) && !commands.is_empty())
 }
 
 /// Whether anything in the hook `own` hints that it can end before its last line, also
 /// in a file that it reads. It is better to be wrong than to miss one.
 fn may_end_early(own: &str) -> bool {
-    let first = own.lines().next().unwrap_or_default();
-    let mut options = first.split_whitespace().skip(1);
-    let stops_at_an_error =
-        first.starts_with("#!") && options.any(|it| it.starts_with('-') && it.contains('e'));
     let is_part = |c: char| c.is_alphanumeric() || "_-./".contains(c);
     let mut words = code_lines(own).flat_map(|line| line.split(move |c| !is_part(c)));
     let hints = ["exit", "exec", "set", "setopt", "eval", "source", "."];
-    stops_at_an_error || words.any(|word| hints.contains(&word))
+    // `${NAME:?}` ends the shell if there is no such variable.
+    stops_at_an_error(own) || own.contains(":?") || words.any(|word| hints.contains(&word))
 }
 
 /// Whether traz's part goes below the commands of hook `name`, which are in `own`.
 /// It goes above them if one of them could skip it.
 fn goes_last(own: &str, name: &str) -> bool {
-    // These replace the commit, or say which memory it goes to.
-    let matters = |(_, words): &(bool, Vec<String>)| {
+    let replaces_the_commit = |(_, words): &(bool, Vec<String>)| {
         let has = |it: &str| words.iter().any(|word| word == it);
-        let sets_the_memory = words.iter().any(|word| word.starts_with("TRAZ_DB="));
-        sets_the_memory || (has("git") && has("--amend"))
+        has("git") && has("--amend")
     };
-    // In a `pre-push`, the commands decide whether git pushes. A file such as `.env`
-    // can say which memory it is, too.
+    let can_choose_the_memory = |line: &str| {
+        ["TRAZ_DB", ".env", "direnv"]
+            .iter()
+            .any(|it| line.contains(it))
+    };
+    // In a `pre-push`, the commands decide whether git pushes.
     name == "pre-push"
         || !may_end_early(own)
-        || commands(own).iter().any(matters)
-        || code_lines(own).any(|line| line.contains(".env"))
+        || commands(own).iter().any(replaces_the_commit)
+        || code_lines(own).any(can_choose_the_memory)
 }
 
 /// What is above and below traz's part in the hook `text`. Without one, everything
@@ -962,10 +980,12 @@ pub enum HookState {
 pub(crate) fn state_of(text: &str, name: &str) -> HookState {
     let begin = markers(name).0;
     let has_part = text.contains(&begin);
-    // Not in a string, as far as traz can tell.
-    let is_on_its_own = text.contains(&format!("\n{begin}"));
+    // Not in a string of several lines, as far as traz can tell.
+    let is_open = |above: &str, quote: &str| above.matches(quote).count() % 2 == 1;
+    let is_on_its_own = (text.split_once(&format!("\n{begin}")))
+        .is_some_and(|(above, _)| !["'''", "\"\"\"", "`"].iter().any(|it| is_open(above, it)));
     let bin = text
-        .split_once(&markers(name).0)
+        .split_once(&begin)
         .and_then(|(_, part)| part.split_once("\nTRAZ="))
         .and_then(|(_, line)| line.split_once("; [ -x "));
     let bin = bin.map_or("", |(bin, _)| bin);
@@ -977,7 +997,7 @@ pub(crate) fn state_of(text: &str, name: &str) -> HookState {
     } else if !is_for_a_shell(text) && (is_on_its_own || (!has_part && !calls_traz(text))) {
         HookState::LeftAlone
     } else if is_for_a_shell(text)
-        && around_traz(text, name).is_ok_and(|(above, _)| ends_without_a_failure(&above))
+        && around_traz(text, name).is_ok_and(|(above, _)| can_skip_traz(&above, name))
     {
         HookState::Skipped
     } else {
@@ -1262,8 +1282,8 @@ pub fn install_hooks(repo_path: &Path, traz_bin: &Path) -> Result<InstalledHooks
         match install_hook(repo_path, name, traz_bin) {
             Ok(path) if state_of(&read_existing(&path)?, name) == HookState::Skipped => {
                 installed.problems.push(format!(
-                    "{} can end (`exit`, `exec`) before it gets to traz's part. Then nothing is \
-                     recorded. An `exit 0` at the end of a hook can go",
+                    "{} can end (`exit`, `exec`, `set -e`) before it gets to traz's part. Then \
+                     nothing is recorded. An `exit 0` at the end of a hook can go",
                     path.display()
                 ));
             }
@@ -1882,6 +1902,13 @@ mod tests {
         for (name, first, own, is_last, after) in [
             ("post-merge", nix, "\nexec make\n", false, on),
             ("post-commit", "", "exit\n", false, on),
+            (
+                "post-checkout",
+                "#!/bin/bash -e\n",
+                "TRAZ_DB=x\n",
+                true,
+                skipped,
+            ),
             ("post-checkout", "#!/bin/bash -e\n", "make\n", false, on),
             (
                 "post-commit",
@@ -1895,16 +1922,31 @@ mod tests {
                 sh,
                 "git commit \\\n  --amend\nexit 1\n",
                 true,
-                on,
+                skipped,
             ),
             (
                 "post-commit",
                 sh,
-                "set -e\nexport TRAZ_DB=x\nmake\n",
+                "set -u -e\nexport \"TRAZ_DB=x\"\nmake\n",
+                true,
+                skipped,
+            ),
+            (
+                "post-commit",
+                sh,
+                ". ./.env\nmake || exit 1\n",
+                true,
+                skipped,
+            ),
+            ("post-commit", sh, "set -a; . ./.env\nmake\n", true, on),
+            (
+                "post-commit",
+                sh,
+                "eval \"$(direnv export bash)\"\n",
                 true,
                 on,
             ),
-            ("post-commit", sh, ". ./.env\nmake || exit 1\n", true, on),
+            ("post-commit", sh, ": \"${X:?not set}\"\nmake\n", false, on),
             ("post-commit", sh, ". \"$X/.env\"\nexit 0\n", true, skipped),
             ("post-commit", sh, "make\nexit 1\n", false, on),
             (
@@ -2012,6 +2054,8 @@ mod tests {
             "#!/opt/bash/bin/perl",
             "#!/usr/bin/fish",
             "#!/usr/bin/env tclsh",
+            "#!/usr/bin/env -S python3 -m hooks.push",
+            "#!/usr/bin/env -S node --require ./push",
             "#!/usr/bin/pwsh",
         ] {
             assert!(!is_for_a_shell(first), "{first}");
@@ -2068,6 +2112,7 @@ mod tests {
         for by_hand in [
             "run(['/opt/traz', 'capture'])",
             &*format!("run('''{part}''')"),
+            &*format!("run(['sh', '-c', '''\n{part}''', *sys.argv])"),
         ] {
             let text = format!("{own}{by_hand}\n");
             fs::write(&hook, &text).unwrap();

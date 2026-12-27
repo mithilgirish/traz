@@ -172,6 +172,9 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
                  .git/traz-hooks.log and shown by `traz doctor`. In your own hook, the\n\
                  part goes at the end. If a command can end the hook before that, such as\n\
                  `exit`, it goes right after the first line, but never in pre-push.\n\n\
+                 A hook that is not a shell script has to run the part itself, with the\n\
+                 arguments that it got from git. In Python, for example:\n\
+                 subprocess.run([\"sh\", \"-c\", part, *sys.argv])\n\n\
                  {blocks}"
             ))
         }
