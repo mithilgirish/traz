@@ -761,17 +761,34 @@ const SHELLS: [&str; 13] = [
     "zsh",
 ];
 
+/// The name of the program that runs a script with this `#!` line.
+fn interpreter(line: &str) -> &str {
+    let mut words = line.split_whitespace();
+    let path = match words.next().map_or("", program) {
+        "nix-shell" => words.skip_while(|word| *word != "-i").nth(1),
+        // Its options and variables come first.
+        "env" => loop {
+            match words.next() {
+                Some("-u") => _ = words.next(),
+                Some(word) if word.starts_with('-') || word.contains('=') => {}
+                word => break word,
+            }
+        },
+        // The path can have spaces.
+        _ => line.split(" -").next(),
+    };
+    let name = program(path.unwrap_or_default());
+    // As in `busybox sh`.
+    name.rsplit(' ').next().unwrap_or(name)
+}
+
 /// Whether hook `text` is a script for one of [`SHELLS`]. Without a `#!` line, git
 /// runs it with `sh`.
 fn is_for_a_shell(text: &str) -> bool {
-    // The shell need not come first, as in `env -u NAME bash` and `busybox sh`,
-    // and a path can have spaces.
-    let names_a_shell = |command: &str| {
-        command.split_whitespace().any(|word| {
-            // Without a version, as in `bash-5.2` and `ksh93`.
-            let name = program(word).split('-').next().unwrap_or_default();
-            SHELLS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
-        })
+    let names_a_shell = |line: &str| {
+        // Without a version, as in `bash-5.2` and `ksh93`.
+        let name = interpreter(line).split('-').next().unwrap_or_default();
+        SHELLS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
     };
     // For `nix-shell`, a second line names the program.
     let mut first = text.lines().map_while(|line| line.strip_prefix("#!"));
@@ -823,7 +840,8 @@ fn unquoted(line: &str) -> String {
 fn commands(text: &str) -> Vec<(bool, Vec<String>)> {
     let before_a_command = ["if", "elif", "then", "else", "while", "until", "do", "!"];
     let mut commands = Vec::new();
-    let text = text.replace("\\\r\n", " ").replace("\\\n", " ");
+    let text: Vec<&str> = code_lines(text).collect();
+    let text = text.join("\n").replace("\\\n", " ");
     for line in text.lines().map(unquoted) {
         for (i, part) in line.split("||").enumerate() {
             let mut after_a_failure = i > 0;
@@ -841,11 +859,12 @@ fn commands(text: &str) -> Vec<(bool, Vec<String>)> {
     commands
 }
 
-/// Whether the first line of the hook `own` tells the shell to stop at an error.
+/// Whether the first line of the hook `own` tells the shell to stop at an error, or
+/// at a variable that is not set.
 fn stops_at_an_error(own: &str) -> bool {
     let first = own.lines().next().unwrap_or_default();
     let mut options = first.split_whitespace().skip(1);
-    first.starts_with("#!") && options.any(|it| it.starts_with('-') && it.contains('e'))
+    first.starts_with("#!") && options.any(|it| it.starts_with('-') && it.contains(['e', 'u']))
 }
 
 /// Whether the commands `above` traz's part in hook `name` seem to skip it at times.
@@ -884,28 +903,25 @@ fn can_skip_traz(above: &str, name: &str) -> bool {
 fn may_end_early(own: &str) -> bool {
     let is_part = |c: char| c.is_alphanumeric() || "_-./".contains(c);
     let mut words = code_lines(own).flat_map(|line| line.split(move |c| !is_part(c)));
-    let hints = ["exit", "exec", "set", "setopt", "eval", "source", "."];
+    let hints = [
+        "exit", "return", "exec", "set", "setopt", "eval", "source", ".",
+    ];
     // `${NAME:?}` ends the shell if there is no such variable.
     stops_at_an_error(own) || own.contains(":?") || words.any(|word| hints.contains(&word))
+}
+
+/// Whether the commands in `own` seem to replace the commit, or to say which memory it
+/// goes to. Then traz has to come after them.
+fn matters_to_traz(own: &str) -> bool {
+    let hints = ["--amend", "TRAZ_DB", ".env", "direnv"];
+    code_lines(own).any(|line| hints.iter().any(|it| line.contains(it)))
 }
 
 /// Whether traz's part goes below the commands of hook `name`, which are in `own`.
 /// It goes above them if one of them could skip it.
 fn goes_last(own: &str, name: &str) -> bool {
-    let replaces_the_commit = |(_, words): &(bool, Vec<String>)| {
-        let has = |it: &str| words.iter().any(|word| word == it);
-        has("git") && has("--amend")
-    };
-    let can_choose_the_memory = |line: &str| {
-        ["TRAZ_DB", ".env", "direnv"]
-            .iter()
-            .any(|it| line.contains(it))
-    };
     // In a `pre-push`, the commands decide whether git pushes.
-    name == "pre-push"
-        || !may_end_early(own)
-        || commands(own).iter().any(replaces_the_commit)
-        || code_lines(own).any(can_choose_the_memory)
+    name == "pre-push" || !may_end_early(own) || matters_to_traz(own)
 }
 
 /// What is above and below traz's part in the hook `text`. Without one, everything
@@ -932,17 +948,27 @@ fn around_traz(text: &str, name: &str) -> Result<(String, String)> {
 /// The hook `name` with this `text` as `traz init` writes it, with the traz at `bin`
 /// (quoted for a shell).
 fn with_traz(text: &str, name: &str, bin: &str) -> Result<String> {
-    let (mut own, below) = around_traz(text, name)?;
-    // Older versions added their part to the end. Elsewhere, somebody chose the place.
-    let is_chosen = !below.trim().is_empty();
+    let (above, below) = around_traz(text, name)?;
+    let is_at_the_end = below.trim().is_empty();
     if !is_for_a_shell(text) {
         // At the end of a script for another program, it is an error.
-        return Ok(if is_chosen { text.to_owned() } else { own });
+        return Ok(if is_at_the_end {
+            above
+        } else {
+            text.to_owned()
+        });
     }
     let part = block(name, bin);
-    if is_chosen {
-        return Ok(own + &part + &below);
+    // Older versions added their part to the end. Elsewhere, it stays, unless it is
+    // before all commands and has to come after them.
+    let is_too_early = name != "pre-push"
+        && commands(&above).is_empty()
+        && matters_to_traz(&below)
+        && !can_skip_traz(&below, name);
+    if !is_at_the_end && !is_too_early {
+        return Ok(above + &part + &below);
     }
+    let mut own = if is_at_the_end { above } else { above + &below };
     if own.trim().is_empty() {
         own = "#!/bin/sh".to_owned();
     }
@@ -1063,8 +1089,7 @@ fn block(name: &str, bin: &str) -> String {
         "{begin}\n\
          # traz records this in your engineering timeline. Failures are logged\n\
          # to .git/traz-hooks.log and never stop git; the hook's own exit\n\
-         # status is kept. If you change a hook, `traz init` checks that this\n\
-         # part is still in the right place.\n\
+         # status is kept. If you change a hook, run `traz init` again.\n\
          __traz_rc=$?\n\
          (\n\
          TRAZ={bin}; [ -x \"$TRAZ\" ] || TRAZ=traz\n\
@@ -1187,7 +1212,7 @@ fn write_hook(hook_path: &Path, name: &str, traz_bin: &Path) -> Result<()> {
         write_atomic(hook_path, &content)?;
     }
     let advice = if content.contains(&markers(name).0) {
-        "Remove traz's part from it, which is an error there"
+        "If it does not run traz's part as text, remove that part, which is an error there"
     } else {
         "`traz setup git` shows what to run in it"
     };
@@ -1910,6 +1935,7 @@ mod tests {
                 skipped,
             ),
             ("post-checkout", "#!/bin/bash -e\n", "make\n", false, on),
+            ("post-checkout", "#!/bin/bash -u\n", "make\n", false, on),
             (
                 "post-commit",
                 sh,
@@ -1948,6 +1974,20 @@ mod tests {
             ),
             ("post-commit", sh, ": \"${X:?not set}\"\nmake\n", false, on),
             ("post-commit", sh, ". \"$X/.env\"\nexit 0\n", true, skipped),
+            (
+                "post-commit",
+                sh,
+                "x=\"$(git commit --amend)\"\nexit\n",
+                true,
+                skipped,
+            ),
+            (
+                "post-commit",
+                sh,
+                "[ -n \"$CI\" ] || return\nmake\n",
+                false,
+                on,
+            ),
             ("post-commit", sh, "make\nexit 1\n", false, on),
             (
                 "post-commit",
@@ -1969,6 +2009,7 @@ mod tests {
             ("pre-push", sh, "trap 'rm x; exit' INT\nmake\n", true, on),
             ("pre-push", sh, "exec 2>&1\nset -eu\nmake\n", true, on),
             ("pre-push", sh, "exec &>log\nmake || exit -1\n", true, on),
+            ("pre-push", sh, "# make \\\nexit 0\n", true, skipped),
             ("pre-push", sh, "make; exit $?\n", true, skipped),
             ("pre-push", sh, "A=1 B='x y' exec make\n", true, skipped),
             ("pre-push", sh, "echo it\\'s done; exit 0\n", true, skipped),
@@ -2014,6 +2055,9 @@ mod tests {
             ("pre-push", "#!/bin/sh\nmake || exit 1\n", "exit 0\n"),
             ("pre-push", "#!/bin/sh\nif x; then\n", "fi\n"),
             ("post-commit", "#!/bin/sh\nif x; then\n", "exit\nfi\n"),
+            ("post-commit", "#!/bin/sh\n", "make\n"),
+            ("post-commit", "#!/bin/sh\n", "TRAZ_DB=x\nexit\n"),
+            ("pre-push", "#!/bin/sh\n", "make\n"),
         ] {
             let hook = dir.0.join(".git/hooks").join(name);
             let old = hook_block(name, Path::new("/old/traz"));
@@ -2026,6 +2070,15 @@ mod tests {
                 assert_eq!(state_of(&text, name), HookState::On, "{text}");
             }
         }
+
+        // But the commit that this hook replaces is not for the memory.
+        let (name, own) = ("post-commit", "git commit --amend\n");
+        let hook = dir.0.join(".git/hooks").join(name);
+        let part = hook_block(name, bin);
+        fs::write(&hook, format!("#!/bin/sh\n{part}{own}")).unwrap();
+        install_hook(&dir.0, name, bin).unwrap();
+        let text = fs::read_to_string(&hook).unwrap();
+        assert_eq!(text, format!("#!/bin/sh\n{own}{part}"));
     }
 
     #[test]
@@ -2054,6 +2107,8 @@ mod tests {
             "#!/opt/bash/bin/perl",
             "#!/usr/bin/fish",
             "#!/usr/bin/env tclsh",
+            "#!/usr/bin/env nix-shell\n#!nix-shell -i python3 -p python3 bash",
+            "#!/usr/bin/env -S uv run --with sh",
             "#!/usr/bin/env -S python3 -m hooks.push",
             "#!/usr/bin/env -S node --require ./push",
             "#!/usr/bin/pwsh",
@@ -2126,7 +2181,7 @@ mod tests {
         let text = format!("{own}{part}print()\n");
         fs::write(&hook, &text).unwrap();
         let installed = install_hooks(&dir.0, bin).unwrap();
-        assert!(installed.problems[0].contains("Remove traz's part"));
+        assert!(installed.problems[0].contains("remove that part"));
         assert_eq!(fs::read_to_string(&hook).unwrap(), text);
         assert_eq!(states(&dir), [on, on, on, left_alone]);
     }

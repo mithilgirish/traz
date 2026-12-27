@@ -449,7 +449,8 @@ async fn look_at_recording(config: &TrazConfig, db: Option<&Db>, findings: &mut 
                     let names = list(&hooks, state);
                     if !names.is_empty() {
                         findings.to_do.push(format!(
-                            "Git hooks are {what} ({names}). `traz init` puts that right."
+                            "Git hooks are {what} ({names}). `traz init` puts that right, or says why \
+                             it cannot."
                         ));
                         parts.push(format!("{YELLOW}⚠ {names}: {what}{RESET}"));
                     }
