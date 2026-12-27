@@ -143,7 +143,10 @@ fn a_message_that_cannot_be_read_does_not_end_the_connection() {
     let mut client = Client::connect(project.mcp());
     let ping = r#"{"jsonrpc":"2.0","id":"ping","method":"ping"}"#;
     // The same, as a line of so many bytes.
-    let long_ping = |bytes: usize| format!("{ping:<width$}\n", width = bytes - 1).into_bytes();
+    let long_ping = |bytes: usize| {
+        let blanks = " ".repeat(bytes - ping.len() - 1);
+        format!("{ping}{blanks}\n").into_bytes()
+    };
 
     for (line, code) in [
         (b"{\"jsonrpc\":\n".to_vec(), -32700),
