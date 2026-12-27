@@ -805,11 +805,12 @@ fn unquoted(line: &str) -> String {
 }
 
 /// The words of each command in the shell script `text`, and whether it runs
-/// because the one before it failed (`||`). This is a guess: only a shell can
-/// really read a script.
+/// because the one before it failed (`||`). This is a guess, since only a shell can
+/// really read a script. Nothing may get lost if it is wrong.
 fn commands(text: &str) -> Vec<(bool, Vec<String>)> {
     let before_a_command = ["if", "elif", "then", "else", "while", "until", "do", "!"];
     let mut commands = Vec::new();
+    let text = text.replace("\\\r\n", " ").replace("\\\n", " ");
     for line in text.lines().map(unquoted) {
         for (i, part) in line.split("||").enumerate() {
             let mut after_a_failure = i > 0;
@@ -827,28 +828,41 @@ fn commands(text: &str) -> Vec<(bool, Vec<String>)> {
     commands
 }
 
-/// Each command in `own` that can end the hook before its last line: whether that
-/// can be without a failure.
-fn ends(own: &str) -> Vec<bool> {
-    let end = |(after_a_failure, words): (bool, Vec<String>)| {
+/// Whether the commands in `text` seem to end the hook, also if nothing failed.
+fn ends_without_a_failure(text: &str) -> bool {
+    commands(text).iter().any(|(after_a_failure, words)| {
         let next = words.get(1).map_or("", String::as_str);
         match words[0].as_str() {
-            "exit" if matches!(next, "" | "$?") => Some(!after_a_failure),
-            "exit" => Some(!next.parse::<u8>().is_ok_and(|status| status > 0)),
+            "exit" if matches!(next, "" | "$?") => !after_a_failure,
+            "exit" => !next.parse::<i64>().is_ok_and(|status| status % 256 != 0),
             // `exec 2>&1` only says where the output goes.
             "exec" => {
                 let next = next.trim_start_matches(|c: char| c.is_ascii_digit());
-                (!next.starts_with(['<', '>'])).then_some(true)
+                !next.is_empty() && !next.starts_with(['<', '>'])
             }
-            "set" => (next.starts_with('-') && next.contains(['e', 'o'])).then_some(false),
-            _ => None,
+            _ => false,
         }
-    };
-    commands(own).into_iter().filter_map(end).collect()
+    })
+}
+
+/// Whether anything in the hook `own` hints that it can end before its last line, also
+/// in a file that it reads. It is better to be wrong than to miss one.
+fn may_end_early(own: &str) -> bool {
+    let first = own.lines().next().unwrap_or_default();
+    let mut options = first.split_whitespace().skip(1);
+    let stops_at_an_error =
+        first.starts_with("#!") && options.any(|it| it.starts_with('-') && it.contains('e'));
+    let is_part = |c: char| c.is_alphanumeric() || "_-./".contains(c);
+    let lines = own
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'));
+    let mut words = lines.flat_map(|line| line.split(move |c| !is_part(c)));
+    let hints = ["exit", "exec", "set", "setopt", "eval", "source", "."];
+    stops_at_an_error || words.any(|word| hints.contains(&word))
 }
 
 /// Whether traz's part goes below the commands of hook `name`, which are in `own`.
-/// It goes above them only if one of them could skip it.
+/// It goes above them if one of them could skip it.
 fn goes_last(own: &str, name: &str) -> bool {
     // These replace the commit, or say which memory it goes to.
     let matters = |(_, words): &(bool, Vec<String>)| {
@@ -856,60 +870,58 @@ fn goes_last(own: &str, name: &str) -> bool {
         let sets_the_memory = words.iter().any(|word| word.starts_with("TRAZ_DB="));
         sets_the_memory || (has("git") && has("--amend"))
     };
-    let first = own.lines().next().unwrap_or_default();
-    let mut options = first.split_whitespace().skip(1);
-    let stops_at_an_error =
-        first.starts_with("#!") && options.any(|it| it.starts_with('-') && it.contains('e'));
     // In a `pre-push`, the commands decide whether git pushes.
-    name == "pre-push"
-        || commands(own).iter().any(matters)
-        || (!stops_at_an_error && ends(own).is_empty())
+    name == "pre-push" || !may_end_early(own) || commands(own).iter().any(matters)
 }
 
-/// The hook `name` with traz's part in it, which runs the traz at `bin` (quoted
-/// for a shell). `own` is the rest of the hook.
-fn with_traz(own: &str, name: &str, bin: &str) -> String {
-    let own = if own.trim().is_empty() {
-        "#!/bin/sh"
-    } else {
-        own
-    };
-    let line_end = if own.ends_with('\n') { "" } else { "\n" };
-    let own = format!("{own}{line_end}");
-    let part = block(name, bin);
-    if goes_last(&own, name) {
-        return own + &part;
-    }
-    let first = own.split_inclusive('\n');
-    let first = first.take_while(|line| line.starts_with("#!"));
-    let (first, rest) = own.split_at(first.map(str::len).sum());
-    format!("{first}{part}{rest}")
-}
-
-/// The hook `text` without what any version of traz added to it. The error is
-/// what to say after the name of the file.
-fn without_traz(text: &str, name: &str) -> Result<String> {
+/// What is above and below traz's part in the hook `text`. Without one, everything
+/// is above it. The error is what to say after the name of the file.
+fn around_traz(text: &str, name: &str) -> Result<(String, String)> {
     let own = without_legacy(text, name);
     let (begin, end) = markers(name);
     match (own.find(&begin), own.find(&end)) {
         (Some(b), Some(e)) if e > b => {
-            let after = &own[e + end.len()..];
-            // Older versions added it to the end of any script. Elsewhere in one
-            // that is not for a shell, the user has made it work.
-            if !is_for_a_shell(&own) && !after.trim().is_empty() {
-                return Ok(own);
-            }
-            let line_end = ["\r\n", "\n"].iter().find(|it| after.starts_with(**it));
-            let after = &after[line_end.map_or(0, |it| it.len())..];
-            Ok(format!("{}{after}", &own[..b]))
+            let below = &own[e + end.len()..];
+            let line_end = ["\r\n", "\n"].iter().find(|it| below.starts_with(**it));
+            let below = &below[line_end.map_or(0, |it| it.len())..];
+            Ok((own[..b].to_owned(), below.to_owned()))
         }
-        (None, None) => Ok(own),
+        (None, None) => Ok((own, String::new())),
         _ => anyhow::bail!(
             "has an incomplete traz section (one of its `# >>> traz` / \
              `# <<< traz` lines is missing); remove what is left of it and run \
              `traz init` again"
         ),
     }
+}
+
+/// The hook `name` with this `text` as `traz init` writes it, with the traz at `bin`
+/// (quoted for a shell).
+fn with_traz(text: &str, name: &str, bin: &str) -> Result<String> {
+    let (mut own, below) = around_traz(text, name)?;
+    // Older versions added their part to the end. Elsewhere, somebody chose the place.
+    let is_chosen = !below.trim().is_empty();
+    if !is_for_a_shell(text) {
+        // At the end of a script for another program, it is an error.
+        return Ok(if is_chosen { text.to_owned() } else { own });
+    }
+    let part = block(name, bin);
+    if is_chosen {
+        return Ok(own + &part + &below);
+    }
+    if own.trim().is_empty() {
+        own = "#!/bin/sh".to_owned();
+    }
+    if !own.ends_with('\n') {
+        own.push('\n');
+    }
+    if goes_last(&own, name) {
+        return Ok(own + &part);
+    }
+    let first = own.split_inclusive('\n');
+    let first = first.take_while(|line| line.starts_with("#!"));
+    let (first, rest) = own.split_at(first.map(str::len).sum());
+    Ok(format!("{first}{part}{rest}"))
 }
 
 /// Whether a git hook runs traz.
@@ -923,8 +935,8 @@ pub enum HookState {
     /// It is not a shell script, and does not run traz. Only the user can
     /// change that.
     LeftAlone,
-    /// It can end before it gets to traz's part, which has to come last there.
-    /// Only the user can change that.
+    /// It seems that it can end before it gets to traz's part, which cannot go above
+    /// that. Only the user can change it.
     Skipped,
 }
 
@@ -932,26 +944,22 @@ pub enum HookState {
 /// date can work, but nobody knows: older versions put it where not every hook gets
 /// to, and the commands may have changed since.
 pub(crate) fn state_of(text: &str, name: &str) -> HookState {
-    let Ok(own) = without_traz(text, name) else {
-        return HookState::OutOfDate;
-    };
-    if own == text {
-        return if is_for_a_shell(text) {
-            HookState::Missing
-        } else if text.contains(&markers(name).0) || calls_traz(text) {
-            HookState::On
-        } else {
-            HookState::LeftAlone
-        };
-    }
+    let has_part = text.contains(&markers(name).0);
     let bin = text
         .split_once(&markers(name).0)
         .and_then(|(_, part)| part.split_once("\nTRAZ="))
         .and_then(|(_, line)| line.split_once("; [ -x "));
-    let is_as_today = bin.is_some_and(|(bin, _)| with_traz(&own, name, bin) == text);
-    if !is_for_a_shell(&own) || !is_as_today {
+    let bin = bin.map_or("", |(bin, _)| bin);
+    let is_as_today = with_traz(text, name, bin).is_ok_and(|today| today == text);
+    if is_for_a_shell(text) && !has_part && without_legacy(text, name) == text {
+        HookState::Missing
+    } else if !is_as_today {
         HookState::OutOfDate
-    } else if goes_last(&own, name) && ends(&own).contains(&true) {
+    } else if !is_for_a_shell(text) && !has_part && !calls_traz(text) {
+        HookState::LeftAlone
+    } else if is_for_a_shell(text)
+        && around_traz(text, name).is_ok_and(|(above, _)| ends_without_a_failure(&above))
+    {
         HookState::Skipped
     } else {
         HookState::On
@@ -1134,14 +1142,8 @@ fn write_hook(hook_path: &Path, name: &str, traz_bin: &Path) -> Result<()> {
         );
     }
     let existing = read_existing(hook_path)?;
-    let own = without_traz(&existing, name)
+    let content = with_traz(&existing, name, &shell_quote(traz_bin))
         .map_err(|e| anyhow::anyhow!("{} {e}", hook_path.display()))?;
-    let content = if is_for_a_shell(&own) {
-        with_traz(&own, name, &shell_quote(traz_bin))
-    } else {
-        // Older versions added their part anyway, and so broke the hook.
-        own
-    };
     if content != existing {
         write_atomic(hook_path, &content)?;
     }
@@ -1237,8 +1239,8 @@ pub fn install_hooks(repo_path: &Path, traz_bin: &Path) -> Result<InstalledHooks
         match install_hook(repo_path, name, traz_bin) {
             Ok(path) if state_of(&read_existing(&path)?, name) == HookState::Skipped => {
                 installed.problems.push(format!(
-                    "{} can end (`exit`, `exec`) before it gets to traz's part, which has to come \
-                     last in it. Then nothing is recorded. An `exit 0` at the end of a hook can go",
+                    "{} can end (`exit`, `exec`) before it gets to traz's part. Then nothing is \
+                     recorded. An `exit 0` at the end of a hook can go",
                     path.display()
                 ));
             }
@@ -1868,7 +1870,7 @@ mod tests {
             (
                 "post-commit",
                 sh,
-                "make\nA=1 git commit --amend\n",
+                "git commit \\\n  --amend\nexit 1\n",
                 true,
                 on,
             ),
@@ -1880,20 +1882,26 @@ mod tests {
                 on,
             ),
             ("post-commit", sh, "make\nexit 1\n", false, on),
-            ("post-commit", sh, "# not for --amend\nexit 0\n", false, on),
-            ("post-merge", sh, "make && exit\n", false, on),
             (
-                "post-merge",
+                "post-commit",
                 sh,
-                "# exit\necho 'x; exit' # exit\nmake exits\n",
-                true,
+                "awk '\n{ print }\n' x; exit 0\n",
+                false,
                 on,
             ),
+            ("post-commit", sh, "echo it\\'s done; exit\n", false, on),
+            ("post-commit", sh, "A=1 exec make\n", false, on),
+            ("post-commit", sh, "set -x -e\nmake\n", false, on),
+            ("post-commit", sh, ". ./lib.sh\nmake\n", false, on),
+            ("post-commit", sh, "# not for --amend\nexit 0\n", false, on),
+            ("post-merge", sh, "make && exit\n", false, on),
+            ("post-merge", sh, "# exit\nmake exits\n", true, on),
             ("pre-push", sh, "make || exit 1\n", true, on),
             ("pre-push", sh, "make || exit\nmake x\n", true, on),
             ("pre-push", sh, "bundle exec make\n", true, on),
             ("pre-push", sh, "trap 'rm x; exit' INT\nmake\n", true, on),
             ("pre-push", sh, "exec 2>&1\nset -eu\nmake\n", true, on),
+            ("pre-push", sh, "exec &>log\nmake || exit -1\n", true, on),
             ("pre-push", sh, "make; exit $?\n", true, skipped),
             ("pre-push", sh, "make || { echo x; exit; }\n", true, skipped),
             ("pre-push", sh, "if x; then exec make; fi\n", true, skipped),
@@ -1926,6 +1934,29 @@ mod tests {
             panic!("{:?}", installed.problems);
         };
         assert!(problem.contains("pre-push can end (`exit`"), "{problem}");
+    }
+
+    /// To move it could leave an `if` without a command, which is an error.
+    #[test]
+    fn a_part_that_somebody_moved_stays_there() {
+        let dir = repo();
+        let bin = Path::new("/usr/local/bin/traz");
+        for (name, above, below) in [
+            ("pre-push", "#!/bin/sh\nmake || exit 1\n", "exit 0\n"),
+            ("pre-push", "#!/bin/sh\nif x; then\n", "fi\n"),
+            ("post-commit", "#!/bin/sh\nif x; then\n", "exit\nfi\n"),
+        ] {
+            let hook = dir.0.join(".git/hooks").join(name);
+            let old = hook_block(name, Path::new("/old/traz"));
+            fs::write(&hook, format!("{above}{old}{below}")).unwrap();
+            let part = hook_block(name, bin);
+            for _ in 0..2 {
+                install_hook(&dir.0, name, bin).unwrap();
+                let text = fs::read_to_string(&hook).unwrap();
+                assert_eq!(text, format!("{above}{part}{below}"));
+                assert_eq!(state_of(&text, name), HookState::On, "{text}");
+            }
+        }
     }
 
     #[test]
