@@ -91,6 +91,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Interactive mode understands `traz init` as well as `init`, since that is how traz names its commands (#43).
 - `traz` without a terminal, as scripts and AI agents run it, failed with an error in a new project. It now says how to set it up without a question (#43).
 - Ctrl+D at a question of `traz init` counted as a yes (#43).
+- MCP: after a message that was a little longer than the limit of 10 MB, traz read the next one as part of it, so the AI tool waited forever for both answers (#41).
 - Agents were told that `traz_recent` returns the latest checkpoint, but it returns the latest events: a checkpoint with ten newer ones was never shown. They are now told to call `traz_boot`, which finds it (#14).
 - `traz doctor` ended with an error before it said anything if the memory could not be opened, which is when you need it most (#42).
 - With the environment variable `HF_HOME` set, the model for the search by meaning was downloaded to that folder and used, but `traz doctor` and `traz setup model` said that it was missing (#42).

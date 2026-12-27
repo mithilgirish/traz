@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use traz_core::Event;
@@ -61,56 +61,17 @@ pub async fn run_mcp_server(db: Arc<Db>, notice: Option<String>) -> Result<()> {
 
     loop {
         let mut line_buf = Vec::new();
-        let mut current_len = 0;
-        let mut eof = false;
-
-        loop {
-            let available = reader.fill_buf()?;
-            if available.is_empty() {
-                eof = true;
-                break;
-            }
-
-            let (done, used) = match available.iter().position(|&b| b == b'\n') {
-                Some(i) => {
-                    line_buf.extend_from_slice(&available[..=i]);
-                    (true, i + 1)
-                }
-                None => {
-                    line_buf.extend_from_slice(available);
-                    (false, available.len())
-                }
-            };
-            reader.consume(used);
-            current_len += used;
-
-            if current_len > MAX_LINE_LEN {
-                break;
-            }
-            if done {
-                break;
-            }
-        }
-
-        if eof && line_buf.is_empty() {
+        // One byte more shows that a line is too long.
+        let mut start = reader.by_ref().take(MAX_LINE_LEN as u64 + 1);
+        let read = start.read_until(b'\n', &mut line_buf)?;
+        if read == 0 {
             break;
         }
 
-        if current_len > MAX_LINE_LEN {
-            // Discard the rest of the malicious line until newline
-            loop {
-                let available = reader.fill_buf()?;
-                if available.is_empty() {
-                    break;
-                }
-                let (done, used) = match available.iter().position(|&b| b == b'\n') {
-                    Some(i) => (true, i + 1),
-                    None => (false, available.len()),
-                };
-                reader.consume(used);
-                if done {
-                    break;
-                }
+        if read > MAX_LINE_LEN {
+            // Without its end, the rest of it is still to come.
+            if !line_buf.ends_with(b"\n") {
+                reader.skip_until(b'\n')?;
             }
             let err_resp = refusal(&Value::Null, -32600, "Request too large");
             writeln!(stdout, "{}", serde_json::to_string(&err_resp)?)?;
