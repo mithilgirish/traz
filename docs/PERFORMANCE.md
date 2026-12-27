@@ -4,7 +4,7 @@ How long traz takes, measured on the program itself: each number is the time tha
 
 ## In short
 
-With 10,000 events in the memory:
+With 10,000 events in the memory, on the [machines below](#the-machines):
 
 - **An AI tool gets its search results in 11 to 33 ms**, and in 39 to 66 ms with the search by meaning turned on.
 - **`traz search` in a terminal takes 25 to 62 ms.** With the search by meaning it takes 0.17 to 0.32 s, because each command loads the model anew.
@@ -46,7 +46,13 @@ GitHub's standard runners, which are virtual machines:
 
 The model uses half of the threads, so that the computer stays usable. That is two of them here, and more on most laptops.
 
-These machines are shared, and GitHub can give a run another processor. In an earlier run on the same day, the searches on Linux differed by at most 8%, but the medians on macOS by up to a half. So take the numbers for macOS as a rough size, and don't use the table to compare the three systems.
+These machines are shared, and GitHub can give a run another processor, so your numbers will differ. In three runs on the same day:
+
+- **Linux:** the medians of the searches differed by at most 8% with the same processor. With a newer one, they were up to 23% shorter.
+- **Windows:** with a newer processor, the searches took up to 29% less time, and the embeddings nearly half.
+- **macOS:** the medians differed by up to a half, with the same processor. Take them as a rough size.
+
+So don't use the table to compare the three systems.
 
 ## How it is measured
 
