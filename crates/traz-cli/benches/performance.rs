@@ -1,8 +1,8 @@
 //! How long traz takes, measured on the program itself as people and AI tools use it (#44).
 //!
-//! `cargo bench -p traz --bench performance` prints a table in Markdown. What needs the
-//! embedding model is skipped without it (`traz init --with-embeddings`), or with
-//! `TRAZ_BENCH_SKIP_SEMANTIC=1`.
+//! `cargo bench -p traz --bench performance --profile dist` builds traz as it is released, and
+//! prints a table in Markdown. What needs the embedding model is skipped without it
+//! (`traz init --with-embeddings`), or with `TRAZ_BENCH_SKIP_SEMANTIC=1`.
 //!
 //! A command starts anew each time, so a search by meaning has to load the model first.
 //! `traz mcp` runs as long as the AI tool does, and loads it once.
@@ -21,8 +21,9 @@ use tokio::runtime::Runtime;
 
 /// The size of the memory that is searched.
 const EVENTS: usize = 10_000;
-/// How many events get their vectors in one run.
-const BACKFILLED: usize = 1_000;
+/// How many events get their vectors in one run. With fewer, it is the time to load the
+/// model that counts.
+const BACKFILLED: usize = 500;
 
 fn main() {
     println!("| | Runs | Median | p95 |\n|---|---:|---:|---:|");

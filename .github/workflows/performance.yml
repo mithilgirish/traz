@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust
       - name: Download the embedding model
-        run: cargo run --release -- init --with-embeddings --yes --no-tools --no-hooks
+        run: cargo run --profile dist -- init --with-embeddings --yes --no-tools --no-hooks
       - name: Name the hardware
         run: |
           node -p '
@@ -40,4 +40,4 @@ jobs:
             `## ${process.env.RUNNER_OS}: ${cpu[0].model.trim()}, ${cpu.length} threads, ${memory} GB\n`
           ' | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Measure
-        run: cargo bench -p traz --bench performance | tee -a "$GITHUB_STEP_SUMMARY"
+        run: cargo bench -p traz --bench performance --profile dist | tee -a "$GITHUB_STEP_SUMMARY"
