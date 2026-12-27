@@ -16,8 +16,8 @@ use crate::protocol::{self, refusal};
 use crate::session::McpSession;
 use crate::{active, notes, prompts, search, show};
 
-#[allow(dead_code)]
-const STABLE_TOOLS: &[&str] = &[
+/// The tools that every client gets, whatever the settings are.
+pub const STABLE_TOOLS: [&str; 14] = [
     "traz_boot",
     "traz_recent",
     "traz_search",
@@ -35,7 +35,7 @@ const STABLE_TOOLS: &[&str] = &[
 ];
 
 /// Maximum line length accepted from stdin (10 MB).
-const MAX_LINE_LEN: usize = 10 * 1024 * 1024;
+pub const MAX_LINE_LEN: usize = 10 * 1024 * 1024;
 
 /// What `format` can be.
 pub(crate) const FORMATS: [&str; 3] = ["markdown", "dense", "toon"];
@@ -1151,7 +1151,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        let mut stable = STABLE_TOOLS.to_vec();
+        let mut stable = STABLE_TOOLS;
         names.sort_unstable();
         stable.sort_unstable();
         assert_eq!(names, stable);

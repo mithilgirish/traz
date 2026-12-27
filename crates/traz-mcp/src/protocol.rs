@@ -14,7 +14,7 @@ use crate::session::McpSession;
 /// The versions after these have no `initialize`. A client that knows both kinds
 /// asks with `server/discover` first. It is told that there is no such method, as
 /// MCP wants it from a server like this one, and then sends `initialize`.
-pub(crate) const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;

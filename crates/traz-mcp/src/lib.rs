@@ -8,4 +8,5 @@ mod server;
 mod session;
 mod show;
 
-pub use server::run_mcp_server;
+pub use protocol::VERSIONS;
+pub use server::{MAX_LINE_LEN, STABLE_TOOLS, run_mcp_server};
