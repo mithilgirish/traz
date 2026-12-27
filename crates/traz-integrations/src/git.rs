@@ -776,11 +776,16 @@ fn is_for_a_shell(text: &str) -> bool {
     !text.starts_with("#!") || first.any(names_a_shell)
 }
 
+/// The lines of the script `text` that are not comments.
+fn code_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+}
+
 /// Whether the script `text` calls traz to record something.
 fn calls_traz(text: &str) -> bool {
-    let is_comment = |line: &str| line.starts_with('#') || line.starts_with("//");
     let is_part = |c: char| c.is_alphanumeric() || r"_-./\".contains(c);
-    let lines = text.lines().filter(|line| !is_comment(line.trim_start()));
+    let lines = code_lines(text).filter(|line| !line.trim_start().starts_with("//"));
     let words = lines.flat_map(|line| line.split(move |c| !is_part(c)));
     let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
     let is_call = |it: &[&str]| program(it[0]) == "traz" && ["capture", "add"].contains(&it[1]);
@@ -791,7 +796,13 @@ fn calls_traz(text: &str) -> bool {
 fn unquoted(line: &str) -> String {
     let mut bare = String::new();
     let mut quote = None;
-    for c in line.chars() {
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && quote != Some('\'') {
+            // The next one has no meaning.
+            chars.next();
+            continue;
+        }
         match quote {
             Some(end) if c != end => continue,
             Some(_) => quote = None,
@@ -831,8 +842,12 @@ fn commands(text: &str) -> Vec<(bool, Vec<String>)> {
 /// Whether the commands in `text` seem to end the hook, also if nothing failed.
 fn ends_without_a_failure(text: &str) -> bool {
     commands(text).iter().any(|(after_a_failure, words)| {
-        let next = words.get(1).map_or("", String::as_str);
-        match words[0].as_str() {
+        // `NAME=value` can come before the command.
+        let words = words.iter().map(String::as_str);
+        let mut words = words.skip_while(|word| word.contains('='));
+        let command = words.next().unwrap_or_default();
+        let next = words.next().unwrap_or_default();
+        match command {
             "exit" if matches!(next, "" | "$?") => !after_a_failure,
             "exit" => !next.parse::<i64>().is_ok_and(|status| status % 256 != 0),
             // `exec 2>&1` only says where the output goes.
@@ -853,10 +868,7 @@ fn may_end_early(own: &str) -> bool {
     let stops_at_an_error =
         first.starts_with("#!") && options.any(|it| it.starts_with('-') && it.contains('e'));
     let is_part = |c: char| c.is_alphanumeric() || "_-./".contains(c);
-    let lines = own
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'));
-    let mut words = lines.flat_map(|line| line.split(move |c| !is_part(c)));
+    let mut words = code_lines(own).flat_map(|line| line.split(move |c| !is_part(c)));
     let hints = ["exit", "exec", "set", "setopt", "eval", "source", "."];
     stops_at_an_error || words.any(|word| hints.contains(&word))
 }
@@ -870,8 +882,12 @@ fn goes_last(own: &str, name: &str) -> bool {
         let sets_the_memory = words.iter().any(|word| word.starts_with("TRAZ_DB="));
         sets_the_memory || (has("git") && has("--amend"))
     };
-    // In a `pre-push`, the commands decide whether git pushes.
-    name == "pre-push" || !may_end_early(own) || commands(own).iter().any(matters)
+    // In a `pre-push`, the commands decide whether git pushes. A file such as `.env`
+    // can say which memory it is, too.
+    name == "pre-push"
+        || !may_end_early(own)
+        || commands(own).iter().any(matters)
+        || code_lines(own).any(|line| line.contains(".env"))
 }
 
 /// What is above and below traz's part in the hook `text`. Without one, everything
@@ -944,7 +960,10 @@ pub enum HookState {
 /// date can work, but nobody knows: older versions put it where not every hook gets
 /// to, and the commands may have changed since.
 pub(crate) fn state_of(text: &str, name: &str) -> HookState {
-    let has_part = text.contains(&markers(name).0);
+    let begin = markers(name).0;
+    let has_part = text.contains(&begin);
+    // Not in a string, as far as traz can tell.
+    let is_on_its_own = text.contains(&format!("\n{begin}"));
     let bin = text
         .split_once(&markers(name).0)
         .and_then(|(_, part)| part.split_once("\nTRAZ="))
@@ -955,7 +974,7 @@ pub(crate) fn state_of(text: &str, name: &str) -> HookState {
         HookState::Missing
     } else if !is_as_today {
         HookState::OutOfDate
-    } else if !is_for_a_shell(text) && !has_part && !calls_traz(text) {
+    } else if !is_for_a_shell(text) && (is_on_its_own || (!has_part && !calls_traz(text))) {
         HookState::LeftAlone
     } else if is_for_a_shell(text)
         && around_traz(text, name).is_ok_and(|(above, _)| ends_without_a_failure(&above))
@@ -1147,10 +1166,14 @@ fn write_hook(hook_path: &Path, name: &str, traz_bin: &Path) -> Result<()> {
     if content != existing {
         write_atomic(hook_path, &content)?;
     }
+    let advice = if content.contains(&markers(name).0) {
+        "Remove traz's part from it, which is an error there"
+    } else {
+        "`traz setup git` shows what to run in it"
+    };
     anyhow::ensure!(
         state_of(&content, name) != HookState::LeftAlone,
-        "{} is not a shell script, so traz leaves it alone. `traz setup git` shows what to run \
-         in it",
+        "{} is not a shell script, so traz leaves it alone. {advice}",
         hook_path.display()
     );
     #[cfg(unix)]
@@ -1881,6 +1904,8 @@ mod tests {
                 true,
                 on,
             ),
+            ("post-commit", sh, ". ./.env\nmake || exit 1\n", true, on),
+            ("post-commit", sh, ". \"$X/.env\"\nexit 0\n", true, skipped),
             ("post-commit", sh, "make\nexit 1\n", false, on),
             (
                 "post-commit",
@@ -1903,6 +1928,8 @@ mod tests {
             ("pre-push", sh, "exec 2>&1\nset -eu\nmake\n", true, on),
             ("pre-push", sh, "exec &>log\nmake || exit -1\n", true, on),
             ("pre-push", sh, "make; exit $?\n", true, skipped),
+            ("pre-push", sh, "A=1 B='x y' exec make\n", true, skipped),
+            ("pre-push", sh, "echo it\\'s done; exit 0\n", true, skipped),
             ("pre-push", sh, "make || { echo x; exit; }\n", true, skipped),
             ("pre-push", sh, "if x; then exec make; fi\n", true, skipped),
         ] {
@@ -2049,6 +2076,14 @@ mod tests {
             assert_eq!(fs::read_to_string(&hook).unwrap(), text);
             assert_eq!(states(&dir), [on, on, on, on]);
         }
+
+        // An older version added this one, and somebody wrote below it.
+        let text = format!("{own}{part}print()\n");
+        fs::write(&hook, &text).unwrap();
+        let installed = install_hooks(&dir.0, bin).unwrap();
+        assert!(installed.problems[0].contains("Remove traz's part"));
+        assert_eq!(fs::read_to_string(&hook).unwrap(), text);
+        assert_eq!(states(&dir), [on, on, on, left_alone]);
     }
 
     #[cfg(unix)]
