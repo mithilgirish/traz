@@ -79,6 +79,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The model uses half of the processor's threads instead of all, so the computer stays usable during a large import (#22).
 
 ### Fixed
+- Commits, merges, branch switches and pushes were not recorded if you already had a git hook that ends with `exit` or `exec`, because traz's part came after that. `traz doctor` called the hook installed. In such a hook, traz's part now comes first. In `pre-push` it stays last, because only a push that your hook allows is recorded, but `traz init` and `traz doctor` say so if the hook can end too early. **Run `traz init` again in your projects** to move the part (#97).
+- `traz init` added its shell commands to every git hook, also to one written in Python or Node. That broke the hook, and a broken `pre-push` stops every push. traz now leaves such a hook alone, says so, and `traz init` removes what an older version added (#97).
 - `traz tui` had wrong colours in terminals without 24-bit colours, such as macOS Terminal before macOS 26 and GNU screen. It now uses the nearest of their 256 colours there (#65).
 - `traz tui` showed boxes in its header and status bar without a Nerd Font. It needs no special font any more (#65).
 - `NO_COLOR` and `TERM=dumb` had no effect on the banner, the interactive mode and the start of `traz tui`. Errors were coloured in a file if only the normal output went to a terminal. `NO_COLOR` set to nothing no longer counts, as [no-color.org](https://no-color.org) says (#65).

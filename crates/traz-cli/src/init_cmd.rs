@@ -213,15 +213,26 @@ async fn enable_embeddings(db: &Db, config: &TrazConfig) {
 fn install_git_hooks(config: &TrazConfig) -> Option<String> {
     let bin = std::env::current_exe().unwrap_or_else(|_| "traz".into());
     match git::install_hooks(Path::new("."), &bin) {
-        Ok(paths) => {
-            let dir = paths.first().and_then(|p| p.parent());
-            let dir = dir.unwrap_or(Path::new(""));
+        Ok(installed) => {
+            for problem in &installed.problems {
+                print_warning(problem);
+            }
+            let dir = installed.paths.first()?.parent().unwrap_or(Path::new(""));
             let folder = std::env::current_dir().unwrap_or_default();
             let commits = Commits::of(repository_of(&folder).unwrap_or(&folder), config);
+            let recorded = installed.paths.iter().filter_map(|path| {
+                Some(match path.file_name()?.to_str()? {
+                    "post-commit" => "commits",
+                    "post-merge" => "merges and pulls (including PRs merged on GitHub)",
+                    "post-checkout" => "branch switches",
+                    "pre-push" => "pushes",
+                    _ => return None,
+                })
+            });
             print_success(&format!(
-                "Git hooks installed in {}: commits, merges and pulls (including PRs merged \
-                 on GitHub), branch switches and pushes are recorded{}.",
+                "Git hooks installed in {}: {} are recorded{}.",
                 dir.strip_prefix(".").unwrap_or(dir).display(),
+                joined(&recorded.collect::<Vec<_>>()),
                 commits.place()
             ));
             return commits.next_step();
