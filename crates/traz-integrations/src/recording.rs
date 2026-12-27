@@ -12,15 +12,15 @@ use traz_core::TrazConfig;
 use traz_db::{BackupKind, Db};
 
 use crate::claude_settings::installed_claude_hooks;
-use crate::git::{custom_hooks_path, failure, gets_to_traz, git_in, git_runs};
+use crate::git::{custom_hooks_path, failure, git_in, git_runs, is_left_alone, runs_traz};
 
 /// What traz does not record any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stopped {
     /// No git hook records commits. `traz init` installs it.
     Commits,
-    /// The same, but git uses the hooks in another folder, which traz leaves
-    /// alone. `traz doctor` says what to do.
+    /// The same, but traz leaves the hook alone: git uses those in another
+    /// folder, or it is not a shell script. `traz doctor` says what to do.
     CommitsWithOtherHooks,
     /// The hook failed after the last commit. `traz capture` records it.
     LastCommit,
@@ -138,24 +138,27 @@ impl Repository {
             // Who knows what is in it.
             Err(_) => return None,
         };
-        match hook {
+        match &hook {
             Some(hook) if hook.contains("traz") && self.failed(recorded) => {
                 return Some(Stopped::LastCommit);
             }
-            Some(hook) if gets_to_traz(&hook, HOOK) => return None,
-            // The hook of another program can run traz, too, and commands above
-            // traz's part need not end the hook. Then the last commit is in the
-            // memory.
+            Some(hook) if runs_traz(hook, HOOK) => return None,
+            // The hook of another program can run traz, too, and so can a part
+            // that is out of date. Then the last commit is in the memory.
             Some(_) if !self.misses_a_commit(recorded) => return None,
             _ => {}
         }
         if !self.was_recorded(recorded) {
             return None;
         }
-        Some(match custom_hooks_path(&self.root) {
-            Some(_) => Stopped::CommitsWithOtherHooks,
-            None => Stopped::Commits,
-        })
+        let is_left_alone = hook.is_some_and(|hook| is_left_alone(&hook, HOOK));
+        Some(
+            if is_left_alone || custom_hooks_path(&self.root).is_some() {
+                Stopped::CommitsWithOtherHooks
+            } else {
+                Stopped::Commits
+            },
+        )
     }
 
     /// Whether commits of this repository are in the memory. It can hold those
@@ -228,7 +231,7 @@ impl Repository {
 mod tests {
     use super::*;
     use crate::claude_settings::{Live, install_claude_hooks, settings_path};
-    use crate::git::{hook_block, install_hooks};
+    use crate::git::{HookState, hook_block, install_hooks};
     use chrono::TimeDelta;
     use std::fs;
     use std::process::Command;
@@ -355,7 +358,7 @@ mod tests {
         let install = || install_hooks(dir, Path::new("/opt/traz")).unwrap();
         let installed = || {
             let hooks = crate::git::installed_hooks(dir).unwrap();
-            hooks.iter().filter(|(_, on)| *on).count()
+            hooks.iter().filter(|(_, it)| *it == HookState::On).count()
         };
         install();
         assert_eq!((missed(dir, &[&first]), installed()), (None, 4));
@@ -409,6 +412,11 @@ mod tests {
         assert_eq!(missed(dir, &[&second, &first]), None, "it got there");
         install_hooks(dir, traz).unwrap();
         assert_eq!(missed(dir, &[&first]), None);
+
+        // `traz init` cannot help with a hook in another language.
+        write_hook(dir, ".git/hooks", "#!/usr/bin/env python3\nprint(1)\n");
+        let expected = Some(Stopped::CommitsWithOtherHooks);
+        assert_eq!(missed(dir, &[&first]), expected);
     }
 
     /// Say after an undo, a rewind or a compress.
