@@ -12,15 +12,15 @@ use traz_core::TrazConfig;
 use traz_db::{BackupKind, Db};
 
 use crate::claude_settings::installed_claude_hooks;
-use crate::git::{custom_hooks_path, failure, git_in, git_runs, is_left_alone, runs_traz};
+use crate::git::{HookState, custom_hooks_path, failure, git_in, git_runs, runs_traz, state_of};
 
 /// What traz does not record any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stopped {
     /// No git hook records commits. `traz init` installs it.
     Commits,
-    /// The same, but traz leaves the hook alone: git uses those in another
-    /// folder, or it is not a shell script. `traz doctor` says what to do.
+    /// The same, but `traz init` cannot help: git uses the hooks in another
+    /// folder, or only the user can change the hook. `traz doctor` says what to do.
     CommitsWithOtherHooks,
     /// The hook failed after the last commit. `traz capture` records it.
     LastCommit,
@@ -132,13 +132,12 @@ impl Repository {
     fn stopped(&self, recorded: &Recorded) -> Option<Stopped> {
         let path = self.hooks.join(HOOK);
         let hook = match std::fs::read(&path) {
-            Ok(_) if !git_runs(&path) => None,
             Ok(hook) => Some(String::from_utf8_lossy(&hook).into_owned()),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             // Who knows what is in it.
             Err(_) => return None,
         };
-        match &hook {
+        match hook.as_deref().filter(|_| git_runs(&path)) {
             Some(hook) if hook.contains("traz") && self.failed(recorded) => {
                 return Some(Stopped::LastCommit);
             }
@@ -151,14 +150,14 @@ impl Repository {
         if !self.was_recorded(recorded) {
             return None;
         }
-        let is_left_alone = hook.is_some_and(|hook| is_left_alone(&hook, HOOK));
-        Some(
-            if is_left_alone || custom_hooks_path(&self.root).is_some() {
-                Stopped::CommitsWithOtherHooks
-            } else {
-                Stopped::Commits
-            },
-        )
+        let state = hook.map(|hook| state_of(&hook, HOOK));
+        let is_up_to_the_user = matches!(state, Some(HookState::LeftAlone | HookState::Skipped))
+            || custom_hooks_path(&self.root).is_some();
+        Some(if is_up_to_the_user {
+            Stopped::CommitsWithOtherHooks
+        } else {
+            Stopped::Commits
+        })
     }
 
     /// Whether commits of this repository are in the memory. It can hold those
@@ -231,7 +230,7 @@ impl Repository {
 mod tests {
     use super::*;
     use crate::claude_settings::{Live, install_claude_hooks, settings_path};
-    use crate::git::{HookState, hook_block, install_hooks};
+    use crate::git::{hook_block, install_hooks};
     use chrono::TimeDelta;
     use std::fs;
     use std::process::Command;

@@ -446,18 +446,29 @@ async fn look_at_recording(config: &TrazConfig, db: Option<&Db>, findings: &mut 
                     ));
                     parts.push(format!("{YELLOW}⚠ Missing or out of date: {off}{RESET}"));
                 }
-                let left_alone = list(&hooks, HookState::LeftAlone);
-                if !left_alone.is_empty() {
-                    if left_alone.contains("post-commit") && !are_recorded() {
+                for (state, why) in [
+                    (
+                        HookState::LeftAlone,
+                        "Not a shell script, so traz leaves it alone",
+                    ),
+                    (
+                        HookState::Skipped,
+                        "Ends with `exit` or `exec` before it gets to traz",
+                    ),
+                ] {
+                    let names = list(&hooks, state);
+                    if names.is_empty() {
+                        continue;
+                    }
+                    parts.push(format!("{YELLOW}⚠ {why}: {names}{RESET}"));
+                    if names.contains("post-commit") && !are_recorded() {
                         findings.to_do.push(
-                            "Your commits are not recorded: the post-commit hook is not a shell \
-                             script, so traz leaves it alone. Add `traz capture` to it."
+                            "Your commits are not recorded, because of your own post-commit hook: \
+                             see above. Add `traz capture` to it where it gets to it, and make \
+                             sure that the file is executable."
                                 .to_owned(),
                         );
                     }
-                    parts.push(format!(
-                        "{YELLOW}⚠ Not a shell script, so traz leaves it alone: {left_alone}{RESET}"
-                    ));
                 }
                 parts.join("  ")
             }
