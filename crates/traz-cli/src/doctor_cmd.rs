@@ -453,7 +453,7 @@ async fn look_at_recording(config: &TrazConfig, db: Option<&Db>, findings: &mut 
                     ),
                     (
                         HookState::Skipped,
-                        "Ends with `exit` or `exec` before it gets to traz",
+                        "Can end (`exit`, `exec`) before it gets to traz",
                     ),
                 ] {
                     let names = list(&hooks, state);

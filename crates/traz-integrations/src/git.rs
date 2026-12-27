@@ -749,6 +749,12 @@ fn markers(name: &str) -> (String, String) {
     )
 }
 
+/// The name of the program at `path`.
+fn program(path: &str) -> &str {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    file.trim_end_matches('"').trim_end_matches(".exe")
+}
+
 /// Whether hook `text` is a script for a shell that understands traz's part.
 /// Without a `#!` line, git runs it with `sh`.
 fn is_for_a_shell(text: &str) -> bool {
@@ -756,9 +762,8 @@ fn is_for_a_shell(text: &str) -> bool {
     // and a path can have spaces.
     let names_a_shell = |command: &str| {
         command.split_whitespace().any(|word| {
-            let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
-            let file = file.trim_end_matches('"').trim_end_matches(".exe");
-            let name = file.trim_end_matches(|c: char| c.is_ascii_digit() || ".-".contains(c));
+            let name =
+                program(word).trim_end_matches(|c: char| c.is_ascii_digit() || ".-".contains(c));
             [
                 "sh", "ash", "bash", "dash", "ksh", "mksh", "oksh", "osh", "posh", "rbash", "yash",
                 "zsh",
@@ -771,26 +776,58 @@ fn is_for_a_shell(text: &str) -> bool {
     !text.starts_with("#!") || first.any(names_a_shell)
 }
 
-/// The lines with commands in the script `text`.
-fn commands(text: &str) -> impl Iterator<Item = &str> {
-    let lines = text.lines().map(str::trim);
-    lines.filter(|line| !line.is_empty() && !line.starts_with('#'))
+/// The words of the commands in the script `text`, with what `is_part` of a word.
+fn words(text: &str, is_part: fn(char) -> bool) -> Vec<&str> {
+    let is_comment = |line: &&str| {
+        ["#", "//"]
+            .iter()
+            .any(|it| line.trim_start().starts_with(it))
+    };
+    text.lines()
+        .filter(|line| !is_comment(line))
+        .flat_map(|line| line.split(move |c| !is_part(c)))
+        .filter(|word| !word.is_empty())
+        .collect()
 }
 
-fn mentions_traz(text: &str) -> bool {
-    commands(text).any(|line| line.contains("traz"))
+/// Whether the script `text` calls traz to record something.
+fn calls_traz(text: &str) -> bool {
+    let words = words(text, |c| c.is_alphanumeric() || r"_-./\".contains(c));
+    let is_call = |it: &[&str]| program(it[0]) == "traz" && ["capture", "add"].contains(&it[1]);
+    words.windows(2).any(is_call)
+}
+
+/// Each command in `own` that can end the hook before its last line: whether that
+/// can be without a failure.
+fn ends(own: &str) -> Vec<bool> {
+    let mut words = words(own, |c| !c.is_whitespace() && !";&|(){}".contains(c));
+    // So that the last one has one after it, too.
+    words.push("");
+    let end = |it: &[&str]| match it[0] {
+        "exit" => Some(!it[1].parse::<u8>().is_ok_and(|status| status > 0)),
+        // `exec 2>&1` only says where the output goes.
+        "exec" => {
+            let next = it[1].trim_start_matches(|c: char| c.is_ascii_digit());
+            (!next.starts_with(['<', '>'])).then_some(true)
+        }
+        "set" => (it[1].starts_with('-') && it[1].contains(['e', 'o'])).then_some(false),
+        _ => None,
+    };
+    words.windows(2).filter_map(end).collect()
 }
 
 /// Whether traz's part goes below the commands of hook `name`, which are in `own`.
-/// Everywhere else it goes above them, where none can skip it.
+/// It goes above them only if one of them could skip it.
 fn goes_last(own: &str, name: &str) -> bool {
-    match name {
-        // They decide whether git pushes.
-        "pre-push" => true,
-        // They replace the commit.
-        "post-commit" => commands(own).any(|line| line.contains("--amend")),
-        _ => false,
-    }
+    let first = own.lines().next().unwrap_or_default();
+    let mut options = first.split_whitespace().skip(1);
+    let stops_at_an_error =
+        first.starts_with("#!") && options.any(|it| it.starts_with('-') && it.contains('e'));
+    // In a `pre-push`, the commands decide whether git pushes. Others can replace
+    // the commit, or say which memory it goes to.
+    name == "pre-push"
+        || ["--amend", "TRAZ_DB"].iter().any(|it| own.contains(it))
+        || (!stops_at_an_error && ends(own).is_empty())
 }
 
 /// The hook `name` with traz's part in it, which runs the traz at `bin` (quoted
@@ -848,8 +885,8 @@ pub enum HookState {
     /// It is not a shell script, and does not run traz. Only the user can
     /// change that.
     LeftAlone,
-    /// It ends before it gets to traz's part, which has to come last there. Only
-    /// the user can change that.
+    /// It can end before it gets to traz's part, which has to come last there.
+    /// Only the user can change that.
     Skipped,
 }
 
@@ -863,7 +900,7 @@ pub(crate) fn state_of(text: &str, name: &str) -> HookState {
     if !is_for_a_shell(&own) {
         return if own != text {
             HookState::Off
-        } else if mentions_traz(text) {
+        } else if text.contains(&markers(name).0) || calls_traz(text) {
             HookState::On
         } else {
             HookState::LeftAlone
@@ -876,9 +913,9 @@ pub(crate) fn state_of(text: &str, name: &str) -> HookState {
     if bin.is_none_or(|(bin, _)| with_traz(&own, name, bin) != text) {
         return HookState::Off;
     }
-    let last = commands(&own).last().unwrap_or_default();
-    let ends = matches!(last.split([' ', ';']).next(), Some("exit" | "exec"));
-    if ends && goes_last(&own, name) {
+    // Git does not push after a failure, so there is nothing to record.
+    let is_skipped = |can_be_fine: bool| can_be_fine || name != "pre-push";
+    if goes_last(&own, name) && ends(&own).into_iter().any(is_skipped) {
         HookState::Skipped
     } else {
         HookState::On
@@ -891,7 +928,7 @@ pub(crate) fn runs_traz(text: &str, name: &str) -> bool {
     if text.contains(&markers(name).0) {
         state_of(text, name) == HookState::On
     } else {
-        mentions_traz(text)
+        calls_traz(text)
     }
 }
 
@@ -1164,9 +1201,8 @@ pub fn install_hooks(repo_path: &Path, traz_bin: &Path) -> Result<InstalledHooks
         match install_hook(repo_path, name, traz_bin) {
             Ok(path) if state_of(&read_existing(&path)?, name) == HookState::Skipped => {
                 installed.problems.push(format!(
-                    "{} ends with `exit` or `exec` before it gets to traz's part, which has to \
-                     come last in it, so traz records nothing there. An `exit 0` at the end of a \
-                     hook can go",
+                    "{} can end (`exit`, `exec`) before it gets to traz's part, which has to come \
+                     last in it. Then nothing is recorded. An `exit 0` at the end of a hook can go",
                     path.display()
                 ));
             }
@@ -1547,14 +1583,11 @@ mod tests {
         assert_eq!(moved.matches("# >>> traz post-commit >>>").count(), 1);
         assert!(moved.contains("TRAZ='/new/traz'"));
 
-        // Someone else's hook is kept, with traz's block above its commands.
+        // Someone else's hook is kept, with traz's block added after it.
         fs::write(&post_commit, "#!/bin/sh\necho 'hello'\n").unwrap();
         install_hook(&dir.0, "post-commit", bin).unwrap();
-        let block = hook_block("post-commit", bin);
-        assert_eq!(
-            fs::read_to_string(&post_commit).unwrap(),
-            format!("#!/bin/sh\n{block}echo 'hello'\n")
-        );
+        let appended = fs::read_to_string(&post_commit).unwrap();
+        assert!(appended.starts_with("#!/bin/sh\necho 'hello'\n# >>> traz post-commit >>>"));
 
         // The hook an older traz wrote is replaced, not run twice.
         fs::write(
@@ -1625,8 +1658,7 @@ mod tests {
         install_hook(&dir.0, "post-commit", bin).unwrap();
         let upgraded = fs::read_to_string(hooks.join("post-commit")).unwrap();
         assert!(
-            upgraded.starts_with("#!/bin/sh\r\n# >>> traz post-commit >>>")
-                && upgraded.ends_with("<<<\necho mine\r\n"),
+            upgraded.starts_with("#!/bin/sh\r\necho mine\r\n# >>> traz post-commit >>>"),
             "{upgraded:?}"
         );
         assert!(!upgraded.contains("2>/dev/null || true"));
@@ -1715,12 +1747,13 @@ mod tests {
         // On Windows, only git knows where they are.
         let is_there = |shell: &&&str| **shell == "/bin/sh" || Path::new(**shell).exists();
         for shell in shells.iter().filter(is_there) {
-            // A push is recorded last, so not in every hook.
-            for (end, push) in [
-                ("", HookState::On),
-                ("trap 'cd /' EXIT; set -e", HookState::On),
-                ("exit 0", HookState::Skipped),
-                ("exec true", HookState::Skipped),
+            // Whether traz comes first where it can, and what becomes of a push.
+            for (end, is_first, push) in [
+                ("", false, HookState::On),
+                ("trap 'cd /' EXIT; set -e", true, HookState::On),
+                ("exit 0", true, HookState::Skipped),
+                ("exec true", true, HookState::Skipped),
+                ("if :; then exit; fi", true, HookState::Skipped),
             ] {
                 let dir = repo_with_hooks(shell, end);
                 run_git(&dir.0, &["checkout", "-q", "-b", "other"]);
@@ -1731,9 +1764,12 @@ mod tests {
 
                 let on = HookState::On;
                 assert_eq!(states(&dir), [on, on, on, push], "{end:?}");
-                let switch = ["traz add branch_switch", "my post-checkout"];
+                let both = |mine: &'static str, traz: &'static str| {
+                    if is_first { [traz, mine] } else { [mine, traz] }
+                };
+                let switch = both("my post-checkout", "traz add branch_switch");
                 let mut expected = switch.to_vec();
-                expected.extend(["traz capture", "my post-commit"]);
+                expected.extend(both("my post-commit", "traz capture"));
                 expected.push("my pre-push refs/heads/other");
                 expected.extend((push == on).then_some("traz add pre_push"));
                 expected.extend(switch);
@@ -1782,10 +1818,14 @@ mod tests {
         let nix = "#!/usr/bin/env nix-shell\n#!nix-shell -i bash -p jq\n";
         let (on, skipped) = (HookState::On, HookState::Skipped);
         for (name, first, own, is_last, after) in [
-            ("post-commit", "#!/bin/sh\n", "make\nexit 0\n", false, on),
-            ("post-commit", "", "exit\n", false, on),
             ("post-merge", nix, "\nexec make\n", false, on),
-            ("post-checkout", "#!/bin/bash -e\n", "make", false, on),
+            (
+                "post-commit",
+                "#!/bin/sh\n",
+                "export TRAZ_DB=x\nexit 0\n",
+                true,
+                skipped,
+            ),
             (
                 "post-commit",
                 "#!/bin/sh\n",
@@ -1793,15 +1833,33 @@ mod tests {
                 true,
                 on,
             ),
+            ("post-commit", "#!/bin/sh\n", "make\nexit 1\n", false, on),
+            ("post-commit", "", "exit\n", false, on),
+            ("post-merge", "#!/bin/sh\n", "make # and exit\n", false, on),
+            (
+                "post-merge",
+                "#!/bin/sh\n",
+                "# exit\nmake exits\n",
+                true,
+                on,
+            ),
+            ("post-checkout", "#!/bin/bash -e\n", "make\n", false, on),
             ("pre-push", "#!/bin/sh\n", "make || exit 1\n", true, on),
             (
                 "pre-push",
                 "#!/bin/sh\n",
-                "make\nexit 0\n# end\n",
+                "exec 2>&1\nset -eu\nmake\n",
+                true,
+                on,
+            ),
+            ("pre-push", "#!/bin/sh\n", "make; exit $?\n", true, skipped),
+            (
+                "pre-push",
+                "#!/bin/sh\n",
+                "if x; then\n  exec make\nfi\n",
                 true,
                 skipped,
             ),
-            ("pre-push", "#!/bin/sh\n", "exec make\n", true, skipped),
         ] {
             let state = || {
                 let hooks = installed_hooks(&dir.0).unwrap();
@@ -1830,7 +1888,7 @@ mod tests {
         let [problem] = &*installed.problems else {
             panic!("{:?}", installed.problems);
         };
-        assert!(problem.contains("pre-push ends with `exit`"), "{problem}");
+        assert!(problem.contains("pre-push can end (`exit`"), "{problem}");
     }
 
     #[test]
@@ -1863,12 +1921,31 @@ mod tests {
     }
 
     #[test]
+    fn a_call_of_traz_is_more_than_its_name() {
+        for text in [
+            "/opt/traz capture",
+            "C:\\traz.exe capture --commit HEAD",
+            "execFile('traz',\n  ['add', '--tool', 'x'])",
+        ] {
+            assert!(calls_traz(text), "{text}");
+        }
+        for text in [
+            "cd ~/traz",
+            "// traz capture",
+            "# traz capture",
+            "my-traz add",
+        ] {
+            assert!(!calls_traz(text), "{text}");
+        }
+    }
+
+    #[test]
     fn a_hook_in_another_language_is_left_alone() {
         let dir = repo();
         let bin = Path::new("/usr/local/bin/traz");
         let hook = dir.0.join(".git/hooks/pre-push");
         let (on, off, left_alone) = (HookState::On, HookState::Off, HookState::LeftAlone);
-        let own = "#!/usr/bin/env python3\n# not for traz\nprint('mine')\n";
+        let own = "#!/usr/bin/env python3\n# not traz capture\nprint('/home/me/traz')\n";
         // Older versions added their part, which is an error in there.
         let part = hook_block("pre-push", bin);
         let first_version = LEGACY_HOOKS.iter().find(|(name, _)| *name == "pre-push");
@@ -1890,7 +1967,10 @@ mod tests {
         }
 
         // Somebody makes it run traz, also with the part that `traz setup git` shows.
-        for by_hand in ["run('traz')", &*format!("run('''{part}''')")] {
+        for by_hand in [
+            "run(['/opt/traz', 'capture'])",
+            &*format!("run('''{part}''')"),
+        ] {
             let text = format!("{own}{by_hand}\n");
             fs::write(&hook, &text).unwrap();
             let installed = install_hooks(&dir.0, bin).unwrap();

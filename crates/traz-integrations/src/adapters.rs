@@ -170,8 +170,8 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
                  pull brings in (for example PRs merged on GitHub), branch switches\n\
                  and pushes. A failure never stops git; it is logged to\n\
                  .git/traz-hooks.log and shown by `traz doctor`. In your own hook, the\n\
-                 part goes above your commands, right after the first line (`#!/bin/sh`),\n\
-                 and in pre-push below them.\n\n\
+                 part goes at the end. If a command can end the hook before that, such as\n\
+                 `exit`, it goes right after the first line, but never in pre-push.\n\n\
                  {blocks}"
             ))
         }
