@@ -1051,6 +1051,7 @@ pub fn last_hook_error(repo_path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::setup::write_script;
     use std::fs;
     use std::process::Command;
 
@@ -1128,16 +1129,9 @@ mod tests {
             "a pull records the commits it brings in, in the background"
         );
         assert!(
-            hook_block("pre-push", bin).contains(r#"[ "$__traz_rc" = 0 ] && run add"#),
+            hook_block("pre-push", bin).contains(r#"[ "$__traz_rc" = 0 ] && ("#),
             "a push the user's checks rejected is not recorded"
         );
-        for name in HOOK_NAMES {
-            let block = hook_block(name, bin);
-            assert!(
-                block.contains("__traz_rc=$?\n") && block.contains("(exit $__traz_rc)\n"),
-                "{block}"
-            );
-        }
         assert!(
             hook_block("post-checkout", bin).contains(r#"[ "$3" = 1 ]"#),
             "file checkouts are not recorded"
@@ -1369,11 +1363,14 @@ mod tests {
         assert_eq!(moved.matches("# >>> traz post-commit >>>").count(), 1);
         assert!(moved.contains("TRAZ='/new/traz'"));
 
-        // Someone else's hook is kept, with traz's block added after it.
+        // Someone else's hook is kept, with traz's block above its commands.
         fs::write(&post_commit, "#!/bin/sh\necho 'hello'\n").unwrap();
         install_hook(&dir.0, "post-commit", bin).unwrap();
-        let appended = fs::read_to_string(&post_commit).unwrap();
-        assert!(appended.starts_with("#!/bin/sh\necho 'hello'\n# >>> traz post-commit >>>"));
+        let block = hook_block("post-commit", bin);
+        assert_eq!(
+            fs::read_to_string(&post_commit).unwrap(),
+            format!("#!/bin/sh\n{block}echo 'hello'\n")
+        );
 
         // The hook an older traz wrote is replaced, not run twice.
         fs::write(
@@ -1413,9 +1410,8 @@ mod tests {
 
         let pre_push = fs::read_to_string(hooks.join("pre-push")).unwrap();
         assert!(
-            pre_push.starts_with(
-                "#!/bin/sh\necho 'running user tests'\nnpm test\n# >>> traz pre-push >>>"
-            ),
+            pre_push.starts_with("#!/bin/sh\n# >>> traz pre-push >>>")
+                && pre_push.ends_with("<<<\necho 'running user tests'\nnpm test\n"),
             "{pre_push}"
         );
         assert!(
@@ -1444,7 +1440,8 @@ mod tests {
         install_hook(&dir.0, "post-commit", bin).unwrap();
         let upgraded = fs::read_to_string(hooks.join("post-commit")).unwrap();
         assert!(
-            upgraded.starts_with("#!/bin/sh\r\necho mine\r\n# >>> traz post-commit >>>"),
+            upgraded.starts_with("#!/bin/sh\r\n# >>> traz post-commit >>>")
+                && upgraded.ends_with("<<<\necho mine\r\n"),
             "{upgraded:?}"
         );
         assert!(!upgraded.contains("2>/dev/null || true"));
@@ -1486,44 +1483,151 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_failing_hook_still_fails_after_traz_is_added() {
+    /// A repository with a commit and a remote. Its hooks note that they ran, with the
+    /// first word of their input, and then do `end`. traz's part is in them, with a traz
+    /// that only notes how it was called.
+    fn repo_with_hooks(end: &str) -> TempDir {
         let dir = repo();
         commit(&dir.0, "a.txt", "one\n", "first");
-        let remote = dir.0.join("remote.git");
-        run_git(&dir.0, &["init", "-q", "--bare", remote.to_str().unwrap()]);
-        run_git(
-            &dir.0,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
-        // A check that fails by its last command's status, not `exit 1`.
-        fs::write(
-            dir.0.join(".git/hooks/pre-push"),
-            "#!/bin/sh\ntest -f must-exist\n",
-        )
-        .unwrap();
-        install_hooks(&dir.0, &dir.0.join("no-such-traz")).unwrap();
+        // Git does not track what is in here.
+        let inside = dir.0.join(".git");
+        run_git(&inside, &["init", "-q", "--bare", "remote.git"]);
+        run_git(&dir.0, &["remote", "add", "origin", ".git/remote.git"]);
+        for name in HOOK_NAMES {
+            let hook =
+                format!("#!/bin/sh\nread -r input _\necho my {name} $input >>.git/noted\n{end}\n");
+            fs::write(inside.join("hooks").join(name), hook).unwrap();
+        }
+        let traz = inside.join("traz");
+        // The fifth word is the type of an event.
+        write_script(&traz, "#!/bin/sh\necho traz $1 $5 >>.git/noted\n");
+        install_hooks(&dir.0, &traz).unwrap();
+        dir
+    }
 
-        let push = Command::new("git")
-            .args(["push", "-q", "origin", "HEAD:main"])
-            .current_dir(&dir.0)
-            // If a real traz is on the PATH, keep it away from real data.
-            .env("TRAZ_DB", dir.0.join("hook-test.db"))
-            .output()
-            .unwrap();
-        assert!(
-            !push.status.success(),
-            "the user's check must still block the push"
-        );
-        let refs = Command::new("git")
-            .args(["branch", "--list"])
-            .current_dir(&remote)
-            .output()
-            .unwrap();
-        assert!(
-            String::from_utf8_lossy(&refs.stdout).trim().is_empty(),
-            "nothing was pushed"
-        );
+    /// What the hooks of [`repo_with_hooks`] noted, as soon as it is `count` lines: that of
+    /// a merge runs traz in the background.
+    fn noted(dir: &TempDir, count: usize) -> Vec<String> {
+        let start = std::time::Instant::now();
+        loop {
+            let text = fs::read_to_string(dir.0.join(".git/noted")).unwrap_or_default();
+            if text.lines().count() >= count || start.elapsed().as_secs() >= 20 {
+                return text.lines().map(str::to_owned).collect();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn a_hook_that_ends_early_still_runs_traz() {
+        for end in ["", "exit 0", "exec true", "trap : EXIT"] {
+            let dir = repo_with_hooks(end);
+            run_git(&dir.0, &["checkout", "-q", "-b", "other"]);
+            commit(&dir.0, "a.txt", "two\n", "second");
+            run_git(&dir.0, &["push", "-q", "origin", "other"]);
+            run_git(&dir.0, &["checkout", "-q", "main"]);
+            run_git(&dir.0, &["merge", "-q", "other"]);
+
+            let mut noted = noted(&dir, 10);
+            let merge = noted.len().saturating_sub(2);
+            noted[merge..].sort();
+            let expected = [
+                "traz add branch_switch",
+                "my post-checkout",
+                "traz capture",
+                "my post-commit",
+                "my pre-push refs/heads/other",
+                "traz add pre_push",
+                "traz add branch_switch",
+                "my post-checkout",
+                "my post-merge",
+                "traz capture",
+            ];
+            assert_eq!(noted, expected, "{end:?}");
+        }
+    }
+
+    #[test]
+    fn a_failing_hook_still_fails_after_traz_is_added() {
+        // Also by the status of the last command.
+        for end in ["false", "exit 3", "exec false", "set -e; false; true"] {
+            let dir = repo_with_hooks(end);
+            let push = Command::new("git")
+                .args(["push", "-q", "origin", "main"])
+                .current_dir(&dir.0)
+                .output()
+                .unwrap();
+            assert!(
+                !push.status.success(),
+                "{end:?}: the user's check must still block the push"
+            );
+            assert_eq!(noted(&dir, 1), ["my pre-push refs/heads/main"], "{end:?}");
+            let refs = run_git(&dir.0.join(".git/remote.git"), &["branch", "--list"]);
+            assert_eq!(refs, "", "{end:?}: nothing was pushed");
+        }
+    }
+
+    /// Older versions added their part below the commands in the hook.
+    #[test]
+    fn traz_moves_above_commands_that_can_end_the_hook() {
+        let dir = repo();
+        let bin = Path::new("/usr/local/bin/traz");
+        install_hooks(&dir.0, bin).unwrap();
+        let hook = dir.0.join(".git/hooks/post-commit");
+        let block = hook_block("post-commit", bin);
+        let is_on = || installed_hooks(&dir.0).unwrap()[0];
+        for (first, own) in [
+            ("#!/bin/sh\n", "make\nexit 0\n"),
+            (
+                "#!/usr/bin/env -S LANG=C bash -e\n",
+                "# mine\n\nexec make\n",
+            ),
+            ("", "exit\n"),
+        ] {
+            fs::write(&hook, format!("{first}{own}{block}")).unwrap();
+            assert_eq!(is_on(), ("post-commit", false), "{own}");
+            install_hook(&dir.0, "post-commit", bin).unwrap();
+            let moved = fs::read_to_string(&hook).unwrap();
+            assert_eq!(moved, format!("{first}{block}{own}"));
+            assert_eq!(is_on(), ("post-commit", true), "{own}");
+        }
+    }
+
+    #[test]
+    fn a_hook_in_another_language_is_left_alone() {
+        let dir = repo();
+        let bin = Path::new("/usr/local/bin/traz");
+        let hook = dir.0.join(".git/hooks/pre-push");
+        for first in [
+            "#!/usr/bin/env python3",
+            "#!/usr/bin/env -S node --no-warnings",
+            "#!/usr/bin/perl",
+        ] {
+            let own = format!("{first}\nprint('mine')\n");
+            // An older version added its part, which is an error in there.
+            let broken = format!("{own}{}", hook_block("pre-push", bin));
+            for before in [&own, &broken] {
+                fs::write(&hook, before).unwrap();
+                let on = || {
+                    let hooks = installed_hooks(&dir.0).unwrap();
+                    hooks.iter().filter(|(_, on)| *on).count()
+                };
+                let error = install_hooks(&dir.0, bin).unwrap_err().to_string();
+                assert!(error.contains("pre-push is not a shell script"), "{error}");
+                assert!(error.ends_with("The other hooks are installed"), "{error}");
+                assert_eq!(fs::read_to_string(&hook).unwrap(), own);
+                assert_eq!(on(), 3);
+                // Somebody adds it by hand.
+                let by_hand = format!("{own}run('traz')\n");
+                fs::write(&hook, by_hand).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                assert_eq!(on(), 4);
+            }
+        }
     }
 
     #[cfg(unix)]

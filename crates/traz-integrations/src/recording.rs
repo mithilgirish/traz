@@ -226,7 +226,7 @@ impl Repository {
 mod tests {
     use super::*;
     use crate::claude_settings::{Live, install_claude_hooks, settings_path};
-    use crate::git::install_hooks;
+    use crate::git::{hook_block, install_hooks};
     use chrono::TimeDelta;
     use std::fs;
     use std::process::Command;
@@ -391,6 +391,22 @@ mod tests {
         assert_eq!(missed(dir, &[&second]), None);
         written(dir, 20);
         assert_eq!(missed(dir, &[&second]), Some(Stopped::Commits));
+    }
+
+    /// Older versions of traz added their part at the end, where not every hook gets to.
+    #[test]
+    fn a_hook_that_ends_before_traz_is_reported_until_traz_init_runs() {
+        let dir = repository();
+        let dir = dir.path();
+        let first = commit(dir, 300);
+        let second = commit(dir, 200);
+        let traz = Path::new("/opt/traz");
+        let hook = format!("#!/bin/sh\nexit 0\n{}", hook_block(HOOK, traz));
+        write_hook(dir, ".git/hooks", &hook);
+        assert_eq!(missed(dir, &[&first]), Some(Stopped::Commits));
+        assert_eq!(missed(dir, &[&second, &first]), None, "it got there");
+        install_hooks(dir, traz).unwrap();
+        assert_eq!(missed(dir, &[&first]), None);
     }
 
     /// Say after an undo, a rewind or a compress.
