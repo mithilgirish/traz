@@ -21,12 +21,15 @@
 //! A query that fails stops the run: an error comes back quickly, so timing it
 //! would look like a speedup.
 
+mod history;
+
 use criterion::{BenchmarkId, Criterion, SamplingMode, criterion_group, criterion_main};
+use history::{BENCH_BRANCH, Rng, seed, semantic_available};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::runtime::Runtime;
-use traz_core::{Event, OutputFormat};
-use traz_db::{Db, SearchFilters};
+use traz_core::OutputFormat;
+use traz_db::SearchFilters;
 
 /// Dimensions of all-MiniLM-L6-v2, the model traz uses.
 const EMBEDDING_DIM: usize = 384;
@@ -34,22 +37,6 @@ const DEFAULT_SCALES: &[usize] = &[1_000, 10_000];
 /// Results asked for: the default of `traz search` and of `traz_context`.
 const LIMIT: u32 = 10;
 
-const TOOLS: &[&str] = &["claude-code", "git", "cursor", "codex", "cli"];
-const TYPES: &[&str] = &[
-    "commit", "bug_fix", "feature", "refactor", "decision", "debug", "test",
-];
-/// The branch the branch-scoped benchmarks query: an active feature branch,
-/// cut from main after three quarters of the history.
-const BENCH_BRANCH: &str = "feature/search";
-/// Feature branches with events throughout the history.
-const OTHER_BRANCHES: &[&str] = &[
-    "feature/mcp-tools",
-    "fix/windows-paths",
-    "feature/tui",
-    "fix/backup-restore",
-    "docs/site",
-    "feature/embeddings",
-];
 /// Benchmark name, query, and whether the query finds anything.
 const KEYWORD_QUERIES: &[(&str, &str, bool)] = &[
     ("one_term", "authentication", true),
@@ -57,58 +44,6 @@ const KEYWORD_QUERIES: &[(&str, &str, bool)] = &[
     ("rare_term", "#42", true),
     ("no_match", "kubernetes", false),
 ];
-const SUBJECTS: &[&str] = &[
-    "authentication",
-    "token refresh",
-    "database migration",
-    "FTS5 index",
-    "embedding cache",
-    "MCP handshake",
-    "backup restore",
-    "branch detection",
-    "redaction regex",
-    "TUI layout",
-    "REST endpoint",
-    "git hook",
-    "config loader",
-    "release pipeline",
-    "Windows path handling",
-    "rate limiter",
-];
-const VERBS: &[&str] = &[
-    "Fix", "Add", "Refactor", "Speed up", "Document", "Test", "Remove", "Rework",
-];
-const DETAILS: &[&str] = &[
-    "The previous approach failed when the connection was reused across requests.",
-    "Callers now get an actionable error instead of a panic.",
-    "This keeps the hot path allocation-free and halves the latency.",
-    "Covered by a regression test that reproduces the original report.",
-    "The old behaviour is kept behind a flag for one release.",
-    "Benchmarks showed the cache was never hit after a restart.",
-    "Windows uses a different separator, so paths are normalised first.",
-    "Agents can now call this without an interactive prompt.",
-];
-
-/// Small deterministic generator, so every run seeds the same history.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        // xorshift64*
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
-        items[(self.next() % items.len() as u64) as usize]
-    }
-
-    fn unit(&mut self) -> f32 {
-        (self.next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
-    }
-}
 
 fn scales() -> Vec<usize> {
     match std::env::var("TRAZ_BENCH_SCALES") {
@@ -125,103 +60,31 @@ fn scales() -> Vec<usize> {
     }
 }
 
-fn semantic_available() -> bool {
-    if std::env::var_os("TRAZ_BENCH_SKIP_SEMANTIC").is_some() {
-        eprintln!("search_bench: TRAZ_BENCH_SKIP_SEMANTIC is set, skipping semantic benchmarks");
-        return false;
+/// Give each of the `n` events in the database at `path` a random unit vector.
+async fn add_vectors(path: &Path, n: usize) {
+    let mut rng = Rng(0x7EC7_0A5E ^ n as u64);
+    let mut unit = || (rng.number() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+    let raw = libsql::Builder::new_local(path.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    let conn = raw.connect().unwrap();
+    let tx = conn.transaction().await.unwrap();
+    let created_at = chrono::Utc::now().to_rfc3339();
+    for id in 1..=n as i64 {
+        let mut v: Vec<f32> = (0..EMBEDDING_DIM).map(|_| unit()).collect();
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter_mut().for_each(|x| *x /= norm);
+        let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+        tx.execute(
+            "INSERT INTO event_embeddings (event_id, vector, model_version, created_at)
+             VALUES (?1, ?2, 'synthetic', ?3)",
+            libsql::params![id, bytes, created_at.clone()],
+        )
+        .await
+        .unwrap();
     }
-    if !traz_embeddings::is_embedding_model_downloaded() {
-        eprintln!(
-            "search_bench: embedding model not downloaded, skipping semantic benchmarks \
-             (run `traz init --with-embeddings` to include them)"
-        );
-        return false;
-    }
-    true
-}
-
-fn make_event(rng: &mut Rng, i: usize, n: usize) -> Event {
-    let subject = rng.pick(SUBJECTS);
-    let title = format!("{} {} (#{})", rng.pick(VERBS), subject, i);
-    let summary = format!(
-        "{} {} Touches the {} code.",
-        rng.pick(DETAILS),
-        rng.pick(DETAILS),
-        subject
-    );
-    let files = vec![
-        format!(
-            "crates/traz-{}/src/lib.rs",
-            rng.pick(&["db", "core", "mcp", "cli"])
-        ),
-        format!("docs/{}.md", subject.replace(' ', "_")),
-    ];
-    // One event every ten minutes, ending now, oldest first.
-    let timestamp = chrono::Utc::now() - chrono::Duration::minutes(10 * (n - i) as i64);
-    // Half of history on main, the rest on feature branches. The benchmarked
-    // branch starts late, so finding its ancestors walks through the events on
-    // main before it, as it does for a real branch.
-    let branch = match rng.next() % 4 {
-        0 | 1 => "main",
-        2 if i >= n / 4 * 3 => BENCH_BRANCH,
-        _ => rng.pick(OTHER_BRANCHES),
-    };
-    Event::new(
-        rng.pick(TOOLS).to_string(),
-        rng.pick(TYPES).to_string(),
-        title,
-        Some(summary),
-        Some(files),
-        Some(timestamp),
-    )
-    .with_branch(Some(branch.to_string()))
-}
-
-/// Create a database at `path` holding `n` events and, if `with_vectors`,
-/// one synthetic embedding per event.
-async fn seed(path: &Path, n: usize, with_vectors: bool) -> Db {
-    let started = Instant::now();
-    let mut db = Db::open(path).await.expect("open bench database");
-    // Seed without the model: vectors are written below.
-    db.config.embeddings_enabled = false;
-
-    let mut rng = Rng(0x7A2A_5EED ^ n as u64);
-    for i in 0..n {
-        db.insert_event(&make_event(&mut rng, i, n))
-            .await
-            .expect("insert event");
-    }
-
-    if with_vectors {
-        let raw = libsql::Builder::new_local(path.to_str().unwrap())
-            .build()
-            .await
-            .unwrap();
-        let conn = raw.connect().unwrap();
-        let tx = conn.transaction().await.unwrap();
-        let created_at = chrono::Utc::now().to_rfc3339();
-        for id in 1..=n as i64 {
-            let mut v: Vec<f32> = (0..EMBEDDING_DIM).map(|_| rng.unit()).collect();
-            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            v.iter_mut().for_each(|x| *x /= norm);
-            let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
-            tx.execute(
-                "INSERT INTO event_embeddings (event_id, vector, model_version, created_at)
-                 VALUES (?1, ?2, 'synthetic', ?3)",
-                libsql::params![id, bytes, created_at.clone()],
-            )
-            .await
-            .unwrap();
-        }
-        tx.commit().await.unwrap();
-    }
-
-    eprintln!(
-        "search_bench: seeded {n} events{} in {:.1?}",
-        if with_vectors { " with vectors" } else { "" },
-        started.elapsed()
-    );
-    db
+    tx.commit().await.unwrap();
 }
 
 fn bench_search(c: &mut Criterion) {
@@ -240,7 +103,10 @@ fn bench_search(c: &mut Criterion) {
 
     for n in scales() {
         let path = dir.path().join(format!("bench-{n}.db"));
-        let mut db = rt.block_on(seed(&path, n, semantic));
+        let mut db = rt.block_on(seed(&path, n));
+        if semantic {
+            rt.block_on(add_vectors(&path, n));
+        }
         let all = SearchFilters::default();
         let branch_only = SearchFilters {
             branch_names: Some(vec![BENCH_BRANCH, "main"]),

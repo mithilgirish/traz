@@ -1,0 +1,43 @@
+# The numbers of docs/PERFORMANCE.md. They are in the summary of the run.
+name: Performance
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/performance.yml
+      - crates/traz-cli/benches/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: Measure (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust
+      - name: Download the embedding model
+        run: cargo run --release -- init --with-embeddings --yes --no-tools --no-hooks
+      - name: Name the hardware
+        run: |
+          node -p '
+            const os = require("os");
+            const [cpu, memory] = [os.cpus(), Math.round(os.totalmem() / 2 ** 30)];
+            `## ${process.env.RUNNER_OS}: ${cpu[0].model.trim()}, ${cpu.length} threads, ${memory} GB\n`
+          ' | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Measure
+        run: cargo bench -p traz --bench performance | tee -a "$GITHUB_STEP_SUMMARY"

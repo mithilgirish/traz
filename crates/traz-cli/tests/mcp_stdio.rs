@@ -4,7 +4,6 @@
 mod client;
 
 use std::collections::BTreeSet;
-use std::fs;
 
 use client::{Client, NAME, Project};
 use serde_json::{Value, json};
@@ -176,7 +175,7 @@ fn a_message_that_cannot_be_read_does_not_end_the_connection() {
 #[test]
 fn only_answers_are_on_stdout() {
     let project = Project::new();
-    fs::write(project.memory().with_file_name("config.toml"), "api_port =").unwrap();
+    project.configure("api_port =");
     let mut traz = project.mcp();
     traz.env("TRAZ_EXPERIMENTAL", "1");
     let mut client = Client::connect(traz);
