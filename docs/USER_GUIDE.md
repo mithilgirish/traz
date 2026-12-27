@@ -31,7 +31,7 @@ After `traz init`, these are recorded without you doing anything:
 | An agent calling `traz_add` | What the agent chose | The title, summary and files it passed (the project rules ask for all three) |
 | Branch switches and pushes | `branch_switch`, `pre_push` | Where you switched from and to; what was pushed |
 
-The git hooks never stop git, and keep your own hooks' results: if traz fails, the error goes to `.git/traz-hooks.log` and `traz doctor` shows the last one. Recording a commit takes a fraction of a second; a pull's commits are recorded in the background.
+The git hooks never stop git, and keep your own hooks' results: if traz fails, the error goes to `.git/traz-hooks.log` and `traz doctor` shows the last one. Recording a commit takes a fraction of a second; a pull's commits are recorded in the background. If you have a hook that is not a shell script, but written in Python or Node for example, traz leaves it alone, and `traz setup git` shows what to run in it.
 
 Some changes run no hook that sees the new commits: `git pull --rebase` (or `pull.rebase = true`), the first pull into an empty clone, and `git clone` itself. PRs that GitHub rebases or squashes get new commit hashes, so they are recorded as new commits. If git is set to use a shared hooks folder (`core.hooksPath`, as with husky), traz does not install its hooks there; it tells you what to add instead.
 
@@ -415,7 +415,7 @@ A git hook can disappear without a word, for example when another tool replaces 
 
 | What Cuby says | What happened |
 |---|---|
-| “I can't see your commits. Run traz init” | The git hook that records commits is gone, or is not executable (macOS and Linux). |
+| “I can't see your commits. Run traz init” | The git hook that records commits is gone, is not executable (macOS and Linux), or ends before it gets to traz's part, which older versions put last. |
 | “I can't see your commits. Run traz doctor” | git uses the hooks in another folder (`core.hooksPath`, as husky sets it), and they don't run traz. |
 | “I missed your last commit. Run traz capture” | The hook failed. `.git/traz-hooks.log` says why. |
 | “I can't see everything Claude Code does. Run traz setup claude” | Some of traz's hooks for Claude Code are missing. |

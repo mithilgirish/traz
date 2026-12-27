@@ -740,10 +740,46 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// The traz part of hook `name`, between markers so it can be found and
-/// replaced. It runs `traz_bin` (falling back to `traz` on the PATH, for
-/// when the binary moves), logs failures to `.git/traz-hooks.log`, and
-/// never fails the git command.
+/// The lines around the traz part of hook `name`, so it can be found and
+/// replaced.
+fn markers(name: &str) -> (String, String) {
+    (
+        format!("# >>> traz {name} >>>"),
+        format!("# <<< traz {name} <<<"),
+    )
+}
+
+/// Whether hook `text` is a script for a shell that understands traz's part.
+/// Without a `#!` line, git runs it with `sh`.
+fn is_for_a_shell(text: &str) -> bool {
+    let first = text.lines().next().unwrap_or_default();
+    let mut words = first
+        .strip_prefix("#!")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|word| word.rsplit('/').next().unwrap_or(word));
+    // `env` finds the program, and can have options and variables before it.
+    let program =
+        words.find(|word| *word != "env" && !word.starts_with('-') && !word.contains('='));
+    program.is_none_or(|program| {
+        let shells = ["sh", "bash", "dash", "ash", "ksh", "mksh", "zsh"];
+        shells.contains(&program.trim_end_matches(".exe"))
+    })
+}
+
+/// Whether the `text` of hook `name` runs traz for sure. Commands above traz's
+/// part can end the hook, and in a script for another program it is an error.
+pub(crate) fn gets_to_traz(text: &str, name: &str) -> bool {
+    let Some((above, _)) = text.split_once(&markers(name).0) else {
+        return text.contains("traz");
+    };
+    let is_command = |line: &str| !line.trim().is_empty() && !line.starts_with('#');
+    is_for_a_shell(text) && !above.lines().any(is_command)
+}
+
+/// The traz part of hook `name`, which goes above all commands in it. It runs
+/// `traz_bin` (falling back to `traz` on the PATH, for when the binary moves),
+/// logs failures to `.git/traz-hooks.log`, and never fails the git command.
 pub fn hook_block(name: &str, traz_bin: &Path) -> String {
     let action = match name {
         "post-commit" => "run capture",
@@ -770,19 +806,15 @@ pub fn hook_block(name: &str, traz_bin: &Path) -> String {
              # Strip credentials embedded in the remote URL (https://user:token@host/...).\n\
              remote=$(printf '%s' \"$2\" | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://)[^/]*@#\\1#')\n\
              commits=$(git log \"$1/$branch..HEAD\" --oneline 2>/dev/null | head -10)\n\
-             # A push the hook's own checks rejected is not recorded.\n\
-             [ \"$__traz_rc\" = 0 ] && run add --tool git --event-type pre_push \\\n  \
+             run add --tool git --event-type pre_push \\\n  \
              --title \"Pushed $branch to ${remote:-$1}\" \\\n  \
              --summary \"${commits:-No new commits, or no upstream branch.}\""
         }
         other => panic!("traz does not install a {other} hook"),
     };
-    format!(
-        "# >>> traz {name} >>>\n\
-         # traz records this in your engineering timeline. Failures are logged\n\
-         # to .git/traz-hooks.log and never stop git; the hook's own exit\n\
-         # status (from any commands above this block) is kept.\n\
-         __traz_rc=$?\n\
+    // In a shell of its own, so nothing in it changes or ends what is below.
+    let record = format!(
+        "(\n\
          TRAZ={bin}; [ -x \"$TRAZ\" ] || TRAZ=traz\n\
          run() {{\n  \
            if ! out=$(\"$TRAZ\" \"$@\" 2>&1 >/dev/null); then\n    \
@@ -791,9 +823,33 @@ pub fn hook_block(name: &str, traz_bin: &Path) -> String {
            fi\n\
          }}\n\
          {action}\n\
-         (exit $__traz_rc)\n\
-         # <<< traz {name} <<<\n",
+         ) || true",
         bin = shell_quote(traz_bin),
+    );
+    let part = if name == "pre-push" {
+        format!(
+            "# Only a push that the commands below allow is recorded. So they run first:\n\
+             # the hook starts itself again, and that time leaves out this part.\n\
+             if [ -n \"${{TRAZ_PRE_PUSH-}}\" ]; then\n\
+             unset TRAZ_PRE_PUSH\n\
+             else\n\
+             __traz_rc=0\n\
+             TRAZ_PRE_PUSH=1 \"$0\" \"$@\" || __traz_rc=$?\n\
+             [ \"$__traz_rc\" = 0 ] && {record}\n\
+             exit $__traz_rc\n\
+             fi"
+        )
+    } else {
+        record
+    };
+    let (begin, end) = markers(name);
+    format!(
+        "{begin}\n\
+         # traz records this in your engineering timeline. Failures are logged\n\
+         # to .git/traz-hooks.log and never stop git. Keep this part above your\n\
+         # own commands: one of them can end the hook.\n\
+         {part}\n\
+         {end}\n"
     )
 }
 
@@ -886,46 +942,55 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<()> {
         })
 }
 
-/// Write traz's block into hook file `hook_path`: replace an earlier traz
-/// block, remove a script an older traz added, and keep everything else
-/// (appending the block to an existing hook, or creating the hook).
+/// Write traz's block into hook file `hook_path`, above the commands in it, or
+/// create the hook. An earlier traz block and a script an older traz added are
+/// removed, and everything else is kept.
 fn write_hook(hook_path: &Path, name: &str, block: &str) -> Result<()> {
-    let begin = format!("# >>> traz {name} >>>");
-    let end = format!("# <<< traz {name} <<<");
     if std::fs::symlink_metadata(hook_path).is_ok_and(|m| m.file_type().is_symlink()) {
         anyhow::bail!(
             "{} is a link to another file, so traz left it unchanged",
             hook_path.display()
         );
     }
-    let existing = without_legacy(&read_existing(hook_path)?, name);
-
-    let content = match (existing.find(&begin), existing.find(&end)) {
+    let existing = read_existing(hook_path)?;
+    let mut own = without_legacy(&existing, name);
+    let (begin, end) = markers(name);
+    match (own.find(&begin), own.find(&end)) {
         (Some(b), Some(e)) if e > b => {
-            let after = e + end.len();
-            let after = after + usize::from(existing[after..].starts_with('\n'));
-            format!("{}{}{}", &existing[..b], block, &existing[after..])
+            let after = &own[e + end.len()..];
+            let line_end = ["\r\n", "\n"].iter().find(|it| after.starts_with(**it));
+            let after = &after[line_end.map_or(0, |it| it.len())..];
+            own = format!("{}{after}", &own[..b]);
         }
-        (None, None) => {
-            let rest = existing.trim();
-            if rest.is_empty() || (rest.starts_with("#!") && !rest.contains('\n')) {
-                format!("#!/bin/sh\n{block}")
-            } else {
-                let mut content = existing.clone();
-                if !content.ends_with('\n') {
-                    content.push('\n');
-                }
-                content.push_str(block);
-                content
-            }
-        }
+        (None, None) => {}
         _ => anyhow::bail!(
             "{} has an incomplete traz section (one of its `# >>> traz` / \
              `# <<< traz` lines is missing); remove what is left of it and run \
              `traz init` again",
             hook_path.display()
         ),
+    }
+    if !is_for_a_shell(&own) {
+        // Older versions added their part anyway, and so broke the hook.
+        if own != existing {
+            write_atomic(hook_path, &own)?;
+        }
+        anyhow::bail!(
+            "{} is not a shell script, so traz did not add its part. `traz setup git` \
+             shows what that does",
+            hook_path.display()
+        );
+    }
+
+    let (first, rest) = if own.trim().is_empty() {
+        ("#!/bin/sh", "")
+    } else if own.starts_with("#!") {
+        own.split_once('\n').unwrap_or((own.as_str(), ""))
+    } else {
+        ("", &*own)
     };
+    let line_end = if first.is_empty() { "" } else { "\n" };
+    let content = format!("{first}{line_end}{block}{rest}");
     if content != existing {
         write_atomic(hook_path, &content)?;
     }
@@ -998,13 +1063,27 @@ pub fn install_hooks(repo_path: &Path, traz_bin: &Path) -> Result<Vec<std::path:
             traz_bin.display()
         );
     }
-    HOOK_NAMES
-        .iter()
-        .map(|name| install_hook(repo_path, name, traz_bin))
-        .collect()
+    let mut paths = Vec::new();
+    let mut problems = Vec::new();
+    for name in HOOK_NAMES {
+        match install_hook(repo_path, name, traz_bin) {
+            Ok(path) => paths.push(path),
+            Err(e) => problems.push(format!("{e:#}. ")),
+        }
+    }
+    if !problems.is_empty() {
+        let others = if paths.is_empty() {
+            ""
+        } else {
+            "The other hooks are installed"
+        };
+        anyhow::bail!("{}{others}", problems.concat());
+    }
+    Ok(paths)
 }
 
-/// Which of [`HOOK_NAMES`] are installed in the repository at `repo_path`.
+/// Which of [`HOOK_NAMES`] are installed in the repository at `repo_path`, and
+/// run traz. Those of the first versions have no marker and are out of date.
 pub fn installed_hooks(repo_path: &Path) -> Result<Vec<(&'static str, bool)>> {
     let dir = hooks_dir(repo_path)?;
     Ok(HOOK_NAMES
@@ -1012,8 +1091,12 @@ pub fn installed_hooks(repo_path: &Path) -> Result<Vec<(&'static str, bool)>> {
         .map(|name| {
             let path = dir.join(name);
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let is_there = text.contains(&format!("# >>> traz {name} >>>"));
-            (*name, is_there && git_runs(&path))
+            // To a script for another program, the user can only add it by hand.
+            let is_there = text.contains(&markers(name).0) || !is_for_a_shell(&text);
+            (
+                *name,
+                is_there && gets_to_traz(&text, name) && git_runs(&path),
+            )
         })
         .collect())
 }

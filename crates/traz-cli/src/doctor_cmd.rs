@@ -437,9 +437,10 @@ async fn look_at_recording(config: &TrazConfig, db: Option<&Db>, findings: &mut 
             None => {
                 let missing = list(&hooks, false);
                 findings.to_do.push(format!(
-                    "Git hooks are missing ({missing}). `traz init` installs them."
+                    "Git hooks are missing, or can end before they run traz ({missing}). `traz init` \
+                     puts that right."
                 ));
-                format!("{YELLOW}⚠ Missing: {missing}{RESET}")
+                format!("{YELLOW}⚠ Missing or out of date: {missing}{RESET}")
             }
         },
         Err(e) => {

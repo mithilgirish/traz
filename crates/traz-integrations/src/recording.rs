@@ -12,7 +12,7 @@ use traz_core::TrazConfig;
 use traz_db::{BackupKind, Db};
 
 use crate::claude_settings::installed_claude_hooks;
-use crate::git::{custom_hooks_path, failure, git_in, git_runs};
+use crate::git::{custom_hooks_path, failure, gets_to_traz, git_in, git_runs};
 
 /// What traz does not record any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,11 +139,13 @@ impl Repository {
             Err(_) => return None,
         };
         match hook {
-            Some(hook) if hook.contains("traz") => {
-                return self.failed(recorded).then_some(Stopped::LastCommit);
+            Some(hook) if hook.contains("traz") && self.failed(recorded) => {
+                return Some(Stopped::LastCommit);
             }
-            // The hook of another program can run traz, too. Then the last
-            // commit is in the memory.
+            Some(hook) if gets_to_traz(&hook, HOOK) => return None,
+            // The hook of another program can run traz, too, and commands above
+            // traz's part need not end the hook. Then the last commit is in the
+            // memory.
             Some(_) if !self.misses_a_commit(recorded) => return None,
             _ => {}
         }

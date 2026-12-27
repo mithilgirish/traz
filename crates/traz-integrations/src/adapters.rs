@@ -169,7 +169,8 @@ pub fn setup_instructions(tool: &str) -> Result<String> {
                  --no-hooks` skips them). They record every commit, the commits a\n\
                  pull brings in (for example PRs merged on GitHub), branch switches\n\
                  and pushes. A failure never stops git; it is logged to\n\
-                 .git/traz-hooks.log and shown by `traz doctor`.\n\n\
+                 .git/traz-hooks.log and shown by `traz doctor`. Each part goes above\n\
+                 the commands of a hook, right after its first line (`#!/bin/sh`).\n\n\
                  {blocks}"
             ))
         }
