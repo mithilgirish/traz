@@ -774,12 +774,12 @@ fn interpreter(line: &str) -> &str {
                 word => break word,
             }
         },
-        // The path can have spaces.
-        _ => line.split(" -").next(),
+        // The path can have spaces, and `busybox sh` runs `sh`.
+        _ => (line.split_whitespace())
+            .take_while(|word| !word.starts_with('-'))
+            .last(),
     };
-    let name = program(path.unwrap_or_default());
-    // As in `busybox sh`.
-    name.rsplit(' ').next().unwrap_or(name)
+    program(path.unwrap_or_default())
 }
 
 /// Whether hook `text` is a script for one of [`SHELLS`]. Without a `#!` line, git
@@ -2088,6 +2088,11 @@ mod tests {
             "make",
             "#!/bin/sh",
             "#! /usr/local/bin/bash-5.2 -e",
+            "#!/bin/sh ",
+            "#!/bin/sh\t-e",
+            "#!/bin/bash  -e",
+            "#!/usr/bin/env  bash ",
+            "#!/bin/sh\r\nmake\r\n",
             "#!/bin/ksh93",
             "#!/bin/lksh",
             "#!/bin/bash-static",
