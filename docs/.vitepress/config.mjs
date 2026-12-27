@@ -61,7 +61,8 @@ export default defineConfig({
       {
         text: 'Under the Hood',
         items: [
-          { text: 'Architecture', link: '/ARCHITECTURE' }
+          { text: 'Architecture', link: '/ARCHITECTURE' },
+          { text: 'Performance', link: '/PERFORMANCE' }
         ]
       }
     ],
