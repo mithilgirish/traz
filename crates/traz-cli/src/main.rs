@@ -39,6 +39,8 @@ mod init_cmd;
 mod links;
 mod note_cmd;
 mod prompt_cmd;
+#[cfg(test)]
+mod reference;
 mod safety_cmd;
 mod screen;
 mod scrub_cmd;
