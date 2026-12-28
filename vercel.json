@@ -1,5 +1,8 @@
 {
-  "rewrites": [{ "source": "/:page([\\w-]+)", "destination": "/:page.html" }],
+  "rewrites": [
+    { "source": "/:page([\\w-]+)", "destination": "/:page.html" },
+    { "source": "/:folder(guide|releases)/:page([\\w.-]+)", "destination": "/:folder/:page.html" }
+  ],
   "buildCommand": "cd docs && npm run docs:build",
   "installCommand": "cd docs && npm install",
   "outputDirectory": "docs/.vitepress/dist",

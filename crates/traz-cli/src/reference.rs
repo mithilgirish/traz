@@ -78,7 +78,9 @@ fn option(arg: &Arg) -> (String, String) {
 
     let help = arg.get_long_help().or(arg.get_help());
     let help = help.map(ToString::to_string).unwrap_or_default();
-    let mut help = cell(help.trim_end_matches('.'));
+    // clap takes the full stop off a text of one paragraph only.
+    let paragraphs = help.split("\n\n").map(|text| text.trim_end_matches('.'));
+    let mut help = cell(&paragraphs.collect::<Vec<_>>().join(". "));
     let values = arg.get_possible_values();
     if !values.is_empty() && !arg.is_hide_possible_values_set() {
         let values: Vec<_> = values
