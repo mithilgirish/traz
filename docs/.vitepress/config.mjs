@@ -50,7 +50,7 @@ export default defineConfig({
     sidebar: [
       {
         text: 'Get started',
-        items: [page('USER_GUIDE'), page('why-traz'), page('QUICKSTART'), page('SHARED_MEMORY')]
+        items: [page('USER_GUIDE'), page('why-traz'), page('context-memory'), page('QUICKSTART'), page('SHARED_MEMORY')]
       },
       {
         text: 'Use traz',

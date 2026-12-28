@@ -60,8 +60,9 @@ const tools = [
         </p>
         <h1 class="hero-title">One memory for every AI coding tool.</h1>
         <p class="hero-lede">
-          traz is an open-source MCP server that records your commits and your agents’ work,
-          keeps it on your machine, and hands it to whichever tool you open next.
+          traz is an open-source <a href="/context-memory">context memory</a> and MCP server for AI
+          coding agents. It records your commits and their work, keeps it on your machine, and hands
+          it to whichever tool you open next.
         </p>
 
         <div class="hero-actions">
@@ -460,6 +461,15 @@ code {
   line-height: 1.5;
   color: var(--vp-c-text-2);
   text-wrap: pretty;
+}
+.hero-lede a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--vp-c-divider);
+  text-underline-offset: 4px;
+}
+.hero-lede a:hover {
+  color: var(--vp-c-brand-1);
 }
 
 .hero-actions {

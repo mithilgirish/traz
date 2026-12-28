@@ -1,15 +1,18 @@
 // What search engines and link previews show for each page.
 import { repository, site } from './links.mjs'
-import { releases } from './releases.mjs'
+import { latest, releases } from './releases.mjs'
 
 const image = `${site}/og.png`
 
 const home = {
   name: 'traz',
-  title: 'traz: shared memory for Claude Code, Codex and Grok Build',
+  title: 'traz: context memory for AI tools like Claude Code and Codex',
   description:
-    'traz is a free, open-source MCP server that gives Claude Code, Codex, Grok Build (formerly Cursor) and others one shared memory of your project, locally.',
+    'traz gives AI coding agents a shared context memory of your project: a free, local, open-source MCP server for developers using Claude Code, Codex and others.',
 }
+
+// What people also search for: the package is @traz-dev/traz.
+const otherNames = ['traz AI', 'traz dev', 'traz-dev']
 
 // `name` is the page's name in the sidebar and in the breadcrumb.
 export const pages = {
@@ -38,6 +41,12 @@ export const pages = {
     description:
       'What traz adds to CLAUDE.md, the built-in memory of Claude Code and Codex, and other MCP memory servers, and when you do not need it.',
   },
+  'context-memory.md': {
+    name: 'Context memory',
+    title: 'What is context memory for AI coding agents? | traz',
+    description:
+      'Why AI coding agents forget your project between chats, how a context memory differs from the context window and CLAUDE.md, and how traz keeps one for you.',
+  },
   'guide/recording.md': {
     name: 'What gets recorded',
     title: 'What traz records: commits, agent work and decisions | traz',
@@ -46,7 +55,7 @@ export const pages = {
   },
   'guide/commands.md': {
     name: 'Commands',
-    title: 'The traz commands you need day to day | traz',
+    title: 'traz recent, traz context and other daily commands | traz',
     description:
       'See what happened in your project from the command line: recent work, the whole timeline, a recap of the day, one event with its diff, and context for a chat.',
   },
@@ -180,14 +189,18 @@ function address(relativePath) {
 function structuredData(relativePath, url) {
   if (relativePath === 'index.md') {
     return [
-      { '@type': 'WebSite', name: 'traz', url },
+      { '@type': 'WebSite', name: 'traz', alternateName: otherNames, url },
       {
         '@type': 'SoftwareApplication',
         name: 'traz',
+        alternateName: otherNames,
         description: home.description,
         url,
         image,
         applicationCategory: 'DeveloperApplication',
+        applicationSubCategory: pages['context-memory.md'].name,
+        softwareVersion: latest.version,
+        releaseNotes: address(`releases/${latest.name}.md`),
         operatingSystem: 'Windows, macOS, Linux',
         license: `${repository}/blob/main/LICENSE`,
         downloadUrl: `${repository}/releases/latest`,

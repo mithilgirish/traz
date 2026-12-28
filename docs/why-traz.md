@@ -1,6 +1,6 @@
 # Why traz
 
-Your AI coding tools start each chat knowing the code, but not what happened to it. Some of them now remember things between chats, each one for itself.
+Your AI coding tools start each chat knowing the code, but not what happened to it. Some of them now have a [memory between chats](./context-memory.md), each one for itself.
 
 traz is one memory for the project. It is a timeline of what was done, by you and by your agents, and every tool can read it. So can you.
 

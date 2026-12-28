@@ -1,6 +1,6 @@
 # traz
 
-traz is a local-first engineering memory layer and MCP server. It keeps a timeline of commits, AI agent work and decisions in the project (`.traz/traz.db`, SQLite) and gives it to any AI coding tool through the Model Context Protocol, so the next tool or session starts with the context of the last one.
+traz is a local-first context memory for AI coding agents, and an MCP server. It keeps a timeline of commits, AI agent work and decisions in the project (`.traz/traz.db`, SQLite) and gives it to any AI coding tool through the Model Context Protocol, so the next tool or session starts with the context of the last one.
 
 ## What it records
 - Git commits with their files and diff, and the commits a merge or merging `git pull` brings in (PRs merged on GitHub included), from the git hooks `traz init` installs. Branch switches and pushes too.
@@ -46,6 +46,7 @@ traz_recent, traz_recap, traz_context, traz_search, traz_show, traz_diff, traz_s
 - [Quickstart](https://traz.mithilgirish.dev/QUICKSTART): install and set up
 - [Shared memory](https://traz.mithilgirish.dev/SHARED_MEMORY): hand work between Claude Code, Codex and Grok Build
 - [Why traz](https://traz.mithilgirish.dev/why-traz): how it differs from built-in agent memory and other memory servers, and when it is not needed
+- [Context memory](https://traz.mithilgirish.dev/context-memory): what it is, how it differs from a context window and a rules file, and how traz does it
 - [Documentation](https://traz.mithilgirish.dev/USER_GUIDE): overview of all pages
 - [All commands](https://traz.mithilgirish.dev/guide/all-commands): every command with all of its options
 - [Coding agents](https://traz.mithilgirish.dev/guide/agents), [internal notes](https://traz.mithilgirish.dev/guide/notes), [saved prompts](https://traz.mithilgirish.dev/guide/prompts), [terminal UI](https://traz.mithilgirish.dev/guide/terminal-ui)

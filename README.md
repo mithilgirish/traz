@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Trace. Context. Continuity.</strong><br/>
-  <sub>A local-first engineering memory layer and MCP server that provides AI coding tools with a shared, persistent context architecture.</sub>
+  <sub>A local context memory and MCP server for AI coding tools: one shared timeline of your project for Claude Code, Codex, Grok Build and others.</sub>
 </p>
 
 <p align="center">
