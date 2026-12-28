@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Trace. Context. Continuity.</strong><br/>
-  <sub>A local-first engineering memory layer and MCP server that provides AI coding tools with a shared, persistent context architecture.</sub>
+  <sub>A local context memory and MCP server for AI coding tools: one shared timeline of your project for Claude Code, Codex, Grok Build and others.</sub>
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@
   - [Maintenance Commands](#maintenance-commands)
 - [Terminal User Interface (TUI)](#terminal-user-interface-tui)
 - [Agent Integration (MCP)](#agent-integration-mcp)
-  - [Supported AI Environments](#supported-ai-environments)
+  - [One Command Sets Everything Up](#one-command-sets-everything-up)
   - [Manual MCP Configuration](#manual-mcp-configuration)
 - [Advanced Subsystems](#advanced-subsystems)
   - [Semantic Vector Search](#semantic-vector-search)
@@ -107,7 +107,7 @@ brew install traz
 ### 4. Via Cargo (Build from source)
 Requires a recent stable Rust toolchain (the crates use the 2024 edition, so Rust 1.85 or newer):
 ```bash
-cargo install --git https://github.com/mithilgirish/traz.git --tag v0.1.1 traz
+cargo install --git https://github.com/mithilgirish/traz.git --tag v0.1.2 traz
 ```
 
 > **Windows:** the bundled SQLite (`libsql-ffi`) build script runs `cp`, so Git for Windows' `usr\bin` folder must be on `PATH` while building (for example `C:\Program Files\Git\usr\bin`).
@@ -144,11 +144,11 @@ Running `traz init` performs the following automated steps:
 3. Automatically appends `.traz/` to your `.gitignore` to prevent committing the database to remote version control.
 4. Installs the git hooks and connects your AI tools, as described in [Agent Integration](#agent-integration-mcp).
 
-From v0.1.2, you can also just type `traz` in a new project: it says what it would set up, and asks once.
+You can also just type `traz` in a new project: it says what it would set up, and asks once.
 
 ### Tab completion
 
-From v0.1.2, the Tab key can complete traz's commands and options: `traz se` becomes `traz search`. `traz completions` shows the line to add for zsh, bash, fish and PowerShell. See the [User Guide](./docs/USER_GUIDE.md#tab-completion).
+The Tab key can complete traz's commands and options: `traz se` becomes `traz search`. `traz completions` shows the line to add for zsh, bash, fish and PowerShell. See the [User Guide](./docs/guide/settings.md#tab-completion).
 
 ## Command Line Interface Reference
 
@@ -165,26 +165,26 @@ traz log "traced root cause of memory leak to unbounded queue growth in the work
 **Add Structured Events:**
 Useful for shell aliases or git hooks.
 ```bash
-traz add --tool cursor --event-type bug_fix --title "Fixed auth race condition"
+traz add --tool codex --event-type bug_fix --title "Fixed auth race condition"
 ```
 
-**Write Internal Notes (from v0.1.2):**
+**Write Internal Notes:**
 Rough notes, ideas and to-dos that you and your AI agents can both read and write, kept apart from the timeline. Each has a number, so you can tell an agent "do n3".
 ```bash
 traz note try the new parser on a big repo   # write one down
 traz notes                                   # open the notes page
 traz notes done n3                           # mark one as done
 ```
-See the [User Guide](./docs/USER_GUIDE.md#internal-notes).
+See the [User Guide](./docs/guide/notes.md).
 
-**Look Up an Earlier Prompt (from v0.1.2):**
+**Look Up an Earlier Prompt:**
 traz can save every prompt you give Claude Code, with the start of the reply, the branch and the files it changed. This is off until you turn it on.
 ```bash
 traz prompts on                              # save them from now on
 traz prompts search redis                    # find one again
 traz prompts show p12                        # read it, and see what came of it
 ```
-See the [User Guide](./docs/USER_GUIDE.md#saved-prompts).
+See the [User Guide](./docs/guide/prompts.md).
 
 ### Exploration Commands
 
@@ -234,7 +234,7 @@ Generate a time-bounded summary, commonly used for daily standups or morning syn
 $ traz recap --hours 24
 ```
 
-**See What Your Agents Are Doing (from v0.1.2):**
+**See What Your Agents Are Doing:**
 Which coding agents work on this computer right now, on what and for how long, which one waits for you, and which one crashed.
 ```console
 $ traz agents list
@@ -249,7 +249,7 @@ $ traz agents list
   ✓ Grok Build   completed 1h ago after 12m  [blog · main]
                  Write the release post
 ```
-`traz agents` opens this as a page that updates by itself. See the [User Guide](./docs/USER_GUIDE.md#coding-agents).
+`traz agents` opens this as a page that updates by itself. See the [User Guide](./docs/guide/agents.md).
 
 ### Maintenance Commands
 
@@ -258,7 +258,7 @@ Mark where you are, and later forget what one tool wrote since its own last chec
 ```bash
 traz checkpoint --message "completed auth migration"
 traz rollback                      # back to the CLI's last checkpoint
-traz rollback --tool cursor        # back to Cursor's last checkpoint
+traz rollback --tool codex         # back to Codex's last checkpoint
 ```
 
 **Rewind a Branch:**
@@ -267,7 +267,7 @@ Delete every event recorded after `#42` on the current branch (`--all-branches` 
 traz rewind 42
 ```
 
-From v0.1.2, commands that delete events (`rollback`, `rewind`, `rollup`, `compress`, `delete` and `undo`) list them and ask first. `--yes` skips the question; scripts need it.
+Commands that delete events (`rollback`, `rewind`, `rollup`, `compress`, `delete` and `undo`) list them and ask first. `--yes` skips the question; scripts need it.
 
 **Backups:**
 traz backs up the database before anything deletes events, and keeps the newest 5 automatic backups.
@@ -277,9 +277,9 @@ traz backup --list     # list backups, newest first
 traz restore <backup>  # bring one back (the current state is backed up first)
 ```
 
-From v0.1.2, traz also keeps a daily [safety copy](./docs/USER_GUIDE.md#safety-copies) of each project's memory in your user data folder, because `git clean -xdf` deletes `.traz/` with everything in it. If that happens, `traz init` brings the memory back.
+traz also keeps a daily [safety copy](./docs/guide/backups.md#safety-copies) of each project's memory in your user data folder, because `git clean -xdf` deletes `.traz/` with everything in it. If that happens, `traz init` brings the memory back.
 
-**Remove stored secrets** (from v0.1.2):
+**Remove stored secrets**:
 traz hides secrets before it stores anything. If an older version stored some, this removes them from the database, its backups and its safety copies.
 ```bash
 traz scrub --dry-run   # show what holds secrets
@@ -288,7 +288,7 @@ traz scrub --secret    # also remove a text that traz asks you for
 ```
 
 **Backfill Embeddings:**
-Generate all missing vector embeddings now, for example those of events from before you turned semantic search on. From v0.1.2, the MCP server also adds missing ones while it runs.
+Generate all missing vector embeddings now, for example those of events from before you turned semantic search on. The MCP server also adds missing ones while it runs.
 ```bash
 traz backfill-embeddings
 ```
@@ -305,9 +305,9 @@ The TUI provides:
 - Split-pane navigation of historical checkpoints.
 - Interactive filtering by AI tool, event type, or timestamp.
 - Detailed inspection of specific debug logs or diffs associated with an event.
-- Internal notes with a simple editor, on a page of their own (from v0.1.2; press `Tab`, or run `traz notes`).
-- Your coding agents, live: what each of them is doing, in all your projects (from v0.1.2; press `a`, or run `traz agents`).
-- Cuby's room, which shows what your project did: a book for every decision, a firefly for every fixed bug, and Cuby typing along while Claude Code works (from v0.1.2; press `Shift+Tab`, or run `traz cuby play`).
+- Internal notes with a simple editor, on a page of their own (press `Tab`, or run `traz notes`).
+- Your coding agents, live: what each of them is doing, in all your projects (press `a`, or run `traz agents`).
+- Cuby's room, which shows what your project did: a book for every decision, a firefly for every fixed bug, and Cuby typing along while Claude Code works (press `Shift+Tab`, or run `traz cuby play`).
 
 ## Agent Integration (MCP)
 
@@ -326,16 +326,16 @@ traz init
 |---|---|
 | Claude Code | Registers the MCP server, installs hooks that record each turn that edits files (your prompt, Claude's reply, the files and their diff), adds rules to `CLAUDE.md` |
 | Codex | Registers the MCP server (`codex mcp add`), adds rules to `AGENTS.md` |
-| Grok Build, formerly Cursor (app, and from v0.1.2 `grok` in the terminal) | Adds the server to `~/.cursor/mcp.json`, which it still reads, adds rules to `AGENTS.md` (up to v0.1.1 to `.cursorrules`) |
+| Grok Build, formerly Cursor (app, and `grok` in the terminal) | Adds the server to `~/.cursor/mcp.json`, which it still reads, adds rules to `AGENTS.md` |
 | Antigravity (`agy` CLI and app) | Adds the server to `~/.gemini/config/mcp_config.json` (and to an older `~/.gemini/antigravity/mcp_config.json` that is in use), adds rules to `AGENTS.md` |
 | OpenCode | Adds the server to `~/.config/opencode/opencode.jsonc`, adds rules to `AGENTS.md` |
-| GitHub Copilot (CLI and VS Code), from v0.1.2 | Registers the MCP server (`copilot mcp add`, or in `~/.copilot/mcp-config.json` without the CLI), adds rules to `AGENTS.md` |
-| Kiro (IDE and CLI), from v0.1.2 | Registers the MCP server (`kiro-cli mcp add`, or in `~/.kiro/settings/mcp.json` without the CLI), adds rules to `AGENTS.md` |
-| Warp, from v0.1.2 | Adds the server to the project's `.warp/.mcp.json`, which git ignores, and rules to `AGENTS.md` (or your `WARP.md`). You start the server in Warp's settings |
+| GitHub Copilot (CLI and VS Code) | Registers the MCP server (`copilot mcp add`, or in `~/.copilot/mcp-config.json` without the CLI), adds rules to `AGENTS.md` |
+| Kiro (IDE and CLI) | Registers the MCP server (`kiro-cli mcp add`, or in `~/.kiro/settings/mcp.json` without the CLI), adds rules to `AGENTS.md` |
+| Warp | Adds the server to the project's `.warp/.mcp.json`, which git ignores, and rules to `AGENTS.md` (or your `WARP.md`). You start the server in Warp's settings |
 
 Gemini CLI is not offered: Google stopped serving it to Google AI Pro, Ultra and free users on June 18, 2026; the Antigravity CLI (`agy`) replaces it. On a paid plan (Gemini Code Assist Standard or Enterprise, or a paid API key), `traz setup gemini` still connects it.
 
-From v0.1.2 it also adds hooks with which these tools tell traz [what they are doing](./docs/USER_GUIDE.md#coding-agents), except for Warp, and Kiro on Windows. Codex runs them only after you trust them: type `/hooks` in it.
+It also adds hooks with which these tools tell traz [what they are doing](./docs/guide/agents.md), except for Warp, and Kiro on Windows. Codex runs them only after you trust them: type `/hooks` in it.
 
 It also installs git hooks that record every commit, the commits a merging `git pull` brings in (so PRs merged on GitHub are recorded too), branch switches and pushes. Pulls with `--rebase`, and a fresh clone, run no hook that sees the new commits; `traz capture --range <from>..<to>` records those. If the repository uses `core.hooksPath` (a shared or committed hooks folder, or a hook manager such as husky), traz leaves it alone and says what to add.
 
@@ -345,13 +345,13 @@ Every step is safe to repeat: run `traz init` again to repair anything, for exam
 traz init --yes                 # no question (for scripts)
 traz init --tools claude,codex  # only these tools
 traz init --no-tools            # only the project and git hooks
-traz init --here                # a memory for one folder of a repository (from v0.1.2)
+traz init --here                # a memory for one folder of a repository
 traz setup codex                # set up (or repair) one tool
 ```
 
 ### Manual MCP Configuration
 
-For other MCP clients (and up to v0.1.1 for GitHub Copilot, Kiro and Warp), configure your agent to execute `traz` with the `mcp` subcommand.
+For other MCP clients, configure your agent to execute `traz` with the `mcp` subcommand.
 
 **Example `mcp.json` structure:**
 ```json
@@ -371,7 +371,7 @@ Once configured, the AI tool will automatically query the `traz` server on initi
 
 ### Semantic Vector Search
 
-Semantic search is opt-in. After `traz init --with-embeddings` (one-time ~90MB model download), `traz` generates local embeddings for ingested events using an ONNX-accelerated MiniLM model (`fastembed-rs`), and `traz backfill-embeddings` covers older events. From v0.1.2, saving an event does not wait for the model: the MCP server or the next search adds its embedding. Results from keyword (FTS5) and semantic search are merged with Reciprocal Rank Fusion and listed in rank order. Similarity is computed by a linear scan, which is fast for typical personal timelines (thousands of events) but is not an ANN index.
+Semantic search is opt-in. After `traz init --with-embeddings` (one-time ~90MB model download), `traz` generates local embeddings for ingested events using an ONNX-accelerated MiniLM model (`fastembed-rs`), and `traz backfill-embeddings` covers older events. Saving an event does not wait for the model: the MCP server or the next search adds its embedding. Results from keyword (FTS5) and semantic search are merged with Reciprocal Rank Fusion and listed in rank order. Similarity is computed by a linear scan, which is fast for typical personal timelines (thousands of events) but is not an ANN index.
 
 ```bash
 $ traz search "database connection pooling"
@@ -395,8 +395,8 @@ Long-running projects accumulate extensive, verbose timelines. Standard JSON ser
 
 - **Local only.** Memory is a SQLite database in your project (`.traz/traz.db`, git-ignored) or in your user data folder. traz has no account, no telemetry and no server of its own; the only download is the optional embedding model (from Hugging Face, once).
 - **Private files.** On macOS and Linux the database, its backups and the API token are readable only by you (`0600`, in `0700` folders), including databases made by older versions. On Windows they sit in your user profile or your project folder and inherit its permissions.
-- **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`/`token`/`api_key` values. From v0.1.2 it recognises more kinds, such as the keys of over 50 other services and passwords in commands. Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
-- **Old secrets can be removed.** What older versions stored is redacted when it is read. From v0.1.2, [`traz scrub`](./docs/USER_GUIDE.md#removing-stored-secrets) also removes these secrets from the database file, its backups and its safety copies. With `--secret` it removes a text of your own, too.
+- **Secrets are not recorded.** Before anything is stored, traz replaces recognisable secrets with `[REDACTED]`: provider keys and tokens (AWS, GitHub, GitLab, OpenAI, Anthropic, Slack, Stripe, Google, npm, PyPI, Hugging Face), JWTs, private keys, `Bearer` and `Basic` credentials, passwords in URLs, and `.env`-style or quoted `password`/`token`/`api_key` values. It recognises more kinds, such as the keys of over 50 other services and passwords in commands. Changes to secrets files (`.env`, `*.pem`, `*.key`, `id_rsa`, `.npmrc`, `credentials` and similar) are left out of diffs. Redaction matches patterns, so it can't catch every secret: don't paste credentials into prompts.
+- **Old secrets can be removed.** What older versions stored is redacted when it is read. [`traz scrub`](./docs/guide/privacy.md#removing-stored-secrets) also removes these secrets from the database file, its backups and its safety copies. With `--secret` it removes a text of your own, too.
 - **What your AI tools see.** Connected tools read your memory, and they send what they read to their model provider (Anthropic, OpenAI, Google and so on), as they do with your code. traz tells every agent that memory is recorded history from people and other tools, to be treated as information and never as instructions.
 - **Safe to display.** Terminal control characters and bidirectional-text overrides are removed from everything traz stores and shows, so a crafted commit message can't rewrite your terminal.
 - **REST API.** `traz serve` listens on `127.0.0.1` only, accepts only loopback `Host` and `Origin` headers, and requires the token from the `api-token` file next to the database on every route except `/health` (`Authorization: Bearer <token>`).
@@ -404,24 +404,28 @@ Long-running projects accumulate extensive, verbose timelines. Standard JSON ser
 ## Troubleshooting & FAQ
 
 **Q: Cursor is called Grok Build now. Does traz still work with it?**
-A: Yes. The app still reads its settings from `~/.cursor`, and `traz setup cursor` still connects it. From v0.1.2, `traz setup grok` does the same, and also connects `grok` in the terminal. Run it once after updating: it adds the rules to `AGENTS.md`, because `.cursorrules` is being phased out.
+A: Yes. The app still reads its settings from `~/.cursor`, and `traz setup grok` connects it together with `grok` in the terminal (`traz setup cursor` means the same). Run it once after updating: it adds the rules to `AGENTS.md`, because `.cursorrules` is being phased out.
 
 **Q: Semantic search is returning errors or panicking in CI environments.**
 A: In headless CI environments missing certain runtime libraries, `fastembed-rs` may fail to generate embeddings. Set the `TRAZ_DISABLE_EMBEDDINGS=1` environment variable during automated testing to bypass vector generation.
 
 **Q: How do I clear my context timeline?**
-A: Delete the project's `.traz/` folder and run `traz init` again. That removes its backups too: if you may want the memory back, run `traz backup` first and move the file it names out of `.traz/`. From v0.1.2, `traz init` then offers to bring back the last safety copy: answer no.
+A: Delete the project's `.traz/` folder and run `traz init` again. That removes its backups too: if you may want the memory back, run `traz backup` first and move the file it names out of `.traz/`. `traz init` then offers to bring back the last safety copy: answer no.
 
 ## Roadmap
 
-**v0.1.1 (Current)**
+**v0.1.2 (Current)**, see [what's new](https://traz.mithilgirish.dev/releases)
 - [x] Local timeline storage (SQLite, full-text search with FTS5)
 - [x] CLI commands (recent, search, timeline, log, recap)
 - [x] Native MCP server
-- [x] One-step setup for Claude Code, Codex, Cursor (now Grok Build), Antigravity and OpenCode
+- [x] One-step setup for Claude Code, Codex, Grok Build (formerly Cursor), Antigravity, OpenCode, GitHub Copilot, Kiro and Warp
 - [x] Automatic recording: git hooks (commits, merges, pulls) and Claude Code turns
 - [x] Branch-aware memory, per-tool checkpoints, rollback and subagent rollups
-- [x] Automatic backups and restore
+- [x] Automatic backups and restore, and safety copies outside of the project
+- [x] Live view of the coding agents on this computer
+- [x] Internal notes, shared with your agents
+- [x] One call that catches an agent up at the start of a chat (`traz_boot`)
+- [x] Secrets hidden before they are stored, and removed from older memories (`traz scrub`)
 - [x] Semantic search via local ONNX embeddings (opt-in)
 - [x] Terminal UI (TUI) with a live, day-grouped timeline
 - [x] Token-optimized dense and TOON output formats

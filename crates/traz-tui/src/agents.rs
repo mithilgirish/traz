@@ -409,18 +409,11 @@ pub(crate) mod tests {
             minutes: i64,
             news: &[LiveNews],
         ) {
-            let process = live_process();
+            let chat = format!("{agent}-{minutes}");
             for (second, news) in news.iter().enumerate() {
-                let report = LiveReport {
-                    at: Utc::now() - TimeDelta::minutes(minutes)
-                        + TimeDelta::seconds(second as i64),
-                    project: Some(project.to_owned()),
-                    workspace: Some(project.to_owned()),
-                    branch: Some("main".to_owned()),
-                    process: Some(process.clone()),
-                    ..LiveReport::new(agent, &format!("{agent}-{minutes}"), news.clone())
-                };
-                self.other.report(&report).await.unwrap();
+                let ago = TimeDelta::minutes(minutes) - TimeDelta::seconds(second as i64);
+                let report = LiveReport::new(agent, &chat, news.clone());
+                says(&self.other, report, ago, project, "main").await;
             }
         }
 
@@ -449,6 +442,25 @@ pub(crate) mod tests {
             let task = |agent: &LiveAgent| agent.task.clone().unwrap_or_default().leak() as &str;
             (listed.map(task).collect(), page.agent().map(task))
         }
+    }
+
+    /// An agent of this program's process said this so long ago.
+    pub(crate) async fn says(
+        store: &LiveStore,
+        report: LiveReport,
+        ago: TimeDelta,
+        project: &str,
+        branch: &str,
+    ) {
+        let report = LiveReport {
+            at: Utc::now() - ago,
+            project: Some(project.to_owned()),
+            workspace: Some(project.to_owned()),
+            branch: Some(branch.to_owned()),
+            process: Some(live_process()),
+            ..report
+        };
+        store.report(&report).await.unwrap();
     }
 
     /// The process that runs the tests: it is there.

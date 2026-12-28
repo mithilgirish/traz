@@ -1,5 +1,11 @@
 import { defineConfig } from 'vitepress'
-import { site, transformPageData } from './seo.mjs'
+import { repository, site } from './links.mjs'
+import { latest, releases } from './releases.mjs'
+import { pages, transformPageData } from './seo.mjs'
+
+/** A page in the sidebar, under its name in seo.mjs. */
+const page = (path) => ({ text: pages[`${path}.md`].name, link: `/${path}` })
+const guide = (name) => page(`guide/${name}`)
 
 export default defineConfig({
   title: "traz",
@@ -29,46 +35,47 @@ export default defineConfig({
     
     nav: [
       { text: 'Quickstart', link: '/QUICKSTART' },
-      { text: 'Guide', link: '/USER_GUIDE' },
+      { text: 'Docs', link: '/USER_GUIDE' },
       { text: 'Integrations', link: '/MCP_INTEGRATION' },
+      { text: 'Why traz', link: '/why-traz' },
       {
-        text: 'v0.1.1',
+        text: latest.name,
         items: [
-          { text: 'v0.1.1 (Current)', link: '/' },
-          { text: 'v0.1.0', link: 'https://github.com/mithilgirish/traz/releases/tag/v0.1.0' },
-          { text: 'All releases', link: 'https://github.com/mithilgirish/traz/releases' },
-          { text: 'Changelog', link: 'https://github.com/mithilgirish/traz/blob/main/CHANGELOG.md' }
+          ...releases.map(({ name }) => ({ text: `What's new in ${name}`, link: `/releases/${name}` })),
+          { text: 'All releases', link: '/releases' }
         ]
       }
     ],
 
     sidebar: [
       {
-        text: 'Getting Started',
-        items: [
-          { text: 'Quickstart', link: '/QUICKSTART' },
-          { text: 'Shared Memory', link: '/SHARED_MEMORY' },
-          { text: 'User Guide', link: '/USER_GUIDE' }
-        ]
+        text: 'Get started',
+        items: [page('USER_GUIDE'), page('why-traz'), page('context-memory'), page('QUICKSTART'), page('SHARED_MEMORY')]
       },
       {
-        text: 'Integration',
-        items: [
-          { text: 'MCP Integration', link: '/MCP_INTEGRATION' },
-          { text: 'Agent Integration', link: '/AGENT_INTEGRATION' }
-        ]
+        text: 'Use traz',
+        items: ['recording', 'commands', 'search', 'notes', 'prompts', 'agents', 'terminal-ui', 'cuby'].map(guide)
       },
       {
-        text: 'Under the Hood',
-        items: [
-          { text: 'Architecture', link: '/ARCHITECTURE' },
-          { text: 'Performance', link: '/PERFORMANCE' }
-        ]
+        text: 'Look after your memory',
+        items: ['deleting', 'backups', 'privacy'].map(guide)
+      },
+      {
+        text: 'Connect',
+        items: [page('MCP_INTEGRATION'), page('AGENT_INTEGRATION'), guide('rest-api')]
+      },
+      {
+        text: 'Look something up',
+        items: [guide('all-commands'), guide('settings'), guide('troubleshooting'), page('releases')]
+      },
+      {
+        text: 'Under the hood',
+        items: [page('ARCHITECTURE'), page('PERFORMANCE')]
       }
     ],
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/mithilgirish/traz' }
+      { icon: 'github', link: repository }
     ],
 
     footer: {
@@ -83,6 +90,20 @@ export default defineConfig({
 
   vite: {
     plugins: [
+      {
+        // The first page that somebody opens loads PAGE.lean.js. VitePress 1 adds these
+        // files in a way that Vite 8 ignores, so each first visit began with a 404.
+        name: 'traz:lean-pages',
+        apply: 'build',
+        enforce: 'post',
+        generateBundle(options, bundle) {
+          for (const { type, fileName, code } of Object.values(bundle)) {
+            if (type === 'chunk' && /\.md\.[\w-]+\.js$/.test(fileName)) {
+              this.emitFile({ type: 'asset', fileName: fileName.replace(/js$/, 'lean.js'), source: code })
+            }
+          }
+        }
+      },
       {
         // VitePress 1 resolves its search index only as `@localSearchIndex`,
         // but Vite 8's dev server looks it up as `/@localSearchIndex` when the

@@ -22,6 +22,8 @@ mod room_view;
 mod screen;
 pub mod timeline;
 pub mod ui;
+#[cfg(test)]
+mod website;
 
 use app::{App, AppMode};
 use ui::draw;

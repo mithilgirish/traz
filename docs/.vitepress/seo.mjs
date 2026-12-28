@@ -1,18 +1,21 @@
 // What search engines and link previews show for each page.
+import { repository, site } from './links.mjs'
+import { latest, releases } from './releases.mjs'
 
-export const site = 'https://traz.mithilgirish.dev'
-const repository = 'https://github.com/mithilgirish/traz'
 const image = `${site}/og.png`
 
 const home = {
-  title: 'traz: shared memory for Claude Code, Codex and Grok Build',
+  name: 'traz',
+  title: 'traz: context memory for AI tools like Claude Code and Codex',
   description:
-    'traz is a free, open-source MCP server that gives Claude Code, Codex, Grok Build (formerly Cursor) and others one shared memory of your project, locally.',
+    'traz gives AI coding agents a shared context memory of your project: a free, local, open-source MCP server for developers using Claude Code, Codex and others.',
 }
 
-// `name` is the page's name in the breadcrumb. A page missing here keeps its
-// heading as title and the site's description.
-const pages = {
+// What people also search for: the package is @traz-dev/traz.
+const otherNames = ['traz AI', 'traz dev', 'traz-dev']
+
+// `name` is the page's name in the sidebar and in the breadcrumb.
+export const pages = {
   'index.md': home,
   'QUICKSTART.md': {
     name: 'Quickstart',
@@ -27,10 +30,118 @@ const pages = {
       'Switch between Claude Code, Codex and Grok Build (formerly Cursor) without explaining your project again: one local memory with the traz MCP server.',
   },
   'USER_GUIDE.md': {
-    name: 'User guide',
-    title: 'User guide: commands, search, backups and terminal UI | traz',
+    name: 'Documentation',
+    title: 'Documentation: everything traz can do | traz',
     description:
-      'Every traz command: search what you and your AI agents did, record notes, rewind a branch, back up and restore, and browse the timeline in your terminal.',
+      'Find your way around traz: get started, search your timeline, share notes with your AI agents, watch them work, and keep your memory safe and private.',
+  },
+  'why-traz.md': {
+    name: 'Why traz',
+    title: 'Why traz: how it compares to built-in agent memory | traz',
+    description:
+      'What traz adds to CLAUDE.md, the built-in memory of Claude Code and Codex, and other MCP memory servers, and when you do not need it.',
+  },
+  'context-memory.md': {
+    name: 'Context memory',
+    title: 'What is context memory for AI coding agents? | traz',
+    description:
+      'Why AI coding agents forget your project between chats, how a context memory differs from the context window and CLAUDE.md, and how traz keeps one for you.',
+  },
+  'guide/recording.md': {
+    name: 'What gets recorded',
+    title: 'What traz records: commits, agent work and decisions | traz',
+    description:
+      'traz records your git commits, merged PRs, branch switches and the work of your AI agents by itself. See what each event holds and how to add your own.',
+  },
+  'guide/commands.md': {
+    name: 'Commands',
+    title: 'traz recent, traz context and other daily commands | traz',
+    description:
+      'See what happened in your project from the command line: recent work, the whole timeline, a recap of the day, one event with its diff, and context for a chat.',
+  },
+  'guide/all-commands.md': {
+    name: 'All commands',
+    title: 'Command reference: every traz command and option | traz',
+    description:
+      'The reference of the traz command line: every command with all of its options and defaults, made from the program itself.',
+  },
+  'guide/search.md': {
+    name: 'Search',
+    title: 'Search your project history by words or meaning | traz',
+    description:
+      'Find an earlier fix, decision or file with full-text search, or by meaning with an embedding model that runs on your own computer.',
+  },
+  'guide/notes.md': {
+    name: 'Internal notes',
+    title: 'Notes and to-dos you share with your AI agents | traz',
+    description:
+      'Numbered notes that you and your AI coding agents can both read and write: ideas, to-dos and reminders, in the terminal, apart from the project history.',
+  },
+  'guide/prompts.md': {
+    name: 'Saved prompts',
+    title: 'Save and search your Claude Code prompts | traz',
+    description:
+      'Let traz save every prompt you give Claude Code with the start of the reply and the files that changed, on your computer, and find it again later.',
+  },
+  'guide/agents.md': {
+    name: 'Coding agents',
+    title: 'See what your coding agents are doing, live | traz',
+    description:
+      'One page in your terminal for Claude Code, Codex, Grok Build, OpenCode and others: what each works on, which one waits for you, and which one crashed.',
+  },
+  'guide/terminal-ui.md': {
+    name: 'The terminal UI',
+    title: 'The terminal UI: browse your project timeline | traz',
+    description:
+      'traz tui shows your timeline by day, with search, diffs, notes, live coding agents and safe ways to rewind and compress. Every key explained.',
+  },
+  'guide/cuby.md': {
+    name: 'Cuby',
+    title: 'Cuby, the terminal pet that shows your project | traz',
+    description:
+      'Cuby lives in the terminal UI of traz. Its room shows what your project did: a book for every decision and a firefly for every fixed bug.',
+  },
+  'guide/deleting.md': {
+    name: 'Delete events',
+    title: 'Delete, rewind and compress the timeline | traz',
+    description:
+      'Undo one event, rewind a branch, roll back one AI tool or compress old history. traz shows what it will delete, asks first and takes a backup.',
+  },
+  'guide/backups.md': {
+    name: 'Backups',
+    title: 'Back up and restore your project memory | traz',
+    description:
+      'traz backs up before anything is deleted and keeps daily copies outside of your project, so a memory survives git clean and can be restored.',
+  },
+  'guide/privacy.md': {
+    name: 'Privacy and security',
+    title: 'Privacy: local storage and hidden secrets | traz',
+    description:
+      'What traz stores and who can see it, how keys and passwords are hidden before they are saved, and how traz scrub removes secrets from older versions.',
+  },
+  'guide/settings.md': {
+    name: 'Settings',
+    title: 'Settings, tab completion and terminal colours | traz',
+    description:
+      'Where traz keeps its database, every setting in config.toml and every environment variable, tab completion for your shell, colours and links.',
+  },
+  'guide/rest-api.md': {
+    name: 'The REST API',
+    title: 'The local REST API of traz',
+    description:
+      'Read and add events from scripts and tools without MCP: a local REST API with a token, filters by tool, agent, type and time.',
+  },
+  'guide/troubleshooting.md': {
+    name: 'Troubleshooting',
+    title: 'Troubleshooting: when something does not work | traz',
+    description:
+      'What traz doctor checks, what the error messages of the database mean, and what to do if an AI coding tool does not see traz.',
+  },
+  'releases.md': {
+    name: "What's new",
+    title: "What's new in traz: every release | traz",
+    description:
+      'Every release of traz with its highlights and the full list of changes, newest first, and how to update.',
   },
   'MCP_INTEGRATION.md': {
     name: 'MCP integration',
@@ -58,6 +169,18 @@ const pages = {
   },
 }
 
+// The pages of the releases are made from the changelog.
+for (const { name, date, highlights } of releases) {
+  pages[`releases/${name}.md`] = {
+    name,
+    title: `What's new in traz ${name} | traz`,
+    description: `traz ${name}, released on ${date}. ${highlights.slice(0, 3).map(({ title }) => title).join('. ')}.`,
+  }
+}
+
+/** The page above another one in the breadcrumb. */
+const above = { guide: 'USER_GUIDE.md', releases: 'releases.md' }
+
 /** The clean address of a page, as in the sitemap. */
 function address(relativePath) {
   return `${site}/${relativePath.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '')}`
@@ -66,14 +189,18 @@ function address(relativePath) {
 function structuredData(relativePath, url) {
   if (relativePath === 'index.md') {
     return [
-      { '@type': 'WebSite', name: 'traz', url },
+      { '@type': 'WebSite', name: 'traz', alternateName: otherNames, url },
       {
         '@type': 'SoftwareApplication',
         name: 'traz',
+        alternateName: otherNames,
         description: home.description,
         url,
         image,
         applicationCategory: 'DeveloperApplication',
+        applicationSubCategory: pages['context-memory.md'].name,
+        softwareVersion: latest.version,
+        releaseNotes: address(`releases/${latest.name}.md`),
         operatingSystem: 'Windows, macOS, Linux',
         license: `${repository}/blob/main/LICENSE`,
         downloadUrl: `${repository}/releases/latest`,
@@ -83,15 +210,16 @@ function structuredData(relativePath, url) {
       },
     ]
   }
-  const name = pages[relativePath]?.name
-  if (!name) return []
+  const path = ['index.md', above[relativePath.split('/')[0]], relativePath].filter(Boolean)
   return [
     {
       '@type': 'BreadcrumbList',
-      itemListElement: [
-        { '@type': 'ListItem', position: 1, name: 'traz', item: `${site}/` },
-        { '@type': 'ListItem', position: 2, name, item: url },
-      ],
+      itemListElement: path.map((page, index) => ({
+        '@type': 'ListItem',
+        position: index + 1,
+        name: pages[page].name,
+        item: address(page),
+      })),
     },
   ]
 }
@@ -100,7 +228,8 @@ function structuredData(relativePath, url) {
 export function transformPageData(pageData) {
   if (pageData.isNotFound) return
   const { relativePath } = pageData
-  const { title = pageData.title, description = home.description } = pages[relativePath] ?? {}
+  if (!pages[relativePath]) throw new Error(`seo.mjs has nothing about ${relativePath}`)
+  const { title, description } = pages[relativePath]
   const url = address(relativePath)
   pageData.title = title
   pageData.description = description

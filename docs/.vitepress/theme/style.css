@@ -216,3 +216,33 @@ body {
 .home-page .VPFooter {
   border-top: 1px solid var(--vp-c-divider);
 }
+
+/* The overview of the docs: one card for each page */
+.docs-overview .vp-doc ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 12px;
+  margin: 20px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.docs-overview .vp-doc li {
+  position: relative;
+  margin: 0;
+  padding: 16px 18px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 14px;
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--vp-c-text-2);
+  transition: border-color 0.15s ease;
+}
+.docs-overview .vp-doc li:hover {
+  border-color: var(--vp-c-brand-1);
+}
+/* The whole card is the link */
+.docs-overview .vp-doc li a::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}

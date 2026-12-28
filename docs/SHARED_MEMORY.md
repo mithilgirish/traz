@@ -1,6 +1,6 @@
 # Share memory between Claude Code, Codex and Grok Build
 
-You fix a bug with Claude Code in the morning. In the afternoon you open Codex or Grok Build (formerly Cursor), and it knows nothing about it, so you explain everything again. traz gives them one memory: a timeline of your project that every tool can read. This guide is for traz v0.1.1.
+You fix a bug with Claude Code in the morning. In the afternoon you open Codex or Grok Build (formerly Cursor), and it knows nothing about it, so you explain everything again. traz gives them one memory: a timeline of your project that every tool can read.
 
 ---
 
@@ -20,7 +20,7 @@ traz keeps that history in your project instead, in `.traz/traz.db`, and gives i
 traz init
 ```
 
-It finds Claude Code, Codex, Grok Build, Antigravity and OpenCode (from v0.1.2 also GitHub Copilot, Kiro and Warp), asks once, and connects them. Restart your tools afterwards. For one tool, or to do it by hand, see [Connect your tool](./MCP_INTEGRATION.md#connect-your-tool).
+It finds Claude Code, Codex, Grok Build, Antigravity, OpenCode, GitHub Copilot, Kiro and Warp, asks once, and connects them. Restart your tools afterwards. For one tool, or to do it by hand, see [Connect your tool](./MCP_INTEGRATION.md#connect-your-tool).
 
 ---
 
@@ -28,7 +28,7 @@ It finds Claude Code, Codex, Grok Build, Antigravity and OpenCode (from v0.1.2 a
 
 1. **Work as usual.** Your git commits are recorded with their files and diff. So is each Claude Code turn that edits files. The other agents record their fixes and decisions with the `traz_add` tool, which the rules from `traz init` ask them to do.
 2. **Before a long chat gets too long,** ask the agent for a checkpoint. It saves where you are and what's left.
-3. **Open another tool** and ask what you were working on. It calls `traz_recent` (from v0.1.2, `traz_boot`) and reads the answer.
+3. **Open another tool** and ask what you were working on. It calls `traz_boot` and reads the answer.
 
 You can see the same timeline yourself:
 
@@ -44,7 +44,7 @@ traz tui                     # browse everything
 
 ### Does Claude Code remember my previous sessions with traz?
 
-Yes. A new session reads the latest events with `traz_recent`, and from v0.1.2 the last checkpoint with `traz_boot`. Turns that edit files are recorded for you; turns that only answer questions are not.
+Yes. A new session reads the last checkpoint and the latest events with `traz_boot`. Turns that edit files are recorded for you; turns that only answer questions are not.
 
 ### Does Codex or Grok Build record everything too?
 
@@ -52,15 +52,15 @@ Not every turn. They record what their agent passes to `traz_add`. Your commits 
 
 ### Can two agents work in one project at the same time?
 
-Yes. From v0.1.2 they can see each other: `traz_active` tells an agent who else is at work in the project and which files they changed, and `traz agents` shows it to you. See [Several agents at once](./AGENT_INTEGRATION.md#several-agents-at-once).
+Yes. They can see each other: `traz_active` tells an agent who else is at work in the project and which files they changed, and `traz agents` shows it to you. See [Several agents at once](./AGENT_INTEGRATION.md#several-agents-at-once).
 
 ### Does my code leave my computer?
 
-traz has no cloud service and doesn't upload your timeline. The AI tool you connect reads your timeline and sends what it reads to its own model provider, as it does with your code. See [Privacy and security](./USER_GUIDE.md#privacy-and-security).
+traz has no cloud service and doesn't upload your timeline. The AI tool you connect reads your timeline and sends what it reads to its own model provider, as it does with your code. See [Privacy and security](./guide/privacy.md).
 
 ### Are passwords and API keys stored?
 
-traz replaces secrets it recognises with `[REDACTED]` before storing anything, and leaves out the diffs of files such as `.env`. It can't recognise every secret, so keep them out of your commits and prompts. If an older version stored one, [`traz scrub`](./USER_GUIDE.md#removing-stored-secrets) removes it (from v0.1.2).
+traz replaces secrets it recognises with `[REDACTED]` before storing anything, and leaves out the diffs of files such as `.env`. It can't recognise every secret, so keep them out of your commits and prompts. If an older version stored one, [`traz scrub`](./guide/privacy.md#removing-stored-secrets) removes it.
 
 ### Does it work with other MCP clients?
 

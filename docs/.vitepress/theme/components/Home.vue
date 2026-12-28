@@ -1,30 +1,14 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
+import { data as installs } from '../installs.data.mjs'
+import { data as releases } from '../releases.data.mjs'
+import SegmentedTabs from './SegmentedTabs.vue'
 
-const installs = [
-  {
-    id: 'unix',
-    label: 'macOS and Linux',
-    command:
-      "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/mithilgirish/traz/releases/latest/download/traz-installer.sh | sh",
-  },
-  {
-    id: 'windows',
-    label: 'Windows',
-    command:
-      'irm https://github.com/mithilgirish/traz/releases/latest/download/traz-installer.ps1 | iex',
-  },
-  { id: 'npm', label: 'npm', command: 'npm install -g @traz-dev/traz' },
-  { id: 'brew', label: 'Homebrew', command: 'brew install mithilgirish/traz/traz' },
-  {
-    id: 'cargo',
-    label: 'Cargo',
-    command: 'cargo install --git https://github.com/mithilgirish/traz.git --tag v0.1.1 traz',
-  },
-]
-
-const selected = ref('unix')
+const latest = releases[0]
+const selected = ref(installs[0].id)
 const current = computed(() => installs.find((i) => i.id === selected.value))
+// The hero has room for the name of the script, not for its whole address.
+const short = computed(() => current.value.command.replace(/^(curl|irm) .*\/([\w.-]+)/, '$1 …/$2'))
 
 onMounted(() => {
   // Show the command for the visitor's own system first.
@@ -32,14 +16,13 @@ onMounted(() => {
   if (/win/i.test(platform)) selected.value = 'windows'
 })
 
-function onTabKey(event, index) {
-  const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key]
-  if (!step) return
-  event.preventDefault()
-  const next = installs[(index + step + installs.length) % installs.length]
-  selected.value = next.id
-  document.getElementById(`install-tab-${next.id}`)?.focus()
-}
+const screens = [
+  { id: 'timeline', label: 'Timeline', text: 'Everything that happened, by day, with who did it and on which branch.' },
+  { id: 'agents', label: 'Agents', text: 'What your coding agents are doing right now, and which one waits for you.' },
+  { id: 'notes', label: 'Notes', text: 'Ideas and to-dos that you and your agents share.' },
+  { id: 'cuby', label: 'Cuby', text: 'A book for every decision, a firefly for every fixed bug.' },
+]
+const shown = ref('timeline')
 
 const copied = ref('')
 async function copy(text, key) {
@@ -57,7 +40,7 @@ async function copy(text, key) {
 const tools = [
   { name: 'Claude Code', link: '/AGENT_INTEGRATION#claude-code' },
   { name: 'Codex', link: '/AGENT_INTEGRATION#openai-codex-cli' },
-  { name: 'Grok Build (formerly Cursor)', link: '/AGENT_INTEGRATION#cursor' },
+  { name: 'Grok Build (formerly Cursor)', link: '/AGENT_INTEGRATION#grok-build-formerly-cursor' },
   { name: 'Antigravity', link: '/AGENT_INTEGRATION#antigravity' },
   { name: 'OpenCode', link: '/AGENT_INTEGRATION#opencode' },
   { name: 'GitHub Copilot', link: '/AGENT_INTEGRATION#github-copilot' },
@@ -72,17 +55,21 @@ const tools = [
     <section class="hero">
       <div class="hero-glow" aria-hidden="true"></div>
       <div class="wrap">
+        <p class="hero-new">
+          <a :href="latest.link"><b>New in {{ latest.name }}</b> {{ latest.highlights[0] }}</a>
+        </p>
         <h1 class="hero-title">One memory for every AI coding tool.</h1>
         <p class="hero-lede">
-          traz is an open-source MCP server that records your commits and your agents’ work,
-          keeps it on your machine, and hands it to whichever tool you open next.
+          traz is an open-source <a href="/context-memory">context memory</a> and MCP server for AI
+          coding agents. It records your commits and their work, keeps it on your machine, and hands
+          it to whichever tool you open next.
         </p>
 
         <div class="hero-actions">
           <a class="primary" href="/QUICKSTART">Get started</a>
           <div class="command" :aria-label="`Install command for ${current.label}`">
             <span class="prompt" aria-hidden="true">$</span>
-            <code :title="current.command">{{ current.id === 'windows' ? 'irm …/traz-installer.ps1 | iex' : current.id === 'unix' ? 'curl -LsSf …/traz-installer.sh | sh' : current.command }}</code>
+            <code :title="current.command">{{ short }}</code>
             <button
               class="copy-ghost"
               type="button"
@@ -178,7 +165,7 @@ const tools = [
               <time>14:20</time>
             </div>
             <p class="ask">What was I working on?</p>
-            <p class="called">Called <code>traz_recent</code></p>
+            <p class="called">Called <code>traz_boot</code></p>
             <p class="answer">
               You fixed the token refresh race this morning and committed it as
               <code>a1b2c3d</code>. You decided to keep sessions in SQLite. The refresh test
@@ -206,18 +193,20 @@ const tools = [
         </div>
         <pre class="terminal" aria-label="Output of traz init"><code><span class="prompt">$</span> traz init
   <span class="ok">✓</span> Traz initialized
-    DB:   ~/code/app/.traz/traz.db
   <span class="ok">✓</span> Git hooks installed in .git/hooks: commits, merges and pulls
     (including PRs merged on GitHub), branch switches and pushes are recorded.
 
-  Connect traz to Claude Code, Codex, OpenCode? [Y/n] y
+  Connect traz to Claude Code, Codex and OpenCode? [Y/n] y
 
-  <span class="ok">✓</span> Claude Code  MCP server added, work recording hooks added, CLAUDE.md added
-  <span class="ok">✓</span> Codex        MCP server added, AGENTS.md added
-  <span class="ok">✓</span> OpenCode     MCP server added, AGENTS.md up to date
+  <span class="ok">✓</span> Claude Code  MCP server added, work recording hooks added, live status hooks
+                 added, CLAUDE.md added
+  <span class="ok">✓</span> Codex        MCP server added, live status hooks added, AGENTS.md added
+  <span class="ok">✓</span> OpenCode     MCP server added, live status hooks added, AGENTS.md up to date
 
-    Restart Claude Code, Codex, OpenCode so they load traz.
-    Check everything any time with traz doctor.</code></pre>
+  Next
+  <span class="ok">1.</span> Restart Claude Code, Codex and OpenCode, so that they load traz.
+  <span class="ok">2.</span> Run `traz capture --range HEAD~20..HEAD` to add your last 20 commits, so
+     that your AI tools know about them.</code></pre>
       </div>
     </section>
 
@@ -237,13 +226,53 @@ const tools = [
           </div>
           <div>
             <dt>Your notes</dt>
-            <dd>Anything you record with <code>traz log</code>.</dd>
+            <dd>Anything you record with <code>traz log</code>. Rough ideas and to-dos go to your <a class="link" href="/guide/notes">internal notes</a> instead.</dd>
           </div>
           <div>
             <dt>Branches</dt>
             <dd>Every event knows its branch, so an agent’s context covers this branch and the ones it came from, not every branch.</dd>
           </div>
         </dl>
+      </div>
+    </section>
+
+    <!-- Terminal UI -->
+    <section class="band">
+      <div class="wrap">
+        <h2>See it in your terminal.</h2>
+        <p class="section-lede"><code>traz tui</code> has a page for each of these, and all of them update while your agents work.</p>
+        <SegmentedTabs v-model="shown" class="screen-tabs" :items="screens" label="Pages of the terminal UI" name="screen">
+          <TerminalScreen :name="shown" />
+          <p class="screen-text">{{ screens.find((s) => s.id === shown).text }}</p>
+        </SegmentedTabs>
+        <p class="next"><a class="link" href="/guide/terminal-ui">More about the terminal UI</a></p>
+      </div>
+    </section>
+
+    <!-- Several agents -->
+    <section class="plain">
+      <div class="wrap">
+        <h2>Your agents know about each other.</h2>
+        <p class="section-lede">Work with one of them, or with several at once.</p>
+        <dl class="records">
+          <div>
+            <dt>A good start</dt>
+            <dd>In its first call, a new chat learns whether your files are behind the remote branch, where the last checkpoint is, and what was done last. That takes about 400 tokens.</dd>
+          </div>
+          <div>
+            <dt>Who else is here</dt>
+            <dd>An agent can see which others are at work in the project and which files they changed, so two of them can keep out of each other’s way.</dd>
+          </div>
+          <div>
+            <dt>Who waits for you</dt>
+            <dd><code>traz agents</code> shows all of them, in every project: running, waiting for you, done, failed or crashed.</dd>
+          </div>
+          <div>
+            <dt>Notes by number</dt>
+            <dd>Tell one agent “note that down for later”, and another one “do n3”.</dd>
+          </div>
+        </dl>
+        <p class="next"><a class="link" href="/guide/agents">More about coding agents</a></p>
       </div>
     </section>
 
@@ -254,17 +283,30 @@ const tools = [
         <div class="facts">
           <div>
             <h3>One local file</h3>
-            <p>A SQLite database in your project’s <code>.traz</code> folder, with secrets redacted before they’re stored. No account, no cloud, works offline.</p>
+            <p>A SQLite database in your project’s <code>.traz</code> folder. No account, no cloud, no telemetry, and it works offline.</p>
           </div>
           <div>
-            <h3>Yours to take</h3>
-            <p>Backed up before anything is deleted, and <code>traz export</code> writes every event as JSON.</p>
+            <h3>Secrets stay out</h3>
+            <p>Keys, tokens and passwords that traz recognises are hidden before anything is stored. <code>traz scrub</code> removes older ones.</p>
+          </div>
+          <div>
+            <h3>Asks before it deletes</h3>
+            <p>traz lists what a command would delete, waits for your yes, and takes a backup first.</p>
+          </div>
+          <div>
+            <h3>Survives a clean-up</h3>
+            <p>A daily copy outside of the project brings your memory back after <code>git clean -xdf</code>.</p>
           </div>
           <div>
             <h3>Search that understands</h3>
             <p>Full-text search out of the box, plus search by meaning with an optional local model.</p>
           </div>
+          <div>
+            <h3>Yours to take</h3>
+            <p><code>traz export</code> writes every event as JSON. The code is open, under the MIT license.</p>
+          </div>
         </div>
+        <p class="next"><a class="link" href="/why-traz">Why traz, and when you don’t need it</a></p>
       </div>
     </section>
 
@@ -286,28 +328,14 @@ const tools = [
     <section class="band install" id="install">
       <div class="wrap">
         <h2>Install traz.</h2>
-        <div class="tabs" role="tablist" aria-label="Install method">
-          <button
-            v-for="(item, index) in installs"
-            :key="item.id"
-            :id="`install-tab-${item.id}`"
-            role="tab"
-            type="button"
-            :aria-selected="selected === item.id"
-            :aria-controls="'install-panel'"
-            :tabindex="selected === item.id ? 0 : -1"
-            @click="selected = item.id"
-            @keydown="onTabKey($event, index)"
-          >
-            {{ item.label }}
-          </button>
-        </div>
-        <div class="install-panel" id="install-panel" role="tabpanel" :aria-labelledby="`install-tab-${selected}`">
-          <pre><code>{{ current.command }}</code></pre>
-          <button class="copy" type="button" @click="copy(current.command, 'install')">
-            {{ copied === 'install' ? 'Copied' : 'Copy' }}
-          </button>
-        </div>
+        <SegmentedTabs v-model="selected" class="install-tabs" :items="installs" label="Install method" name="install">
+          <div class="install-panel">
+            <pre><code>{{ current.command }}</code></pre>
+            <button class="copy" type="button" @click="copy(current.command, 'install')">
+              {{ copied === 'install' ? 'Copied' : 'Copy' }}
+            </button>
+          </div>
+        </SegmentedTabs>
         <p class="next">Then run <code>traz init</code> in your project. It connects your AI tools too.</p>
         <p class="next"><a class="link" href="/QUICKSTART">Read the quickstart</a></p>
       </div>
@@ -358,6 +386,7 @@ code {
 .prose code,
 .records code,
 .facts code,
+.section-lede code,
 .next code {
   padding: 1px 6px;
   border-radius: 6px;
@@ -395,6 +424,25 @@ code {
   position: relative;
 }
 
+.hero-new {
+  margin-bottom: 24px;
+  font-size: 15px;
+  text-wrap: balance;
+}
+.hero-new a {
+  color: var(--vp-c-text-2);
+  text-decoration: none;
+}
+.hero-new b {
+  margin-right: 4px;
+  font-weight: 550;
+  color: var(--vp-c-brand-1);
+}
+.hero-new a:hover b {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .hero-title {
   margin: 0 auto;
   max-width: 13ch;
@@ -413,6 +461,15 @@ code {
   line-height: 1.5;
   color: var(--vp-c-text-2);
   text-wrap: pretty;
+}
+.hero-lede a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--vp-c-divider);
+  text-underline-offset: 4px;
+}
+.hero-lede a:hover {
+  color: var(--vp-c-brand-1);
 }
 
 .hero-actions {
@@ -990,7 +1047,7 @@ code {
   margin-top: 48px;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 40px;
+  gap: 48px 40px;
 }
 .facts p {
   font-size: 17px;
@@ -1024,33 +1081,17 @@ code {
   font-size: 17px;
 }
 
-/* Install */
-.tabs {
+/* Tabs */
+.screen-tabs,
+.install-tabs {
   margin-top: 36px;
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  padding: 4px;
-  border-radius: 999px;
-  background: var(--traz-segment-bg);
 }
-.tabs button {
-  padding: 7px 16px;
-  border-radius: 999px;
-  font-size: 14px;
-  font-weight: 500;
+.screen-text {
+  font-size: 17px;
   color: var(--vp-c-text-2);
-  transition: background-color 0.15s ease, color 0.15s ease;
-}
-.tabs button:hover {
-  color: var(--vp-c-text-1);
-}
-.tabs button[aria-selected='true'] {
-  color: var(--vp-c-text-1);
-  background: var(--vp-c-bg);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
 }
 
+/* Install */
 .install-panel {
   margin-top: 16px;
   display: flex;
@@ -1075,6 +1116,10 @@ code {
   margin-top: 20px;
   font-size: 17px;
   color: var(--vp-c-text-2);
+}
+.records + .next,
+.facts + .next {
+  margin-top: 40px;
 }
 .next + .next {
   margin-top: 8px;
@@ -1106,16 +1151,6 @@ a:focus-visible {
   }
   .command code {
     font-size: 13px;
-  }
-  .tabs {
-    display: flex;
-    flex-wrap: nowrap;
-    max-width: 100%;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .tabs button {
-    flex: none;
   }
   .terminal {
     font-size: 11.5px;

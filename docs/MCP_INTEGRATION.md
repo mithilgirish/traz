@@ -1,6 +1,6 @@
 # MCP Integration
 
-traz gives AI tools its timeline through the Model Context Protocol (MCP). This page covers traz v0.1.1.
+traz gives AI tools its timeline through the Model Context Protocol (MCP). This page has every tool of the server, and how to connect a client by hand.
 
 ## The server
 
@@ -10,36 +10,36 @@ traz mcp
 
 Your AI tool starts this itself once it's configured; you don't run it by hand. It talks over stdin and stdout and uses the project's `.traz/traz.db` when the tool starts it in your project folder.
 
-When a tool connects, traz sends it short instructions: read the latest events at the start of a session (from v0.1.2, call `traz_boot`), log decisions and fixes with `traz_add`, and save a checkpoint when the chat gets long. Tools that support server instructions follow them without extra setup. `traz init` also adds the same rules to each tool's rules file (`CLAUDE.md`, `AGENTS.md` or `GEMINI.md`, and up to v0.1.1 `.cursorrules`).
+When a tool connects, traz sends it short instructions: call `traz_boot` at the start of a session, log decisions and fixes with `traz_add`, and save a checkpoint when the chat gets long. Tools that support server instructions follow them without extra setup. `traz init` also adds the same rules to each tool's rules file (`CLAUDE.md`, `AGENTS.md` or `GEMINI.md`).
 
 ### Protocol versions
 
-traz v0.1.1 speaks version 2024-11-05 of MCP. From v0.1.2 it also speaks 2025-03-26, 2025-06-18 and 2025-11-25, and uses the one that your tool asks for. If traz doesn't know that one, it offers the latest of these. The versions from 2026-07-28 on work in another way, and tools that support them can still talk to servers like this one.
+traz speaks the versions 2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25 of MCP, and uses the one that your tool asks for. If traz doesn't know that one, it offers the latest of these. The versions from 2026-07-28 on work in another way, and tools that support them can still talk to servers like this one.
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `traz_boot` | From v0.1.2: what to know [at the start of a chat](#the-start-of-a-chat). Start a session with this. |
-| `traz_recent` | The latest events. Before v0.1.2, start a session with this. |
+| `traz_boot` | What to know [at the start of a chat](#the-start-of-a-chat). Start a session with this. |
+| `traz_recent` | The latest events |
 | `traz_recap` | What happened in the last N hours |
 | `traz_context` | A summary of recent work, or only what relates to a `query` |
 | `traz_search` | Events matching words, and by meaning when embeddings are on |
 | `traz_show` | Everything about one event, except a long patch |
 | `traz_diff` | The patch recorded with one event, or its part for one file |
-| `traz_stats` | Event counts by tool, and from v0.1.2 which memory (database file) is in use |
+| `traz_stats` | Event counts by tool, and which memory (database file) is in use |
 | `traz_add` | Record a fix, decision or refactor |
 | `traz_checkpoint` | Save where a session got to, so a new chat can pick it up |
 | `traz_rollback` | Forget what this client (or one of its subagents) wrote since its own last checkpoint |
 | `traz_rollup` | Fold a subagent's events into one summary |
-| `traz_notes` | From v0.1.2: list the [internal notes](#internal-notes), or read one |
-| `traz_save_note` | From v0.1.2: write an internal note, or change one, when you ask for it |
-| `traz_prompts` | From v0.1.2, if you turn it on: list the [prompts you gave Claude Code](#saved-prompts), or read one |
-| `traz_active` | From v0.1.2: which [coding agents are at work](#agents-at-work) in this project |
+| `traz_notes` | List the [internal notes](#internal-notes), or read one |
+| `traz_save_note` | Write an internal note, or change one, when you ask for it |
+| `traz_prompts` | If you turn it on: list the [prompts you gave Claude Code](#saved-prompts), or read one |
+| `traz_active` | Which [coding agents are at work](#agents-at-work) in this project |
 
 Three more are off by default because they may change: `traz_timeline`, `traz_delete` and `traz_compress`. Set `TRAZ_EXPERIMENTAL=1` in the server's environment to turn them on.
 
-From v0.1.2, each tool says what a call can do (its `annotations`), so that your AI tool only has to ask you where it matters:
+Each tool says what a call can do (its `annotations`), so that your AI tool only has to ask you where it matters:
 
 | Tools | Marked as |
 |---|---|
@@ -49,11 +49,11 @@ From v0.1.2, each tool says what a call can do (its `annotations`), so that your
 
 None of them reaches anything but traz's own memory (`openWorldHint: false`). Codex, for example, asks you only before it calls one of the last group, and `codex exec`, which can't ask, doesn't call these.
 
-Claude Code hides the tools of most servers until it looks for one. From v0.1.2, `traz_boot` is there from the start, because a chat begins with it.
+Claude Code hides the tools of most servers until it looks for one. `traz_boot` is there from the start, because a chat begins with it.
 
 ### The start of a chat
 
-From v0.1.2, `traz_boot` tells an agent in one call whether it is safe to start, and where the work stopped:
+`traz_boot` tells an agent in one call whether it is safe to start, and where the work stopped:
 
 ```text
 traz · branch main
@@ -87,13 +87,13 @@ Claude Code gets the first line, the warnings and the checkpoint by itself at th
 
 `traz_recent`, `traz_context` and `traz_recap` take `format: "dense"`, which returns one compact line per event instead of markdown, or `format: "toon"` (TOON encoding). Agents that read history often should use it. `max_tokens` cuts the output to a budget, and `deduplicate: true` merges near-duplicate events.
 
-From v0.1.2, `traz_search` takes `limit`, `format` and `max_tokens` too. Without them it returns the 10 best matches in about 2,000 tokens at most. The best match comes first, long summaries are shortened, and the output says when more events match and how many did not fit the budget. Every event is listed with its ID, so an agent can pick one and read all of it with `traz_show`:
+`traz_search` takes `limit`, `format` and `max_tokens` too. Without them it returns the 10 best matches in about 2,000 tokens at most. The best match comes first, long summaries are shortened, and the output says when more events match and how many did not fit the budget. Every event is listed with its ID, so an agent can pick one and read all of it with `traz_show`:
 
 ```json
 { "name": "traz_search", "arguments": { "query": "token refresh", "limit": 5, "format": "dense", "max_tokens": 500 } }
 ```
 
-From v0.1.2, `traz_show` and `traz_diff` keep a large commit from filling the agent's context. `traz_show` returns the event with the changed lines of each file (`src/auth.rs +12 -3`), and includes the code change only if it has 1,000 tokens or fewer. `traz_diff` returns the change in 8,000 tokens at most, or in `max_tokens`: as many files as fit, then the names and sizes of the others. Of a commit with more than 200 KB of changes only the start is recorded, and `traz_show` says so. `file` asks for one of the files, or for a folder. The end of a path is enough:
+`traz_show` and `traz_diff` keep a large commit from filling the agent's context. `traz_show` returns the event with the changed lines of each file (`src/auth.rs +12 -3`), and includes the code change only if it has 1,000 tokens or fewer. `traz_diff` returns the change in 8,000 tokens at most, or in `max_tokens`: as many files as fit, then the names and sizes of the others. Of a commit with more than 200 KB of changes only the start is recorded, and `traz_show` says so. `file` asks for one of the files, or for a folder. The end of a path is enough:
 
 ```json
 { "name": "traz_diff", "arguments": { "id": 142, "file": "auth.rs" } }
@@ -103,7 +103,7 @@ Token counts are estimates (3.5 bytes per token), so treat a budget as approxima
 
 ### Tags, sessions and replaced events
 
-From v0.1.2, `traz_add` also takes:
+`traz_add` also takes:
 
 - **`tags`:** short labels, such as `["auth", "windows"]`. `traz_search` finds an event by its tags, and shows only events with a tag if you pass `tag`.
 - **`session_id`:** the ID of the chat or task that the event belongs to.
@@ -117,7 +117,7 @@ The answer names the replaced event, so an agent notices a wrong ID: `Event crea
 
 ### The memory of one agent
 
-When several agents share a memory, one of them can read only what it needs. From v0.1.2, `traz_recent`, `traz_context`, `traz_search` and `traz_recap` take:
+When several agents share a memory, one of them can read only what it needs. `traz_recent`, `traz_context`, `traz_search` and `traz_recap` take:
 
 - **`tool`:** only events of this tool, such as `claude-code`.
 - **`agent_id`:** only events of this subagent, by the whole ID that it passed to `traz_add` or `traz_checkpoint`.
@@ -134,7 +134,7 @@ Two tools can have a subagent with the same ID, so pass both to get only one of 
 
 ### Wrong arguments
 
-From v0.1.2, every tool checks its arguments. If a value has the wrong type or a required argument is missing, the call is an error that says what is right, and nothing is saved or deleted. Tools that save or delete something refuse an unknown name, too:
+Every tool checks its arguments. If a value has the wrong type or a required argument is missing, the call is an error that says what is right, and nothing is saved or deleted. Tools that save or delete something refuse an unknown name, too:
 
 ```text
 traz_add has no argument "event_type". It takes: agent_id, diff, files, session_id, summary, supersedes, tags, title, tool, type. Nothing was saved.
@@ -155,11 +155,11 @@ What can only mean one thing is accepted:
 
 ### Checkpoints
 
-When a chat gets long, the agent calls `traz_checkpoint` with a summary of where things stand, and you start a new chat. The new session calls `traz_recent`, finds the checkpoint, and carries on from it. From v0.1.2, `traz_boot` finds it however many events came after it.
+When a chat gets long, the agent calls `traz_checkpoint` with a summary of where things stand, and you start a new chat. The new session calls `traz_boot`, which finds the checkpoint however many events came after it, and carries on from there.
 
 ### Internal notes
 
-From v0.1.2, agents can read and write your [internal notes](USER_GUIDE.md#internal-notes): rough notes, ideas and to-dos, numbered `n1`, `n2` and so on.
+Agents can read and write your [internal notes](./guide/notes.md): rough notes, ideas and to-dos, numbered `n1`, `n2` and so on.
 
 - **`traz_notes`** lists the open notes, one line each. `state` (`open`, `done` or `all`) and `query` (words that a note must contain) choose which, and `id` returns the whole of one note. `traz_show` takes `n3`, too.
 - **`traz_save_note`** writes a new note (`title`, `text`, `pinned`). With an `id` it changes that note: `append` adds to its text, `text` replaces it, and `done: true` marks it as done.
@@ -180,7 +180,7 @@ When Claude Code starts a session, traz tells it how many notes are open, but no
 
 ### Saved prompts
 
-From v0.1.2, `traz prompts on` saves every prompt you give Claude Code (see the [User Guide](USER_GUIDE.md#saved-prompts)). While that is on, the server offers one more tool:
+`traz prompts on` saves every prompt you give Claude Code (see the [User Guide](./guide/prompts.md)). While that is on, the server offers one more tool:
 
 - **`traz_prompts`** lists the latest prompts, one line each, with the start of the reply. `query` (words that must all be in the prompt, the reply, the branch or a file name) and `limit` (10 by default, 50 at most) choose which. `id` returns the whole of one: the prompt, the reply, the changed files, the event, and which prompts came before and after it. `traz_show` takes `p12`, too.
 
@@ -193,7 +193,7 @@ It only reads. Agents are told to use it only when you ask about earlier prompts
 
 ### Agents at work
 
-From v0.1.2, traz knows what the [coding agents](USER_GUIDE.md#coding-agents) on your computer are doing, and an agent can ask about the others:
+traz knows what the [coding agents](./guide/agents.md) on your computer are doing, and an agent can ask about the others:
 
 - **`traz_active`** lists the agents that are at work in the same project, and what was done there in the last 24 hours. It takes no arguments.
 
@@ -247,16 +247,16 @@ Pin the name with `TRAZ_CLIENT_NAME`, for example behind an MCP proxy or to matc
 - **`traz_checkpoint`:** recorded under the client's name. It accepts an optional `agent_id` to mark the checkpoint as a subagent's.
 - **`traz_rollback`** and **`traz_rollup`:** see below.
 
-Every tool that deletes memory (`traz_rollback`, `traz_rollup`, `traz_delete` and `traz_compress`) first takes an automatic backup of the database, so a mistaken delete by an agent can be undone with `traz restore`. See [Backups and Restoring](USER_GUIDE.md#backups-and-restoring).
+Every tool that deletes memory (`traz_rollback`, `traz_rollup`, `traz_delete` and `traz_compress`) first takes an automatic backup of the database, so a mistaken delete by an agent can be undone with `traz restore`. See [Backups and Restoring](./guide/backups.md#backups-and-restoring).
 
 `traz_compress` (experimental) replaces every event older than `days` (a whole number from 0 to 36500), on every branch and from every tool, with one epoch event. Its summary is the `summary` argument (required, not blank, at most 5000 bytes) followed by a list of the events it replaced. Its reply says whether a backup was taken.
 
 ### Dry runs and confirmation
 
-From v0.1.2, `traz_rollback`, `traz_rollup` and `traz_compress` take two more arguments, so an agent can look before it deletes:
+`traz_rollback`, `traz_rollup` and `traz_compress` take two more arguments, so an agent can look before it deletes:
 
 - **`dry_run: true`** lists the events the call would delete and deletes nothing, even with `confirm: true`. It lists the newest 50 and counts the others. A dry run needs no `summary`, so an agent can see the events first and then summarize them.
-- **`confirm: true`** is needed to delete more than 20 events. Without it the call is refused and nothing is deleted; the error says how many events it would delete and lists the newest 10. To change the limit, set `confirm_above` in [`config.toml`](USER_GUIDE.md#settings); with `0`, every delete needs `confirm: true`.
+- **`confirm: true`** is needed to delete more than 20 events. Without it the call is refused and nothing is deleted; the error says how many events it would delete and lists the newest 10. To change the limit, set `confirm_above` in [`config.toml`](./guide/settings.md#change-a-setting); with `0`, every delete needs `confirm: true`.
 
 Any value that is not true or false is refused. `traz_delete` deletes a single event and takes neither.
 
@@ -290,7 +290,7 @@ Dry run, nothing was deleted. traz_rollup would delete 2 event(s) of subagent 'c
 - If the owner wrote nothing since its checkpoint, the call succeeds and deletes nothing.
 - Events whose parent was deleted are re-linked to their nearest surviving ancestor.
 - `tool` or `target_tool` arguments that name another client are refused, as is an `agent_id` or `tool` that is not text.
-- Arguments that would otherwise be silently ignored are refused: `arguments` that is not a JSON object, and any name other than `agent_id`, `tool`, `target_tool` and, from v0.1.2, `dry_run`, `confirm`, `format` and what [AI tools add](#wrong-arguments) by themselves. A misspelled `agentId` would otherwise roll back the main agent. An empty `agent_id` is refused too; omit it to roll back the main agent. (`traz_rollup` likewise accepts only these and `summary`. From v0.1.2, `traz_compress` and `traz_delete` refuse unknown names too.)
+- Arguments that would otherwise be silently ignored are refused: `arguments` that is not a JSON object, and any name other than `agent_id`, `tool`, `target_tool`, `dry_run`, `confirm`, `format` and what [AI tools add](#wrong-arguments) by themselves. A misspelled `agentId` would otherwise roll back the main agent. An empty `agent_id` is refused too; omit it to roll back the main agent. (`traz_rollup` likewise accepts only these and `summary`. `traz_compress` and `traz_delete` refuse unknown names too.)
 - If the current git branch cannot be determined (see [Branches](#branches)), the call is refused.
 - The client must have a name, as for rollups.
 - Everything happens in one transaction. That covers finding the checkpoint, re-linking, and deleting the events, their embeddings and their search-index entries. On any failure, nothing changes.
@@ -337,7 +337,7 @@ Events written before client names were recorded (traz 0.1.0) carry whatever `to
 - `traz checkpoint` is recorded as `cli`, unless you pass `--tool <name>` and, optionally, `--agent-id <id>`.
 - `traz rollback` takes the same `--tool` (default `cli`) and `--agent-id`, and rolls back that owner as described in [Rollbacks](#rollbacks). To return to a checkpoint made with `traz checkpoint --tool cursor`, run `traz rollback --tool cursor`.
 - `traz rollup` can roll up any client's subagent. The summary is recorded as `cli`, and `rolled_up_tool` records whose memory it was.
-- From v0.1.2, `traz rollback` and `traz rollup` list the events and ask before deleting them. `--yes` skips the question, and is required without a terminal (see [Delete events](USER_GUIDE.md#delete-events)).
+- `traz rollback` and `traz rollup` list the events and ask before deleting them. `--yes` skips the question, and is required without a terminal (see [Delete events](./guide/deleting.md)).
 - If only one tool has events for that agent ID on the branch, that tool is used. If several do, nothing is deleted and traz asks you to choose:
 
 ```console
@@ -374,7 +374,7 @@ The global database (used when there is no `.traz/` directory) is shared by ever
 
 `traz init` connects every tool it finds, and `traz setup <tool>` connects one. They register traz by its full path and add the project rules. Restart the tool afterwards, and check with `traz doctor`.
 
-To see whether a tool found your project's memory, ask its agent to call `traz_stats`. From v0.1.2, the first line names the memory that it uses: your project's `.traz/traz.db`, or another one if the tool started traz outside of the project.
+To see whether a tool found your project's memory, ask its agent to call `traz_stats`. The first line names the memory that it uses: your project's `.traz/traz.db`, or another one if the tool started traz outside of the project.
 
 To connect a tool by hand:
 
@@ -518,4 +518,4 @@ Warp starts the servers in `~/.warp/.mcp.json` by itself, but in your home folde
 
 Configure a stdio server with the command `traz` and the argument `mcp`.
 
-Tools without MCP can use the REST API instead: run `traz serve` and call `http://127.0.0.1:4000/events` with the token from `api-token` (see [The REST API](./USER_GUIDE.md#the-rest-api)).
+Tools without MCP can use the REST API instead: run `traz serve` and call `http://127.0.0.1:4000/events` with the token from `api-token` (see [The REST API](./guide/rest-api.md)).

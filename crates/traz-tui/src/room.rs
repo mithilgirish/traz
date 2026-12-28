@@ -1252,10 +1252,9 @@ pub(crate) mod tests {
     /// Who did what, its title, and how many hours ago.
     type Did<'a> = (&'a str, &'a str, &'a str, i64);
 
-    async fn add(db: &Db, (tool, kind, title, hours): Did<'_>) -> i64 {
+    fn event((tool, kind, title, hours): Did<'_>) -> Event {
         let at = Some(Utc::now() - TimeDelta::hours(hours));
-        let event = Event::new(tool.into(), kind.into(), title.into(), None, None, at);
-        db.insert_event(&event).await.unwrap()
+        Event::new(tool.into(), kind.into(), title.into(), None, None, at)
     }
 
     /// The room of a project called "shop", over a memory that a second
@@ -1283,10 +1282,19 @@ pub(crate) mod tests {
     impl Home {
         /// Somebody comes in for the first time, after all this was done.
         pub(crate) async fn with(events: &[Did<'_>]) -> Self {
+            let events: Vec<_> = events.iter().map(|did| event(*did)).collect();
+            Self::after(&events, &[]).await
+        }
+
+        /// The same with whole events, and with notes and who wrote them.
+        pub(crate) async fn after(events: &[Event], notes: &[(NoteChange<'_>, &str)]) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let other = Db::open(&Self::memory(&dir)).await.unwrap();
             for event in events {
-                add(&other, *event).await;
+                other.insert_event(event).await.unwrap();
+            }
+            for (note, by) in notes {
+                other.save_note(None, note, by).await.unwrap();
             }
             let app = Self::start(&dir).await;
             Self { app, other, dir }
@@ -1315,8 +1323,8 @@ pub(crate) mod tests {
             self.app = Self::start(&self.dir).await;
         }
 
-        pub(crate) async fn add(&self, event: Did<'_>) -> i64 {
-            add(&self.other, event).await
+        pub(crate) async fn add(&self, did: Did<'_>) -> i64 {
+            self.other.insert_event(&event(did)).await.unwrap()
         }
 
         pub(crate) async fn add_note(&self, title: &str) {
@@ -1367,7 +1375,12 @@ pub(crate) mod tests {
 
         /// Claude Code works for so many seconds.
         pub(crate) fn work_for(&mut self, time: u64) {
-            self.app.room.see_claude(vec![turn(&["a.rs"], true)]);
+            self.work_on(&["a.rs"], time);
+        }
+
+        /// Claude Code has edited these files, and works for so many seconds.
+        pub(crate) fn work_on(&mut self, files: &[&str], time: u64) {
+            self.app.room.see_claude(vec![turn(files, true)]);
             self.wait(time);
         }
 
