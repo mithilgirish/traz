@@ -91,6 +91,20 @@ export default defineConfig({
   vite: {
     plugins: [
       {
+        // The first page that somebody opens loads PAGE.lean.js. VitePress 1 adds these
+        // files in a way that Vite 8 ignores, so each first visit began with a 404.
+        name: 'traz:lean-pages',
+        apply: 'build',
+        enforce: 'post',
+        generateBundle(options, bundle) {
+          for (const { type, fileName, code } of Object.values(bundle)) {
+            if (type === 'chunk' && /\.md\.[\w-]+\.js$/.test(fileName)) {
+              this.emitFile({ type: 'asset', fileName: fileName.replace(/js$/, 'lean.js'), source: code })
+            }
+          }
+        }
+      },
+      {
         // VitePress 1 resolves its search index only as `@localSearchIndex`,
         // but Vite 8's dev server looks it up as `/@localSearchIndex` when the
         // search box registers for hot reload, so opening search in

@@ -10,7 +10,7 @@ traz mcp
 
 Your AI tool starts this itself once it's configured; you don't run it by hand. It talks over stdin and stdout and uses the project's `.traz/traz.db` when the tool starts it in your project folder.
 
-When a tool connects, traz sends it short instructions: call `traz_boot` at the start of a session, log decisions and fixes with `traz_add`, and save a checkpoint when the chat gets long. Tools that support server instructions follow them without extra setup. `traz init` also adds the same rules to each tool's rules file (`CLAUDE.md`, `AGENTS.md` or `GEMINI.md`, and up to v0.1.1 `.cursorrules`).
+When a tool connects, traz sends it short instructions: call `traz_boot` at the start of a session, log decisions and fixes with `traz_add`, and save a checkpoint when the chat gets long. Tools that support server instructions follow them without extra setup. `traz init` also adds the same rules to each tool's rules file (`CLAUDE.md`, `AGENTS.md` or `GEMINI.md`).
 
 ### Protocol versions
 

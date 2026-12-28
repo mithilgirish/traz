@@ -8,7 +8,7 @@ Every command of traz with all of its options, made from the program itself. `tr
 
 Set up traz for this project, and connect your AI tools to it
 
-Creates the project's `.traz/` folder; in a git repository, installs hooks that record every commit, the commits a merging pull brings in (such as PRs merged on GitHub), branch switches and pushes; and connects the AI coding tools it finds (Claude Code, Codex, Grok Build, which was called Cursor, Antigravity, OpenCode, GitHub Copilot, Kiro, Warp) to traz, asking first. Safe to run again: it repairs what is missing and leaves the rest.
+Creates the project's `.traz/` folder; in a git repository, installs hooks that record every commit, the commits a merging pull brings in (such as PRs merged on GitHub), branch switches and pushes; and connects the AI coding tools it finds (Claude Code, Codex, Antigravity, OpenCode, GitHub Copilot, Kiro, Warp, and Grok Build, which was called Cursor) to traz, asking first. Safe to run again: it repairs what is missing and leaves the rest.
 
 In a folder of a git repository, it sets up the whole repository, whose memory the git hooks use. Without a terminal (a script or an AI agent), it asks nothing, and connects no AI tools unless --yes is given.
 

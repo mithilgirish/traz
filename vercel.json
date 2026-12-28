@@ -1,4 +1,5 @@
 {
+  "trailingSlash": false,
   "rewrites": [
     { "source": "/:page([\\w-]+)", "destination": "/:page.html" },
     { "source": "/:folder(guide|releases)/:page([\\w.-]+)", "destination": "/:folder/:page.html" }

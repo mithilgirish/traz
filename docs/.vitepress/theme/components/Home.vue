@@ -20,7 +20,7 @@ const screens = [
   { id: 'timeline', label: 'Timeline', text: 'Everything that happened, by day, with who did it and on which branch.' },
   { id: 'agents', label: 'Agents', text: 'What your coding agents are doing right now, and which one waits for you.' },
   { id: 'notes', label: 'Notes', text: 'Ideas and to-dos that you and your agents share.' },
-  { id: 'cuby', label: 'Cuby’s room', text: 'A book for every decision, a firefly for every fixed bug.' },
+  { id: 'cuby', label: 'Cuby', text: 'A book for every decision, a firefly for every fixed bug.' },
 ]
 const shown = ref('timeline')
 
@@ -426,6 +426,7 @@ code {
 .hero-new {
   margin-bottom: 24px;
   font-size: 15px;
+  text-wrap: balance;
 }
 .hero-new a {
   color: var(--vp-c-text-2);
