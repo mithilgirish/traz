@@ -12,14 +12,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 authors = ["Mithil Girish"]
 license = "MIT"
 repository = "https://github.com/mithilgirish/traz"
 homepage = "https://traz.mithilgirish.dev"
-description = "A local-first engineering memory layer and MCP server for AI coding tools"
-keywords = ["mcp", "ai", "claude", "llm", "context"]
+description = "Local context memory and MCP server for AI coding tools like Claude Code"
+keywords = ["mcp-server", "ai-memory", "context-memory", "claude-code", "codex"]
 categories = ["development-tools", "command-line-utilities"]
 
 [workspace.dependencies]

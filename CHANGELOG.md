@@ -5,7 +5,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [Unreleased]
+## [0.1.2] — 2026-12-28
+
+See what your coding agents are doing, keep notes that you share with them, and give every new chat the state of the project in one call. Memories from v0.1.1 upgrade in place and keep every event.
+
+**After updating, run `traz init` again in each of your projects.** It adds the new hooks and repairs older ones. Then run `traz scrub` once in each: it removes secrets that an older version stored.
 
 ### Added
 - **Internal notes**: a place for rough notes, ideas and to-dos, apart from the timeline, that you and your AI agents can both read and write. Each has a title, text and a number to point to, such as `n3` (#76).
@@ -128,6 +132,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Removed
 - The two scripts `scripts/traz-shell-hook.*`, which were meant to record failed builds. No installer had them, and `traz serve` has refused what they sent since it asks for a token (#85).
 - `traz cuby mood premium`, a joke that asked for Bitcoin (#81).
+
+---
 
 ## [0.1.1] — 2026-12-21
 
