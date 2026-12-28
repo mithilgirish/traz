@@ -4,6 +4,12 @@
     { "source": "/:page([\\w-]+)", "destination": "/:page.html" },
     { "source": "/:folder(guide|releases)/:page([\\w.-]+)", "destination": "/:folder/:page.html" }
   ],
+  "headers": [
+    {
+      "source": "/assets/(.*)",
+      "headers": [{ "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }]
+    }
+  ],
   "buildCommand": "cd docs && npm run docs:build",
   "installCommand": "cd docs && npm install",
   "outputDirectory": "docs/.vitepress/dist",
