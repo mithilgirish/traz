@@ -10,7 +10,7 @@ traz is one memory for the project. It is a timeline of what was done, by you an
 - **It records what happened, not only what an agent thought was worth noting.** Every commit is there with its files and diff, whoever wrote the code. So is each Claude Code turn that edits files.
 - **It knows about branches and authors.** Each event says when it happened, on which branch, and which tool or subagent wrote it. So an agent gets the context of your branch, and you can take back the notes of one tool without touching the others.
 - **It is for you, too.** Search it, browse it in the [terminal](./guide/terminal-ui.md), and see [what your agents are doing](./guide/agents.md) right now.
-- **It is one program and one file.** There is no account, no cloud and no telemetry, and nothing has to run in the background. traz never sends your timeline anywhere, and it calls no AI model to summarise it.
+- **It is one program and one file.** There is no account, no cloud and no telemetry, and nothing has to run in the background. traz sends your timeline nowhere, and calls no AI model to summarise it. Your AI tools send what they read to their own provider, [as they do with your code](./guide/privacy.md).
 
 ## Compared with what you may have
 
