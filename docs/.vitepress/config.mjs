@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitepress'
+import { withDates } from './history.mjs'
 import { repository, site } from './links.mjs'
 import { latest, releases } from './releases.mjs'
 import { pages, transformPageData } from './seo.mjs'
@@ -15,6 +16,11 @@ export default defineConfig({
   // public/google*.html, and Search Console wants that file without a redirect.
   cleanUrls: true,
   transformPageData,
+  // VitePress would load its own font early, which this theme does not have.
+  transformHead: ({ assets }) =>
+    assets
+      .filter((file) => /geist-latin-wght-normal\.[\w-]+\.woff2$/.test(file))
+      .map((href) => ['link', { rel: 'preload', href, as: 'font', type: 'font/woff2', crossorigin: '' }]),
 
   head: [
     ['link', { rel: 'icon', type: 'image/png', sizes: '96x96', href: '/favicon.png' }],
@@ -22,16 +28,20 @@ export default defineConfig({
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/logo.svg' }],
     ['meta', { name: 'theme-color', media: '(prefers-color-scheme: light)', content: '#ffffff' }],
     ['meta', { name: 'theme-color', media: '(prefers-color-scheme: dark)', content: '#000000' }],
+    // Allow a large picture beside the search result.
+    ['meta', { name: 'robots', content: 'max-image-preview:large' }],
     // Optimize for AI agents browsing the docs
     ['link', { rel: 'alternate', type: 'text/plain', title: 'LLM-friendly text', href: '/llms.txt' }]
   ],
 
   sitemap: {
-    hostname: site
+    hostname: site,
+    transformItems: withDates
   },
 
   themeConfig: {
-    logo: '/logo.svg',
+    logo: { src: '/logo.svg', width: 24, height: 22 },
+    lastUpdated: { formatOptions: { dateStyle: 'long', timeZone: 'UTC' } },
     
     nav: [
       { text: 'Quickstart', link: '/QUICKSTART' },

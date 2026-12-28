@@ -11,12 +11,14 @@ function release(section) {
   const [, version, date, text] =
     section.match(/^## \[(\d+\.\d+\.\d+)\] — (\d{4}-\d{2}-\d{2})\n(.*)$/s) ?? []
   if (!version) return []
+  const released = new Date(date)
   if (!highlights[version]) throw new Error(`highlights.mjs has nothing about v${version}`)
   const [intro, ...changes] = text.replace(/\n---\s*$/, '').split(/^(?=### )/m)
   return {
     version,
     name: `v${version}`,
-    date: new Date(date).toLocaleDateString('en-US', { dateStyle: 'long', timeZone: 'UTC' }),
+    released,
+    date: released.toLocaleDateString('en-US', { dateStyle: 'long', timeZone: 'UTC' }),
     intro: intro.trim(),
     changes: changes.join(''),
     highlights: highlights[version],
